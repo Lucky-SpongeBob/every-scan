@@ -1,26 +1,3 @@
-Calibration, point-cloud capture, and VLM snapshot debugging helpers live under
-[`debug/tools/`](../debug/tools/). This directory contains the runtime entry
-points for the stack.
-
-# Native in-place turn
-
-`run_sport_turn.sh` drives the Go2 yaw through its native Unitree Sport API. It
-keeps API `1008` active at 100 Hz, uses `/sportmodestate` IMU yaw as feedback,
-then sends zero `Move` and API `1003` `StopMove`. It does not publish a SCAN
-goal or use `/cmd_vel`.
-
-```bash
-# Dry run: print the command without moving the robot.
-python3 tools/sport_turn.py --direction right --angle-deg 15
-
-# Run on Go2 through the hotspot SSH alias.
-./tools/run_sport_turn.sh --direction right --angle-deg 15
-./tools/run_sport_turn.sh --direction left --angle-deg 72
-```
-
-Rates below `0.5 rad/s` are rejected because they can fall inside the Go2
-Sport yaw deadband.
-
 # Relocalization replay
 
 `relocalization_replay.sh` runs the validated
@@ -60,7 +37,7 @@ source /opt/ros/foxy/setup.bash
 source install/local_setup.bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file://$HOME/.config/ros2/cyclonedds.xml
-python3 debug/tools/calibrate_world_alignment.py
+python3 tools/calibrate_world_alignment.py
 ```
 
 Run it on a stationary robot with a fresh map. The default `1.5 m` radius and
@@ -86,7 +63,7 @@ On the workstation:
 
 ```bash
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000
+  --client --host 192.168.77.18 --port 9000
 ```
 
 The bridge keeps only the newest sample per topic, rejects stale backlogs, and
@@ -102,16 +79,16 @@ Each client can limit the uplink topics it receives:
 ```bash
 # Full SCAN visualization, the default
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000
+  --client --host 192.168.77.18 --port 9000
 
 # Point cloud and pose only
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000 \
+  --client --host 192.168.77.18 --port 9000 \
   --topics /LIO/clouds_lidar,/LIO/odom_vehicle,/tf,/tf_static
 
 # Control/downlink only; receive no uplink topics
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000 --topics none
+  --client --host 192.168.77.18 --port 9000 --topics none
 ```
 
 The filter is negotiated during the clock handshake. Topics not requested by
@@ -124,7 +101,7 @@ use global `--compress` only on a severely bandwidth-limited link.
 `start_scan_stack.sh` starts and stops both ends automatically.
 
 The workstation pulls the Go2 front camera directly from
-`http://192.168.77.2:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
+`http://192.168.77.18:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
 the robot or passing camera frames through the state bridge. A separate
 `front_camera_relay.py` process publishes `CompressedImage`, then the C++
 `image_transport republish` node decodes it to
@@ -132,7 +109,7 @@ the robot or passing camera frames through the state bridge. A separate
 The workstation needs `ros-foxy-compressed-image-transport`.
 Both the front camera and VLM overlay start by default with the full stack. Set
 `SCAN_CAMERA_ENABLE=0` to disable the camera, or `SCAN_VLM_ENABLE=0` to keep the
-camera but skip VLM navigation requests.
+camera but skip VLM candidate generation.
 The Unitree source is 1920x1080; `front_camera_bridge.py` downsamples it to
 1280x720 before JPEG encoding. The default is 5 Hz, about 0.45 MB/s; raise it
 with `SCAN_CAMERA_FPS=15` if needed. Disable the camera with
@@ -153,12 +130,8 @@ coordinate system as `CameraInfo`, SegFormer masks, and camera projections.
 Set `SCAN_OVERLAY_WIDTH` only when a smaller display is explicitly desired.
 
 For pixel-to-world validation, start the VLM shadow node with
-`./tools/start_vlm_pixel_shadow.sh`. The VLM first returns one normalized
-camera-floor point such as `point: 0.62 0.41`. It requests the top-down fallback
-only when the camera is blocked by a nearby wall or cannot see floor.
-The fallback request receives only the 10 m dual-LiDAR top-down map and returns
-one signed in-place turn such as `turn: -72`, relative to the orange dog
-heading. Positive angles turn left and negative angles turn right.
+`./tools/start_vlm_pixel_shadow.sh`. The VLM makes one low-reasoning request,
+returns a normalized floor pixel, and the node locks that point in the world.
 The launcher now defaults to the multimodal
 `unsloth/Qwen3.5-27B-GGUF` llama.cpp server behind an SSH tunnel to
 `AnyaCoder@10.126.62.90:127.0.0.1:8001`. Set
@@ -172,36 +145,16 @@ rate, so its image marker follows naturally as Go2 moves. The pin and ray are
 published on `/vlm_pixel_shadow`, while the live debug image is published on
 `/go2/front_camera/vlm_point_overlay`. The prompt targets a visible mid-range
 ground point rather than the farthest visible ground. Targets farther than
-`SCAN_VLM_PIXEL_MAX_DISTANCE` (default `4.5` m from robot center) are rejected
+`SCAN_VLM_PIXEL_MAX_DISTANCE` (default `5.5` m from robot center) are rejected
 and never locked.
 
 Navigation is approval-gated. A locked point does not publish anything to
 `/move_base_simple/goal` until `批准并发送到 SCAN` is clicked in the
 `VLM Approval` RViz panel. Approval publishes exactly one goal to SCAN;
-an approved top-down turn instead calls the native Unitree Sport yaw API at
-100 Hz and leaves `/move_base_simple/goal` untouched. When the turn finishes,
-the old target and markers are cleared, and the camera is observed again before
-the next VLM decision.
-`让 VLM 重选` clears the locked point, marker, and approval state, captures a
-fresh text-free front-camera image and 10 m point-cloud image with the current
-`/LIO/odom_vehicle` pose, and sends the two images separately in camera-then-map
-order. The long-running collector holds only the latest five seconds of MID-360
-and Go2 native LiDAR frames in memory. It writes no repeated images; every VLM
-query or reselect triggers one on-demand render. Both LiDARs are transformed to
-a shared world frame using each frame's own odometry stamp, fused there, and then
-transformed once into the current Go2 IMU frame. Floor returns are gray,
-obstacles are green/cyan, and returns above 1.20 m are removed before rendering.
-The model returns no route list or candidate enumeration. For normal movement
-the node preserves the model-selected normalized camera point as the world
-target and only validates that gray floor exists within 0.20 m and that the
-center is not a green obstacle. SCAN-Planner remains responsible for the actual
-path and collision checks.
-SCAN still performs its normal planning, collision checks, and emergency stop.
-Set `SCAN_VLM_DRIVE=0` for display-only validation.
-
-The current general-purpose VLM was not trained on this rendered top-down map.
-Camera-point projection is the primary path. Top-down angles remain
-approval-gated because their direction and magnitude can be inaccurate.
+`让 VLM 重选` clears the locked point, marker, and approval state, then
+requests a new low-reasoning selection. SCAN still performs its normal
+planning, collision checks, and emergency stop. Set `SCAN_VLM_DRIVE=0` for
+display-only validation.
 
 Build the workstation node once:
 
@@ -338,10 +291,9 @@ pcd_save:
 To save the dense map together with the path points while the stack is still
 running, use `save_relocalization_bundle.sh` as described above.
 
-Set `SCAN_SAVE_MAP_ON_STOP=1` to save the raw dense map before
-`stop_scan_stack.sh` stops FAST-LIO2. Saving is disabled by default to avoid
-writing a large PCD on every restart. Longer scans use more RAM until the final
-voxel filter runs.
+`stop_scan_stack.sh` saves the raw dense map automatically before stopping
+FAST-LIO2.
+Longer scans use more RAM until the final voxel filter runs.
 
 Reference DDS configurations:
 

@@ -17,6 +17,7 @@ def _start_rviz(context):
         "sim": os.path.join(share, "rviz", "default.rviz"),
         "real": os.path.join(share, "rviz", "default_real.rviz"),
         "go2": os.path.join(share, "rviz", "default_real.rviz"),
+        "bev": os.path.join(share, "rviz", "bev_view.rviz"),
     }
     config = configs.get(selection, selection)
     if not os.path.isfile(config):
@@ -25,7 +26,7 @@ def _start_rviz(context):
         Node(
             package="rviz2",
             executable="rviz2",
-            name="rviz2",
+            name="bev_rviz" if selection == "bev" else "rviz2",
             output="screen",
             arguments=["-d", config],
             parameters=[{"use_sim_time": LaunchConfiguration("use_sim_time")}],
@@ -40,7 +41,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "rviz_config",
                 default_value="default",
-                description="default, sim, real, go2, or an absolute .rviz path",
+                description="default, sim, real, go2, bev, or an absolute .rviz path",
             ),
             OpaqueFunction(function=_start_rviz),
         ]

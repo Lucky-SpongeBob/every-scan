@@ -55,7 +55,7 @@ add_library(vlm_approval_panel SHARED
   include/plan_manage/vlm_approval_panel.hpp)
 target_include_directories(vlm_approval_panel PRIVATE include)
 ament_target_dependencies(vlm_approval_panel
-  rclcpp rviz_common sensor_msgs std_msgs jsoncpp)
+  nav_msgs rclcpp rviz_common std_msgs jsoncpp)
 target_link_libraries(vlm_approval_panel
   Qt5::Widgets jsoncpp_lib)
 pluginlib_export_plugin_description_file(rviz_common
@@ -78,24 +78,19 @@ install(TARGETS vlm_approval_panel
   LIBRARY DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} OPTIONAL)
-install(FILES launch/default.rviz launch/default_real.rviz
+install(FILES launch/default.rviz launch/default_real.rviz launch/bev_view.rviz
   DESTINATION share/${PROJECT_NAME}/rviz OPTIONAL)
 install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
+  scripts/bev_map_node.py
   scripts/vlm_common.py
   scripts/vlm_pixel_shadow.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
 if(BUILD_TESTING)
   find_package(launch_testing_ament_cmake REQUIRED)
-  find_package(ament_cmake_pytest REQUIRED)
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
-  ament_add_pytest_test(test_vlm_common test/test_vlm_common.py)
-  ament_add_pytest_test(
-    test_vlm_topdown_projection
-    test/test_vlm_topdown_projection.py
-  )
 endif()
 
 ament_package()

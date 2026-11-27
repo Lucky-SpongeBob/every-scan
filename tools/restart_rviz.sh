@@ -111,4 +111,9 @@ fi
 
 printf 'TCP 客户端已就绪，打开 RViz。\n'
 cd "$LOCAL_WS"
+mkdir -p "$LOCAL_LOG_DIR"
+setsid -f bash -c \
+  "cd $(printf '%q' "$LOCAL_WS") && exec ros2 launch scan_planner rviz.launch.py rviz_config:=bev" \
+  >"$LOCAL_LOG_DIR/bev_rviz.log" 2>&1 </dev/null
+sleep 1
 exec ros2 launch scan_planner rviz.launch.py rviz_config:=real

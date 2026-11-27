@@ -10,11 +10,10 @@
 # ROS runtime state
 /.ros/
 /maps/
+/map.pcd
 *.bag
 *.db3
 *.mcap
-/debug/pointcloud_views/
-/debug/calibration/
 
 # Local perception models and runtime environments
 /perception/.venv/
@@ -45,6 +44,12 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
+
+# Local credentials
+.env
+.env.*
+*.pem
+*.key
 
 # Locally copied legacy dependencies. The ROS 2 build uses system GLFW, GLEW,
 # OpenGL and GLM packages instead; see README.md for installation commands.

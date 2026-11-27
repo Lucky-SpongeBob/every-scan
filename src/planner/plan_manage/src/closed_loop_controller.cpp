@@ -54,6 +54,9 @@ public:
     recovery_sub_ = create_subscription<std_msgs::msg::Float32>(
         "planning/recovery_backup", 10,
         std::bind(&ClosedLoopController::recoveryCallback, this, std::placeholders::_1));
+    pause_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/go2_execution_pause", 10,
+        std::bind(&ClosedLoopController::pauseCallback, this, std::placeholders::_1));
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
     recovery_done_pub_ = create_publisher<std_msgs::msg::Bool>("planning/recovery_done", 10);
@@ -124,6 +127,26 @@ private:
                 distance, recovery_speed_);
   }
 
+  void pauseCallback(const std_msgs::msg::Bool::ConstSharedPtr msg)
+  {
+    if (msg->data && !paused_)
+    {
+      receive_traj_ = false;
+      recovery_active_ = false;
+      stop_hold_ticks_ = 0;
+      publishStop();
+      RCLCPP_WARN(get_logger(), "Execution paused by VLM recovery control");
+    }
+    else if (!msg->data && paused_)
+    {
+      receive_traj_ = false;
+      recovery_active_ = false;
+      stop_hold_ticks_ = 0;
+      RCLCPP_INFO(get_logger(), "Execution pause released");
+    }
+    paused_ = msg->data;
+  }
+
   void bsplineCallback(const scan_planner_msgs::msg::Bspline::ConstSharedPtr msg)
   {
     if (msg->pos_pts.empty() || msg->knots.empty() || msg->order <= 0)
@@ -160,6 +183,10 @@ private:
 
   void cmdCallback()
   {
+    if (paused_)
+    {
+      return;
+    }
     if (recovery_active_)
     {
       if (now() >= recovery_end_time_)
@@ -231,10 +258,12 @@ private:
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr recovery_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr pause_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   bool receive_traj_{false};
   bool have_odom_{false};
   bool recovery_active_{false};
+  bool paused_{false};
   std::vector<UniformBspline> traj_;
   double traj_duration_{0.0};
   std::int64_t traj_id_{0};

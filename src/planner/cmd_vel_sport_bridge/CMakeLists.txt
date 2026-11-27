@@ -13,12 +13,14 @@ find_package(ament_cmake REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(unitree_api REQUIRED)
+find_package(unitree_go REQUIRED)
 
 add_executable(cmd_vel_sport_bridge src/cmd_vel_sport_bridge.cpp)
 ament_target_dependencies(cmd_vel_sport_bridge
   geometry_msgs
   rclcpp
-  unitree_api)
+  unitree_api
+  unitree_go)
 
 install(TARGETS cmd_vel_sport_bridge
   DESTINATION lib/${PROJECT_NAME})

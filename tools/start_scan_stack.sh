@@ -346,12 +346,12 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_OVERLAY_WIDTH=0                 组合画面输出宽度；0 表示保持 1280x720
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
-  SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 落点节点
+  SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 候选点节点
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
-  GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.77.2
+  GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.77.18
 EOF
       exit 0
       ;;
@@ -421,8 +421,12 @@ wait_for_remote_node /cmd_vel_sport_bridge 25 || \
   { show_remote_log "$REMOTE_LOG_DIR/cmd_vel_sport.log"; die "cmd_vel_sport_bridge 未启动"; }
 
 printf '[6/8] 启动 Wi-Fi TCP 状态桥\n'
+BRIDGE_CLIENT_IP=$(
+  ip -4 route get "$GO2_WIFI_HOST" 2>/dev/null | \
+    awk '{for (i = 1; i <= NF; ++i) if ($i == "src") {print $(i + 1); exit}}'
+)
 start_remote wifi_bridge "$REMOTE_ROOT" \
-  "$REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT"
+  "$REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT --allow-client $BRIDGE_CLIENT_IP"
 wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
   { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
 start_local wifi_bridge \
@@ -432,6 +436,11 @@ wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi clock offset" 25 || \
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
 wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
+printf '启动 BEV 俯视投影...\n'
+start_local bev_map \
+  "$LOCAL_PYTHON_EXECUTABLE $LOCAL_WS/install/scan_planner/lib/scan_planner/bev_map_node.py"
+wait_local_topic /bev_map/image 10 || \
+  die "BEV 俯视投影未启动"
 if (( CAMERA_ENABLED == 1 )); then
   front_camera_start "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
   if wait_local_topic "$CAMERA_TOPIC" 8; then
@@ -516,4 +525,7 @@ printf '仅重开 RViz: %s\n\n' "$SCRIPT_DIR/restart_rviz.sh"
 
 CLEANUP_ON_FAILURE=0
 cd "$LOCAL_WS"
+start_local bev_rviz \
+  "ros2 launch scan_planner rviz.launch.py rviz_config:=bev"
+sleep 1
 exec ros2 launch scan_planner rviz.launch.py rviz_config:=real

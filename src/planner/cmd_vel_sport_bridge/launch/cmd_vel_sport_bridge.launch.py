@@ -14,7 +14,11 @@ def generate_launch_description():
                     {
                         "cmd_vel_topic": "/cmd_vel",
                         "sport_request_topic": "/api/sport/request",
+                        "imu_yaw_topic": "/go2/imu_yaw",
                         "api_id": 1008,
+                        "repeat_rate_hz": 100.0,
+                        "command_hold_time": 0.25,
+                        "command_timeout": 0.5,
                     }
                 ],
             )

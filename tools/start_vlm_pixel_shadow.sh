@@ -10,15 +10,9 @@ LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 SCRIPT=${SCAN_VLM_PIXEL_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/vlm_pixel_shadow.py}
-ROLLING_TOPDOWN_SCRIPT=${SCAN_ROLLING_TOPDOWN_SCRIPT:-$LOCAL_WS/debug/tools/start_rolling_topdown.sh}
 INTERVAL=${SCAN_VLM_PIXEL_INTERVAL:-8}
-MAX_DISTANCE=${SCAN_VLM_PIXEL_MAX_DISTANCE:-4.5}
-MAX_OUTPUT_TOKENS=${SCAN_VLM_MAX_OUTPUT_TOKENS:-128}
+MAX_DISTANCE=${SCAN_VLM_PIXEL_MAX_DISTANCE:-5.5}
 DRIVE=${SCAN_VLM_DRIVE:-1}
-TURN_SCRIPT=${SCAN_VLM_TURN_SCRIPT:-$LOCAL_WS/tools/run_sport_turn.sh}
-TURN_YAW_RATE=${SCAN_VLM_TURN_YAW_RATE:-1.0}
-TURN_COMMAND_RATE=${SCAN_VLM_TURN_COMMAND_RATE:-100}
-TURN_TIMEOUT=${SCAN_VLM_TURN_TIMEOUT:-30}
 API_BACKEND=${SCAN_VLM_API_BACKEND:-llama_cpp}
 API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
@@ -94,26 +88,17 @@ export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file://$LOCAL_DDS_CONFIG
 export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
 
-"$ROLLING_TOPDOWN_SCRIPT"
-
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py' quiet
 launcher=(
   "$PYTHON_EXECUTABLE"
   "$SCRIPT"
   --interval "$INTERVAL"
   --max-target-distance "$MAX_DISTANCE"
-  --max-output-tokens "$MAX_OUTPUT_TOKENS"
   --api-url "$API_URL"
   --model "$API_MODEL"
-  --turn-script "$TURN_SCRIPT"
-  --turn-yaw-rate "$TURN_YAW_RATE"
-  --turn-command-rate "$TURN_COMMAND_RATE"
-  --turn-timeout "$TURN_TIMEOUT"
 )
-if [[ "$API_BACKEND" == "llama_cpp" ]]; then
-  # Keep the visual decision short and prevent hidden reasoning from delaying
-  # the coordinate.
-  launcher+=(--reasoning-effort none --disable-thinking)
+if [[ "${SCAN_VLM_ENABLE_THINKING:-0}" == "1" ]]; then
+  launcher+=(--enable-thinking)
 fi
 if [[ "$DRIVE" != "0" ]]; then
   launcher+=(--drive)
@@ -132,7 +117,7 @@ pgrep -f 'vlm_pixel_shadow\.py' >/dev/null 2>&1 || {
 if [[ "$DRIVE" == "0" ]]; then
   printf 'VLM 像素节点已启动（不发布运动目标）\n'
 else
-  printf 'VLM 节点已启动（落点或原地转向必须经 RViz 面板批准）\n'
+  printf 'VLM 像素节点已启动（候选点必须经 RViz 面板批准）\n'
 fi
 printf '模型后端: %s (%s, %s)\n' "$API_BACKEND" "$API_MODEL" "$API_URL"
 printf '地图标记: /vlm_pixel_shadow\n'

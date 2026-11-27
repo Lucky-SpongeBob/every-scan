@@ -11,6 +11,7 @@ import argparse
 import collections
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -33,7 +34,7 @@ from geometry_msgs.msg import (
 )
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import JointState, PointCloud2
-from std_msgs.msg import Float32, String
+from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
@@ -67,6 +68,7 @@ UPLINK = [
     Topic("/tf", "tf2_msgs/msg/TFMessage", TFMessage, "tf"),
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
+    Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
     Topic("/LIO/odom_imu", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic(
         "/LIO/relocalized/odom_vehicle",
@@ -99,6 +101,11 @@ DOWNLINK = [
     Topic("/move_base_simple/goal", "geometry_msgs/msg/PoseStamped", PoseStamped),
     Topic("/clicked_point", "geometry_msgs/msg/PointStamped", PointStamped),
     Topic("/cmd_vel", "geometry_msgs/msg/Twist", Twist),
+    Topic(
+        "/planning/go2_execution_pause",
+        "std_msgs/msg/Bool",
+        Bool,
+    ),
     Topic(
         "/initialpose",
         "geometry_msgs/msg/PoseWithCovarianceStamped",
@@ -409,7 +416,8 @@ class ServerNode(Node):
             message = deserialize_message(payload, spec.message_cls)
             with self._downlink_lock:
                 self.downlink_publishers[topic].publish(message)
-            self.get_logger().info("downlink %s -> dog graph" % topic)
+            if topic != "/cmd_vel":
+                self.get_logger().info("downlink %s -> dog graph" % topic)
         except Exception:
             self.get_logger().error("downlink failed for %s\n%s" % (topic, traceback.format_exc()))
 
@@ -456,12 +464,12 @@ def serve_connection(conn, peer, node):
     node.store.add_client(session)
     session.start()
     try:
-        conn.settimeout(1.0)
+        conn.settimeout(30.0)
         while not session.stop_event.is_set() and rclpy.ok():
-            try:
-                frame = recv_frame(conn, time.monotonic() + 1.0)
-            except TimeoutError:
+            readable, _, _ = select.select([conn], [], [], 1.0)
+            if not readable:
                 continue
+            frame = recv_frame(conn, time.monotonic() + 5.0)
             if frame is None:
                 break
             node.publish_downlink(*frame)
@@ -507,6 +515,13 @@ def run_server(args):
             try:
                 conn, peer = server.accept()
             except socket.timeout:
+                continue
+            if args.allow_client and peer[0] != args.allow_client:
+                node.get_logger().warning(
+                    "Rejecting bridge client %s; allowed client is %s"
+                    % (peer[0], args.allow_client)
+                )
+                conn.close()
                 continue
             client_threads = {thread for thread in client_threads if thread.is_alive()}
             thread = threading.Thread(
@@ -570,7 +585,8 @@ class ClientNode(Node):
             try:
                 with self._send_lock:
                     conn.sendall(frame)
-                self.get_logger().info("downlink %s -> Go2" % spec.name)
+                if spec.name != "/cmd_vel":
+                    self.get_logger().info("downlink %s -> Go2" % spec.name)
             except OSError as exc:
                 self.get_logger().error("send %s failed: %s" % (spec.name, exc))
 
@@ -632,7 +648,7 @@ def run_client(args):
                 continue
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            conn.settimeout(10.0)
+            conn.settimeout(30.0)
             node.get_logger().info("connected to Go2 Wi-Fi bridge %s:%d" % (args.host, args.port))
             try:
                 while rclpy.ok():
@@ -683,9 +699,14 @@ def main():
     mode.add_argument("--client", action="store_true")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument(
-        "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.77.2")
+        "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.77.18")
     )
     parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument(
+        "--allow-client",
+        default=os.environ.get("SCAN_BRIDGE_ALLOW_CLIENT", ""),
+        help="only accept this client IP for --server",
+    )
     parser.add_argument(
         "--topics",
         default="",
