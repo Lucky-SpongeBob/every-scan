@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Project the SCAN occupancy cloud into an ego-centric BEV image."""
+"""Publish a clean ego-centric BEV road-structure image."""
 
 import argparse
 import math
 import threading
-import time
 
 import cv2
 import numpy as np
@@ -14,7 +13,6 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, PointCloud2
-from sensor_msgs_py import point_cloud2
 from std_msgs.msg import String
 from tf2_ros import StaticTransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
@@ -45,8 +43,6 @@ class BevMapNode(Node):
         self.latest_inflated = None
         self.latest_scan = None
         self.latest_odom = None
-        self.cached_inflated_mask = None
-        self.cached_inflated_at = 0.0
         self.range_m = args.range_m
 
         self.create_subscription(
@@ -99,16 +95,8 @@ class BevMapNode(Node):
         self.tf_broadcaster.sendTransform(transform)
         self.create_timer(1.0 / args.rate, self.render)
         self.get_logger().info(
-            "BEV map ready: %s + %s + %s + %s -> %s, %s, %s"
-            % (
-                args.cloud_topic,
-                args.inflate_topic,
-                args.scan_topic,
-                args.odom_topic,
-                args.image_topic,
-                args.grid_topic,
-                args.marker_topic,
-            )
+            "Clean BEV map ready: %s -> %s"
+            % (args.cloud_topic, args.image_topic)
         )
 
     def cloud_callback(self, message):
@@ -122,6 +110,10 @@ class BevMapNode(Node):
     def scan_callback(self, message):
         with self.lock:
             self.latest_scan = message
+
+    def odom_callback(self, message):
+        with self.lock:
+            self.latest_odom = message
 
     def zoom_callback(self, message):
         command = message.data.strip().lower()
@@ -140,28 +132,83 @@ class BevMapNode(Node):
                 self.range_m = self.args.range_m
             else:
                 return
-            self.cached_inflated_mask = None
-            self.cached_inflated_at = 0.0
-        self.get_logger().info(
-            "BEV range: %.1f m" % self.range_m
-        )
+        self.get_logger().info("BEV range: %.1f m" % self.range_m)
 
-    def odom_callback(self, message):
-        with self.lock:
-            self.latest_odom = message
+    @staticmethod
+    def _read_xyz(message):
+        fields = {
+            field.name: (field.offset, field.datatype)
+            for field in message.fields
+        }
+        if not all(
+            name in fields and fields[name][1] == 7
+            for name in ("x", "y", "z")
+        ):
+            return None
+        dtype = np.dtype(
+            {
+                "names": ["x", "y", "z"],
+                "formats": ["<f4", "<f4", "<f4"],
+                "offsets": [
+                    fields["x"][0],
+                    fields["y"][0],
+                    fields["z"][0],
+                ],
+                "itemsize": message.point_step,
+            }
+        )
+        count = int(message.width) * int(message.height)
+        cloud = np.frombuffer(
+            message.data,
+            dtype=dtype,
+            count=count,
+        )
+        points = np.column_stack(
+            (cloud["x"], cloud["y"], cloud["z"])
+        ).astype(np.float64, copy=False)
+        return points[np.isfinite(points).all(axis=1)]
+
+    @staticmethod
+    def _estimate_ground_z(points_z):
+        if points_z.size < 20:
+            return None
+        low_limit = float(np.percentile(points_z, 40.0))
+        low_z = points_z[points_z <= low_limit]
+        if low_z.size == 0:
+            low_z = points_z
+        bins = np.round(low_z / 0.05) * 0.05
+        values, counts = np.unique(bins, return_counts=True)
+        return float(values[int(np.argmax(counts))])
+
+    @staticmethod
+    def _largest_component_near_center(mask, center, seed_radius):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mask,
+            8,
+        )
+        if count <= 1:
+            return mask
+        y0 = max(0, center - seed_radius)
+        y1 = min(mask.shape[0], center + seed_radius + 1)
+        x0 = max(0, center - seed_radius)
+        x1 = min(mask.shape[1], center + seed_radius + 1)
+        seed = labels[y0:y1, x0:x1]
+        seed_values = seed[seed > 0]
+        if seed_values.size:
+            keep = int(np.bincount(seed_values).argmax())
+        else:
+            keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        return (labels == keep).astype(np.uint8) * 255
 
     def render(self):
         with self.lock:
             cloud = self.latest_cloud
-            inflated = self.latest_inflated
-            scan = self.latest_scan
             odom = self.latest_odom
-        if cloud is None or inflated is None or odom is None:
+            range_m = self.range_m
+        if cloud is None or odom is None:
             return
 
         size = self.args.size
-        with self.lock:
-            range_m = self.range_m
         px_per_m = size / range_m
         center = size // 2
         position = odom.pose.pose.position
@@ -170,345 +217,158 @@ class BevMapNode(Node):
         sin_yaw = math.sin(yaw)
         half = range_m / 2.0
 
-        def read_xyz(message):
-            fields = {
-                field.name: (field.offset, field.datatype)
-                for field in message.fields
-            }
-            if not all(
-                name in fields and fields[name][1] == 7
-                for name in ("x", "y", "z")
-            ):
-                return None
-            dtype = np.dtype(
-                {
-                    "names": ["x", "y", "z"],
-                    "formats": ["<f4", "<f4", "<f4"],
-                    "offsets": [
-                        fields["x"][0],
-                        fields["y"][0],
-                        fields["z"][0],
-                    ],
-                    "itemsize": message.point_step,
-                }
-            )
-            count = int(message.width) * int(message.height)
-            cloud = np.frombuffer(
-                message.data,
-                dtype=dtype,
-                count=count,
-            )
-            points = np.column_stack(
-                (cloud["x"], cloud["y"], cloud["z"])
-            ).astype(np.float64, copy=False)
-            return points[np.isfinite(points).all(axis=1)]
-
-        def project(message, stride=1):
-            points = read_xyz(message)
-            if points is None or points.shape[0] == 0:
-                return None
-            if points.ndim != 2 or points.shape[0] == 0:
-                return None
-            points = points[::stride]
-            dx = points[:, 0] - float(position.x)
-            dy = points[:, 1] - float(position.y)
-            forward = dx * cos_yaw + dy * sin_yaw
-            left = -dx * sin_yaw + dy * cos_yaw
-            valid = (
-                (np.abs(forward) <= half)
-                & (np.abs(left) <= half)
-            )
-            u = np.rint(center - left * px_per_m).astype(np.int32)
-            v = np.rint(center - forward * px_per_m).astype(np.int32)
-            valid &= (u >= 0) & (u < size) & (v >= 0) & (v < size)
-            return (
-                u[valid],
-                v[valid],
-                points[valid, 2] - float(position.z),
-            )
-
-        actual = project(cloud)
-        if actual is None:
+        points = self._read_xyz(cloud)
+        if points is None or points.shape[0] == 0:
             return
 
-        scan_ground = None
-        scan_obstacles = None
-        if scan is not None:
-            scan_points = read_xyz(scan)
-            if scan_points is None:
-                scan_points = np.empty((0, 3), dtype=np.float64)
-            if scan_points.ndim == 2 and scan_points.shape[0] > 20:
-                ground_z = float(np.percentile(scan_points[:, 2], 10))
-                ground = scan_points[
-                    scan_points[:, 2] <= ground_z + 0.12
-                ]
-                obstacles = scan_points[
-                    scan_points[:, 2] > ground_z + 0.22
-                ]
-                scan_ground = (
-                    ground[:, 0],
-                    ground[:, 1],
-                )
-                scan_obstacles = (
-                    obstacles[:, 0],
-                    obstacles[:, 1],
-                )
+        dx = points[:, 0] - float(position.x)
+        dy = points[:, 1] - float(position.y)
+        forward = dx * cos_yaw + dy * sin_yaw
+        left = -dx * sin_yaw + dy * cos_yaw
+        valid = (
+            (np.abs(forward) <= half)
+            & (np.abs(left) <= half)
+        )
+        u = np.rint(center - left * px_per_m).astype(np.int32)
+        v = np.rint(center - forward * px_per_m).astype(np.int32)
+        valid &= (u >= 0) & (u < size) & (v >= 0) & (v < size)
+        if not np.any(valid):
+            return
+        u = u[valid]
+        v = v[valid]
+        points_z = points[valid, 2]
 
-        actual_mask = np.zeros((size, size), dtype=np.uint8)
-        height_map = np.zeros((size, size), dtype=np.float32)
-        if actual[0].size:
-            actual_mask[actual[1], actual[0]] = 255
-            np.maximum.at(
-                height_map,
-                (actual[1], actual[0]),
-                actual[2],
-            )
-        now = time.monotonic()
-        if (
-            self.cached_inflated_mask is None
-            or now - self.cached_inflated_at >= 0.5
-        ):
-            inflated_mask = np.zeros((size, size), dtype=np.uint8)
-            inflated_points = project(inflated, stride=2)
-            if inflated_points is not None and inflated_points[0].size:
-                inflated_mask[
-                    inflated_points[1], inflated_points[0]
-                ] = 255
-            inflated_mask = cv2.morphologyEx(
-                inflated_mask,
-                cv2.MORPH_CLOSE,
-                np.ones((3, 3), np.uint8),
-            )
-            self.cached_inflated_mask = inflated_mask
-            self.cached_inflated_at = now
-        else:
-            inflated_mask = self.cached_inflated_mask
+        ground_z = self._estimate_ground_z(points_z)
+        if ground_z is None:
+            return
 
-        def scan_mask(points_xy):
-            mask = np.zeros((size, size), dtype=np.uint8)
-            if points_xy is None or len(points_xy[0]) == 0:
-                return mask
-            forward = points_xy[0]
-            left = points_xy[1]
-            valid = (
-                (np.abs(forward) <= half)
-                & (np.abs(left) <= half)
-            )
-            u = np.rint(center - left * px_per_m).astype(np.int32)
-            v = np.rint(center - forward * px_per_m).astype(np.int32)
-            valid &= (u >= 0) & (u < size) & (v >= 0) & (v < size)
-            mask[v[valid], u[valid]] = 255
-            return mask
-
-        scan_ground_mask = cv2.dilate(
-            scan_mask(scan_ground),
-            np.ones((5, 5), np.uint8),
-        )
-        scan_obstacle_mask = cv2.dilate(
-            scan_mask(scan_obstacles),
-            np.ones((3, 3), np.uint8),
-        )
-        actual_display = cv2.dilate(
-            actual_mask,
-            np.ones((3, 3), np.uint8),
-        )
-        inflated_eroded = cv2.erode(
-            inflated_mask,
-            np.ones((5, 5), np.uint8),
-        )
-        inflated_boundary = inflated_mask & (~inflated_eroded)
-
-        free = (actual_display == 0).astype(np.uint8)
-        clearance = (
-            cv2.distanceTransform(free, cv2.DIST_L2, 5)
-            / px_per_m
-        )
         yy, xx = np.ogrid[:size, :size]
         circle = (
             (xx - center) ** 2 + (yy - center) ** 2
-            <= (center - 3) ** 2
+            <= (center - 2) ** 2
         )
 
-        visible_ground = cv2.dilate(
-            scan_ground_mask,
-            np.ones((15, 15), np.uint8),
+        ground_mask = np.zeros((size, size), dtype=np.uint8)
+        ground_points = np.abs(points_z - ground_z) <= 0.14
+        if np.any(ground_points):
+            ground_mask[v[ground_points], u[ground_points]] = 255
+        ground_mask = cv2.dilate(
+            ground_mask,
+            np.ones((7, 7), np.uint8),
         )
-        blocked = (
-            (actual_display > 0)
-            | (scan_obstacle_mask > 0)
-            | (inflated_mask > 0)
+        ground_mask = cv2.morphologyEx(
+            ground_mask,
+            cv2.MORPH_CLOSE,
+            np.ones((21, 21), np.uint8),
         )
-        corridor = (
-            circle
-            & (visible_ground > 0)
-            & (~blocked)
-        ).astype(np.uint8) * 255
-        corridor = cv2.morphologyEx(
-            corridor,
+        ground_mask = cv2.morphologyEx(
+            ground_mask,
+            cv2.MORPH_OPEN,
+            np.ones((9, 9), np.uint8),
+        )
+        ground_mask[~circle] = 0
+
+        obstacle_mask = np.zeros((size, size), dtype=np.uint8)
+        obstacle_points = points_z > ground_z + 0.20
+        if np.any(obstacle_points):
+            obstacle_mask[v[obstacle_points], u[obstacle_points]] = 255
+        obstacle_mask = cv2.dilate(
+            obstacle_mask,
+            np.ones((7, 7), np.uint8),
+        )
+        obstacle_mask = cv2.morphologyEx(
+            obstacle_mask,
             cv2.MORPH_CLOSE,
             np.ones((9, 9), np.uint8),
         )
-        corridor = cv2.morphologyEx(
-            corridor,
+        obstacle_mask = cv2.morphologyEx(
+            obstacle_mask,
             cv2.MORPH_OPEN,
-            np.ones((3, 3), np.uint8),
+            np.ones((5, 5), np.uint8),
         )
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            corridor,
-            8,
-        )
-        if count > 1:
-            seed = labels[
-                max(0, center - 20):min(size, center + 20),
-                max(0, center - 20):min(size, center + 20),
-            ]
-            seed_values = seed[seed > 0]
-            if seed_values.size:
-                keep = int(np.bincount(seed_values).argmax())
-            else:
-                keep = 1 + int(np.argmax(stats[1:, 4]))
-            corridor = (labels == keep).astype(np.uint8) * 255
+        obstacle_mask[~circle] = 0
 
-        if np.count_nonzero(corridor) < 500:
-            corridor = (
-                circle
-                & (actual_display == 0)
-                & (inflated_mask == 0)
-                & (clearance > 0.35)
-            ).astype(np.uint8) * 255
-
-        corridor_contours, _ = cv2.findContours(
-            corridor,
-            cv2.RETR_LIST,
-            cv2.CHAIN_APPROX_SIMPLE,
+        road_mask = ground_mask & (~obstacle_mask)
+        cv2.circle(
+            road_mask,
+            (center, center),
+            max(10, int(round(0.42 * px_per_m))),
+            255,
+            -1,
         )
-        obstacle_contours, _ = cv2.findContours(
-            inflated_mask,
+        road_mask = self._largest_component_near_center(
+            road_mask,
+            center,
+            max(12, int(round(0.8 * px_per_m))),
+        )
+
+        near_size = max(31, int(round(1.1 * px_per_m)) | 1)
+        near_road = cv2.dilate(
+            road_mask,
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE,
+                (near_size, near_size),
+            ),
+        )
+        obstacle_display = obstacle_mask & near_road
+
+        road_contours, _ = cv2.findContours(
+            road_mask,
             cv2.RETR_EXTERNAL,
             cv2.CHAIN_APPROX_SIMPLE,
         )
-        if hasattr(cv2, "ximgproc"):
-            skeleton_size = 200
-            skeleton_small = cv2.resize(
-                corridor,
-                (skeleton_size, skeleton_size),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            skeleton_small = cv2.ximgproc.thinning(skeleton_small)
-            skeleton = cv2.resize(
-                skeleton_small,
-                (size, size),
-                interpolation=cv2.INTER_NEAREST,
-            )
-        else:
-            skeleton = cv2.morphologyEx(
-                corridor,
-                cv2.MORPH_GRADIENT,
-                np.ones((3, 3), np.uint8),
-            )
-        inner_radius = max(8, center - 12)
-        inner_mask = (
-            (xx - center) ** 2 + (yy - center) ** 2
-            <= inner_radius ** 2
-        )
-        skeleton[~inner_mask] = 0
-
-        image = np.full((size, size, 3), 30, dtype=np.uint8)
-        safe = circle & (actual_display == 0)
-        norm = np.clip(clearance / 1.2, 0.0, 1.0)
-        image[safe, 0] = (24 + 18 * norm[safe]).astype(np.uint8)
-        image[safe, 1] = (48 + 82 * norm[safe]).astype(np.uint8)
-        image[safe, 2] = (34 + 28 * norm[safe]).astype(np.uint8)
-
-        near = safe & (clearance < 0.35)
-        image[near] = (0, 120, 255)
-
-        ground_pixels = safe & (scan_ground_mask > 0)
-        image[ground_pixels, 1] = np.minimum(
-            255,
-            image[ground_pixels, 1].astype(np.int16) + 18,
-        ).astype(np.uint8)
-
-        corridor_pixels = corridor > 0
-        image[corridor_pixels, 1] = np.maximum(
-            image[corridor_pixels, 1],
-            105,
+        obstacle_contours, _ = cv2.findContours(
+            obstacle_display,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
         )
 
-        boundary_pixels = circle & (inflated_boundary > 0)
-        image[boundary_pixels] = (0, 220, 255)
+        image = np.full((size, size, 3), (25, 25, 28), dtype=np.uint8)
+        image[circle] = (31, 31, 34)
+        image[obstacle_display > 0] = (49, 51, 58)
+        image[road_mask > 0] = (103, 106, 102)
 
-        actual_pixels = circle & (actual_display > 0)
-        if np.any(actual_pixels):
-            image[actual_pixels, 0] = 20
-            image[actual_pixels, 1] = 20
-            image[actual_pixels, 2] = 255
-
-        scan_obstacle_pixels = (
-            circle
-            & (scan_obstacle_mask > 0)
-            & (actual_display == 0)
-        )
-        image[scan_obstacle_pixels] = (20, 20, 255)
-
-        overlay = image.copy()
-        for radius in range(1, int(half) + 1):
-            r = int(round(radius * px_per_m))
-            if r >= center:
-                break
-            cv2.circle(
-                overlay,
-                (center, center),
-                r,
-                (105, 105, 105),
-                1,
-                cv2.LINE_AA,
-            )
-        step = int(round(px_per_m))
-        for offset in range(-center, center + 1, step):
-            cv2.line(
-                overlay,
-                (center + offset, 0),
-                (center + offset, size - 1),
-                (80, 80, 80),
-                1,
-            )
-            cv2.line(
-                overlay,
-                (0, center + offset),
-                (size - 1, center + offset),
-                (80, 80, 80),
-                1,
-            )
-        image = cv2.addWeighted(image, 0.82, overlay, 0.18, 0.0)
-
-        for contour in corridor_contours:
-            if cv2.contourArea(contour) < 120:
+        for contour in road_contours:
+            if cv2.contourArea(contour) < 250:
                 continue
+            simplified = cv2.approxPolyDP(contour, 3.0, True)
             cv2.drawContours(
                 image,
-                [contour],
+                [simplified],
                 -1,
-                (30, 255, 30),
+                (232, 232, 226),
                 2,
                 cv2.LINE_AA,
             )
         for contour in obstacle_contours:
-            if cv2.contourArea(contour) < 80:
+            if cv2.contourArea(contour) < 280:
                 continue
+            simplified = cv2.approxPolyDP(contour, 2.5, True)
             cv2.drawContours(
                 image,
-                [contour],
+                [simplified],
                 -1,
-                (0, 70, 255),
+                (95, 98, 106),
                 1,
                 cv2.LINE_AA,
             )
-        skeleton_display = cv2.dilate(
-            skeleton,
-            np.ones((3, 3), np.uint8),
+
+        cv2.line(
+            image,
+            (center, center),
+            (center, center - int(round(0.5 * px_per_m))),
+            (45, 220, 45),
+            3,
+            cv2.LINE_AA,
         )
-        image[skeleton_display > 0] = (255, 255, 0)
+        cv2.circle(
+            image,
+            (center, center),
+            max(3, int(round(0.08 * px_per_m))),
+            (45, 220, 45),
+            -1,
+            cv2.LINE_AA,
+        )
 
         grid = OccupancyGrid()
         grid.header.stamp = self.get_clock().now().to_msg()
@@ -521,20 +381,25 @@ class BevMapNode(Node):
         grid.info.origin.orientation.w = 1.0
         values = np.full((size, size), -1, dtype=np.int8)
         values[circle] = 0
-        values[inflated_mask > 0] = 60
-        values[(actual_display > 0) | (scan_obstacle_mask > 0)] = 100
-        values[corridor > 0] = 0
+        values[obstacle_display > 0] = 100
+        values[road_mask > 0] = 0
         grid._data = np.flipud(values).tobytes()
         self.grid_pub.publish(grid)
 
-        def to_bev(u, v):
+        def to_bev(pixel_u, pixel_v):
             return (
-                (float(u) - center) / px_per_m,
-                (center - float(v)) / px_per_m,
+                (float(pixel_u) - center) / px_per_m,
+                (center - float(pixel_v)) / px_per_m,
                 0.04,
             )
 
-        def contour_marker(marker_id, contours, color, width):
+        def contour_marker(
+            marker_id,
+            contours,
+            color,
+            width,
+            min_area,
+        ):
             marker = Marker()
             marker.header.frame_id = "bev"
             marker.header.stamp = grid.header.stamp
@@ -547,26 +412,20 @@ class BevMapNode(Node):
             marker.color.r, marker.color.g, marker.color.b = color
             marker.color.a = 1.0
             for contour in contours:
-                if cv2.contourArea(contour) < 80:
-                    continue
-                bx, by, bw, bh = cv2.boundingRect(contour)
-                if (
-                    bx <= 4
-                    or by <= 4
-                    or bx + bw >= size - 4
-                    or by + bh >= size - 4
-                ):
+                if cv2.contourArea(contour) < min_area:
                     continue
                 simplified = cv2.approxPolyDP(
                     contour,
-                    1.5,
+                    3.0,
                     True,
                 )
-                points = simplified.reshape(-1, 2)
-                for index in range(len(points)):
-                    x0, y0, z0 = to_bev(*points[index])
+                contour_points = simplified.reshape(-1, 2)
+                for index in range(len(contour_points)):
+                    x0, y0, z0 = to_bev(*contour_points[index])
                     x1, y1, z1 = to_bev(
-                        *points[(index + 1) % len(points)]
+                        *contour_points[
+                            (index + 1) % len(contour_points)
+                        ]
                     )
                     marker.points.append(Point(x=x0, y=y0, z=z0))
                     marker.points.append(Point(x=x1, y=y1, z=z1))
@@ -575,39 +434,28 @@ class BevMapNode(Node):
         markers = MarkerArray()
         markers.markers.append(
             contour_marker(
-                1, corridor_contours, (0.0, 1.0, 0.0), 0.10
+                1,
+                road_contours,
+                (0.9, 0.9, 0.88),
+                0.10,
+                250,
             )
         )
         markers.markers.append(
             contour_marker(
-                2, obstacle_contours, (1.0, 0.1, 0.0), 0.08
+                2,
+                obstacle_contours,
+                (0.36, 0.38, 0.42),
+                0.08,
+                280,
             )
         )
-
-        skeleton_marker = Marker()
-        skeleton_marker.header.frame_id = "bev"
-        skeleton_marker.header.stamp = grid.header.stamp
-        skeleton_marker.ns = "bev_road_centerline"
-        skeleton_marker.id = 3
-        skeleton_marker.type = Marker.POINTS
-        skeleton_marker.action = Marker.ADD
-        skeleton_marker.pose.orientation.w = 1.0
-        skeleton_marker.scale.x = 0.12
-        skeleton_marker.scale.y = 0.12
-        skeleton_marker.color.g = 1.0
-        skeleton_marker.color.b = 1.0
-        skeleton_marker.color.a = 1.0
-        skeleton_y, skeleton_x = np.nonzero(skeleton)
-        for index in range(0, len(skeleton_x), 6):
-            x, y, z = to_bev(skeleton_x[index], skeleton_y[index])
-            skeleton_marker.points.append(Point(x=x, y=y, z=z))
-        markers.markers.append(skeleton_marker)
 
         robot_marker = Marker()
         robot_marker.header.frame_id = "bev"
         robot_marker.header.stamp = grid.header.stamp
         robot_marker.ns = "bev_robot"
-        robot_marker.id = 4
+        robot_marker.id = 3
         robot_marker.type = Marker.ARROW
         robot_marker.action = Marker.ADD
         robot_marker.pose.position.z = 0.08
@@ -623,75 +471,6 @@ class BevMapNode(Node):
         markers.markers.append(robot_marker)
         self.marker_pub.publish(markers)
 
-        cv2.line(
-            image,
-            (center, center),
-            (center, center - int(0.9 * px_per_m)),
-            (40, 230, 40),
-            3,
-            cv2.LINE_AA,
-        )
-        cv2.circle(
-            image, (center, center), int(0.17 * px_per_m), (40, 230, 40), -1,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            image,
-            "FWD",
-            (center - 18, 18),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (180, 180, 180),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            image,
-            "L",
-            (8, center + 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (180, 180, 180),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            image,
-            "R",
-            (size - 20, center + 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (180, 180, 180),
-            1,
-            cv2.LINE_AA,
-        )
-        info = "BEV %.0fm  obstacle_cells=%d  yaw=%+.1f deg" % (
-            range_m,
-            int(np.count_nonzero(actual_pixels)),
-            math.degrees(yaw),
-        )
-        cv2.putText(
-            image,
-            "green outline=drivable | cyan=centerline | red=blocked",
-            (8, 18),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (210, 210, 210),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.rectangle(image, (0, size - 28), (size - 1, size - 1), (20, 20, 20), -1)
-        cv2.putText(
-            image,
-            info,
-            (8, size - 9),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
-            (230, 230, 230),
-            1,
-            cv2.LINE_AA,
-        )
-
         message = Image()
         message.header.stamp = self.get_clock().now().to_msg()
         message.header.frame_id = "base"
@@ -700,7 +479,6 @@ class BevMapNode(Node):
         message.encoding = "bgr8"
         message.is_bigendian = 0
         message.step = size * 3
-        # Bypass GeneratedMessage's byte-by-byte sequence validation.
         message._data = image.tobytes()
         self.image_pub.publish(message)
 
@@ -717,10 +495,10 @@ def main():
     parser.add_argument("--grid-topic", default="/bev_map/occupancy")
     parser.add_argument("--marker-topic", default="/bev_map/markers")
     parser.add_argument("--zoom-topic", default="/bev_map/zoom")
-    parser.add_argument("--range-m", type=float, default=20.0)
-    parser.add_argument("--min-range-m", type=float, default=6.0)
-    parser.add_argument("--max-range-m", type=float, default=40.0)
-    parser.add_argument("--size", type=int, default=512)
+    parser.add_argument("--range-m", type=float, default=11.0)
+    parser.add_argument("--min-range-m", type=float, default=3.0)
+    parser.add_argument("--max-range-m", type=float, default=20.0)
+    parser.add_argument("--size", type=int, default=640)
     parser.add_argument("--rate", type=float, default=8.0)
     args = parser.parse_args()
     if (

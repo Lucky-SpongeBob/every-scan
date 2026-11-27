@@ -75,6 +75,7 @@ REMOTE
 
 printf '停止工作站 RViz...\n'
 stop_local_pgids "RViz" 'rviz2 .*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
+stop_local_pgids "BEV viewer" 'bev_viewer\.py'
 
 printf '停止工作站 Publish Point 记录器...\n'
 stop_local_pgids "Publish Point recorder" 'clicked_waypoint_recorder\.py'

@@ -525,7 +525,7 @@ printf '仅重开 RViz: %s\n\n' "$SCRIPT_DIR/restart_rviz.sh"
 
 CLEANUP_ON_FAILURE=0
 cd "$LOCAL_WS"
-start_local bev_rviz \
-  "ros2 launch scan_planner rviz.launch.py rviz_config:=bev"
+start_local bev_viewer \
+  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/bev_viewer.py"
 sleep 1
 exec ros2 launch scan_planner rviz.launch.py rviz_config:=real

@@ -1697,8 +1697,8 @@ class VlmPixelShadow(Node):
                     "label": (
                         "IMAGE BEV timestamp=%s age=%.2fs "
                         "robot-centered top-down; forward=up; "
-                        "green=drivable boundary; cyan=centerline; "
-                        "red=blocked"
+                        "light gray=drivable road; white outline=road "
+                        "boundary; dark gray=obstacle; green=robot heading"
                     )
                     % (
                         format_stamp(bev_header.stamp),
@@ -1760,11 +1760,11 @@ class VlmPixelShadow(Node):
             '"backup_distance_m":0.3,"confidence":0.8,'
             '"reason":"前方通道封死，需要后退恢复通行空间"}'
             "\nBEV俯视图说明：图像以机械狗为中心，上方为前进方向；"
-            "绿色轮廓表示可通行区域边界，青色线表示可通行中心线，"
-            "红色/橙色表示障碍物或不可通行区域，黄色线表示膨胀安全边界。"
-            "请利用BEV确认候选方向确实位于可通行走廊内，并让路径尽量靠近"
-            "青色中心线、远离红色障碍和黄色膨胀边界。若前视图像因贴墙、"
-            "桌椅遮挡而难以判断，应以BEV的道路结构作为补充依据。"
+            "浅灰色区域表示可通行道路，白色粗线表示道路边界，"
+            "深灰色块表示障碍物或不可通行区域，绿色箭头表示机械狗朝向。"
+            "请利用BEV确认候选方向位于浅灰色道路内，并避开白色边界外的"
+            "深灰色障碍区域。若前视图像因贴墙、桌椅遮挡而难以判断，"
+            "应以BEV的道路结构作为补充依据。"
             "注意：最终输出x、y必须仍然是CURRENT前置相机图像中的归一化"
             "像素坐标，不能返回BEV图像坐标。"
         )
