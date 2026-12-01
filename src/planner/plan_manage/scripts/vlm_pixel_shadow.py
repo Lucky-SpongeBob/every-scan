@@ -185,9 +185,6 @@ class VlmPixelShadow(Node):
         self.latest_image_header = None
         self.latest_bev_image = None
         self.latest_bev_header = None
-        self.image_history = deque(maxlen=3)
-        self.last_history_at = 0.0
-        self.query_history = deque(maxlen=2)
         self.latest_camera_info = None
         self.latest_cloud = None
         self.latest_cloud_header = None
@@ -327,15 +324,6 @@ class VlmPixelShadow(Node):
         with self.lock:
             self.latest_image = image
             self.latest_image_header = message.header
-            now = time.monotonic()
-            if (
-                now - self.last_history_at
-                >= self.args.history_interval
-            ):
-                self.image_history.append(
-                    (message.header.stamp, image.copy())
-                )
-                self.last_history_at = now
             locked_result = self.locked_result
             camera_info = self.latest_camera_info
         if locked_result is not None and camera_info is not None:
@@ -1238,38 +1226,18 @@ class VlmPixelShadow(Node):
             image = self.latest_image.copy()
             header = self.latest_image_header
             camera_info = self.latest_camera_info
-            current_key = stamp_key(header.stamp)
-            previous_queries = list(self.query_history)
-            camera_history = [
-                item
-                for item in self.image_history
-                if stamp_key(item[0]) != current_key
-            ]
-            history = list(previous_queries)
-            used = {stamp_key(item[0]) for item in history}
-            for item in reversed(camera_history):
-                key = stamp_key(item[0])
-                if key not in used and key != current_key:
-                    history.append(item)
-                    used.add(key)
-                if len(history) >= 2:
-                    break
-            history.sort(key=lambda item: stamp_ns(item[0]))
-            history = history[-2:]
-            if len(history) < 2:
-                return
             self.busy = True
             self.last_query_at = now
         threading.Thread(
             target=self.query_worker,
-            args=(image, header, camera_info, history),
+            args=(image, header, camera_info),
             name="vlm-pixel-query",
             daemon=True,
         ).start()
 
-    def query_worker(self, image, header, camera_info, history):
+    def query_worker(self, image, header, camera_info):
         try:
-            result = self.query(image, header, camera_info, history)
+            result = self.query(image, header, camera_info)
             if (
                 self.args.lock_target
                 and result.get("ok")
@@ -1397,9 +1365,6 @@ class VlmPixelShadow(Node):
                 )
         finally:
             with self.lock:
-                self.query_history.append(
-                    (header.stamp, image.copy())
-                )
                 self.busy = False
 
     def publish_goal(self, result):
@@ -1596,65 +1561,54 @@ class VlmPixelShadow(Node):
             String(data=json.dumps(approved_result, ensure_ascii=False))
         )
 
-    def query(self, image, header, camera_info, history):
-        frames = list(history[-2:]) + [(header.stamp, image)]
+    def query(self, image, header, camera_info):
         current_ns = stamp_ns(header.stamp)
         query_images = []
         frame_lines = []
-        query_image = None
-        for index, (stamp, frame_image) in enumerate(frames):
-            remaining = len(frames) - 1 - index
-            if remaining == 0:
-                label = "CURRENT"
-            elif remaining == 1:
-                label = "PREVIOUS"
-            else:
-                label = "PREVIOUS-%d" % remaining
-            age_s = max(
-                0.0, (current_ns - stamp_ns(stamp)) / 1e9
-            )
-            if (
-                self.args.vlm_image_width > 0
-                and frame_image.shape[1] > self.args.vlm_image_width
-            ):
-                scale = (
-                    self.args.vlm_image_width / frame_image.shape[1]
-                )
-                frame_image = cv2.resize(
-                    frame_image,
-                    (
-                        self.args.vlm_image_width,
-                        max(
-                            1,
-                            int(round(frame_image.shape[0] * scale)),
-                        ),
+        camera_image = image
+        if (
+            self.args.vlm_image_width > 0
+            and camera_image.shape[1] > self.args.vlm_image_width
+        ):
+            scale = self.args.vlm_image_width / camera_image.shape[1]
+            camera_image = cv2.resize(
+                camera_image,
+                (
+                    self.args.vlm_image_width,
+                    max(
+                        1,
+                        int(round(camera_image.shape[0] * scale)),
                     ),
-                    interpolation=cv2.INTER_AREA,
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        query_image = annotate_temporal_image(
+            camera_image,
+            "CURRENT_FRONT",
+            header.stamp,
+            0.0,
+        )
+        encoded_camera = cv2.imencode(
+            ".jpg",
+            query_image,
+            [
+                cv2.IMWRITE_JPEG_QUALITY,
+                self.args.vlm_jpeg_quality,
+            ],
+        )[1].tobytes()
+        query_images.append(
+            {
+                "label": (
+                    "IMAGE 1 CURRENT_FRONT timestamp=%s "
+                    "front fisheye camera; normalized pixel coordinates"
                 )
-            annotated = annotate_temporal_image(
-                frame_image, label, stamp, age_s
-            )
-            if remaining == 0:
-                query_image = annotated
-            encoded = cv2.imencode(
-                ".jpg",
-                annotated,
-                [
-                    cv2.IMWRITE_JPEG_QUALITY,
-                    self.args.vlm_jpeg_quality,
-                ],
-            )[1].tobytes()
-            query_images.append(
-                {
-                    "label": "IMAGE %s timestamp=%s age=%.2fs"
-                    % (label, format_stamp(stamp), age_s),
-                    "jpeg": encoded,
-                }
-            )
-            frame_lines.append(
-                "%s: %s (%.2fs before current)"
-                % (label, format_stamp(stamp), age_s)
-            )
+                % format_stamp(header.stamp),
+                "jpeg": encoded_camera,
+            }
+        )
+        frame_lines.append(
+            "CURRENT_FRONT: %s" % format_stamp(header.stamp)
+        )
 
         with self.lock:
             bev_image = (
@@ -1695,10 +1649,11 @@ class VlmPixelShadow(Node):
             query_images.append(
                 {
                     "label": (
-                        "IMAGE BEV timestamp=%s age=%.2fs "
+                        "IMAGE 2 BEV timestamp=%s age=%.2fs "
                         "robot-centered top-down; forward=up; "
-                        "light gray=drivable road; white outline=road "
-                        "boundary; dark gray=obstacle; green=robot heading"
+                        "teal fill=walkable road; yellow outline=road "
+                        "boundary; dark red=obstacle; magenta "
+                        "arrow+dot=robot position and heading"
                     )
                     % (
                         format_stamp(bev_header.stamp),
@@ -1711,43 +1666,45 @@ class VlmPixelShadow(Node):
                 "BEV: %s (%.2fs before current)"
                 % (format_stamp(bev_header.stamp), bev_age)
             )
+        if len(query_images) != 2:
+            raise RuntimeError(
+                "VLM requires exactly CURRENT_FRONT and BEV images"
+            )
 
-        query_image = (
-            image if query_image is None else query_image
-        )
         cv2.imwrite(
             self.args.query_image_path,
             query_image,
             [cv2.IMWRITE_JPEG_QUALITY, 90],
         )
         prompt = (
-            "下面按顺序附上机器人前视相机历史帧、当前帧和BEV俯视图：\n%s\n"
-            "前三张图用于理解机器人前视视野变化，最后一张BEV用于理解"
-            "机器人周围的二维道路结构。请重点依据 CURRENT 前视图，"
-            "并结合 PREVIOUS、PREVIOUS-2 和 BEV 判断道路、开口和遮挡变化。\n"
+            "下面按顺序附上两张图：\n%s\n"
+            "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
+            "图2 BEV 是机械狗周围道路结构的俯视图。\n"
             % "\n".join(frame_lines)
         ) + (
-            "你在看室内四足机器人的前视鱼眼相机。根据图像中的地面、墙脚、"
-            "家具和障碍物，识别一条从画面近处连续延伸的可通行通道，并估计"
-            "通道横向中心线。选点必须靠近通道中心，远离人物、家具、桌椅腿"
-            "和两侧边界；不要选地平线、远端未知区域、墙面或门后。优先选择"
-            "清晰可见的中近景地面点，目标距机器人约3到5.5米，不要刻意选最远点。"
-            "先判断当前视角内是否存在可靠的候选地面点。如果存在候选点，"
-            "action 返回 none，backup_required 返回 false，不要建议后退。"
-            "如果没有任何可靠候选点，不要猜测坐标，再判断是否需要后退。"
-            "当正前方被墙、门框、家具或其他障碍物近距离封死，原地旋转也"
-            "无法获得可走方向，或当前空间不足以转身时，应建议后退；此时"
+            "任务：结合 CURRENT_FRONT 和 BEV，为机械狗选择下一步要到达的"
+            "地面位置点。CURRENT_FRONT 用于判断近景地面、障碍物、通道开口"
+            "和目标的实际可见性；BEV 用于判断道路是否连通、道路边界和整体"
+            "可行方向。候选点必须同时满足：1) 位于 CURRENT_FRONT 中可见、"
+            "连续且无遮挡的地面；2) 位于 BEV 青绿色可通行道路内，并与机械狗"
+            "洋红色位置连通；3) 靠近通道中心，远离人物、家具、桌椅腿、墙面、"
+            "黄色边界和暗红色障碍。优先选择清晰可见的中近景地面点，目标距"
+            "机器人约3到5.5米，不要刻意选最远点。若两张图的信息冲突，"
+            "应以 CURRENT_FRONT 的近景可通行性为准，并用 BEV 排除不连通或"
+            "越过黄色边界的方向。先判断当前视角内是否存在可靠候选点。"
+            "如果存在候选点，action 返回 none，backup_required 返回 false。"
+            "如果没有任何可靠候选点，不要猜测坐标。若 BEV 显示青绿色道路在"
+            "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
+            "返回 false，direction 只能为 left 或 right，rotate_deg 填写"
+            "旋转角度的正数幅值（0到90度），优先一次转向 BEV 中与当前"
+            "位置连通的道路方向。若正前方被墙、门框、家具等近距离封死，"
+            "且 BEV 也显示周围没有可走方向或空间不足以转身，应建议后退："
             "action 返回 backup，backup_required 返回 true，并根据前方阻挡"
-            "程度给出 0.1 到 0.3 米的后退距离 backup_distance_m。只需依据"
-            "前视图像估计需要后退多少才能恢复通行空间，机器人后方净空由雷达"
-            "再次限制。否则建议旋转：action=rotate，backup_required 返回"
-            "false，direction 只能为 left 或 right，rotate_deg 填写旋转角度"
-            "的正数幅值（0到90度）。应结合三帧图像，优先选择能看到道路、"
-            "走廊或开阔地面的方向旋转，尽量一次转到有路可走的方向；"
-            "不要向仍然被墙或近处障碍挡住的方向旋转。"
-            "图中的灰色网格是归一化坐标，"
-            "x向右、y向下，均从0到1。有候选点时返回该地面点的归一化坐标，"
-            "不要返回世界坐标或距离。严格只输出JSON："
+            "程度给出0.1到0.3米的后退距离 backup_distance_m；机器人后方"
+            "净空会由雷达再次限制。CURRENT_FRONT 图中的灰色网格是归一化坐标，"
+            "x向右、y向下，均从0到1。有候选点时返回该地面点在 CURRENT_FRONT"
+            "中的归一化坐标，不要返回世界坐标、距离或 BEV 图像坐标。"
+            "严格只输出JSON："
             '{"walkable":true,"x":0.52,"y":0.76,'
             '"action":"none","backup_required":false,'
             '"confidence":0.8,"reason":"20字内中文原因"}'
@@ -1759,17 +1716,15 @@ class VlmPixelShadow(Node):
             '{"walkable":false,"action":"backup","backup_required":true,'
             '"backup_distance_m":0.3,"confidence":0.8,'
             '"reason":"前方通道封死，需要后退恢复通行空间"}'
-            "\nBEV俯视图说明：图像以机械狗为中心，上方为前进方向；"
-            "浅灰色区域表示可通行道路，白色粗线表示道路边界，"
-            "深灰色块表示障碍物或不可通行区域，绿色箭头表示机械狗朝向。"
-            "请利用BEV确认候选方向位于浅灰色道路内，并避开白色边界外的"
-            "深灰色障碍区域。若前视图像因贴墙、桌椅遮挡而难以判断，"
-            "应以BEV的道路结构作为补充依据。"
-            "注意：最终输出x、y必须仍然是CURRENT前置相机图像中的归一化"
-            "像素坐标，不能返回BEV图像坐标。"
+            "\nBEV图含义：图像以机械狗为中心，上方为前进方向；青绿色填充"
+            "区域是可通行道路，亮黄色粗线是道路边界，暗红色区域是障碍物或"
+            "不可通行区域，洋红色圆点表示机械狗当前位置，洋红色箭头表示其"
+            "朝向。黄色边界以外、暗红色区域和深色背景都不是可通行道路。"
+            "注意：最终输出的 x、y 必须属于 CURRENT_FRONT 前视相机图像，"
+            "不能返回 BEV 图像坐标。"
         )
         self.get_logger().info(
-            "VLM temporal input: " + " | ".join(frame_lines)
+            "VLM two-image input: " + " | ".join(frame_lines)
         )
         started = time.monotonic()
         decision = query_json(self.args, prompt, query_images)
@@ -2856,12 +2811,6 @@ def main():
     parser.add_argument("--min-target-range", type=float, default=0.1)
     parser.add_argument("--interval", type=float, default=8.0)
     parser.add_argument(
-        "--history-interval",
-        type=float,
-        default=1.0,
-        help="seconds between cached VLM history frames",
-    )
-    parser.add_argument(
         "--vlm-image-width",
         type=int,
         default=384,
@@ -2870,7 +2819,7 @@ def main():
     parser.add_argument(
         "--bev-image-width",
         type=int,
-        default=320,
+        default=384,
         help="maximum BEV image width sent to the VLM",
     )
     parser.add_argument(
@@ -2927,7 +2876,6 @@ def main():
     args = parser.parse_args()
     if (
         args.interval <= 0.0
-        or args.history_interval <= 0.0
         or args.vlm_image_width <= 0
         or args.bev_image_width <= 0
         or args.vlm_jpeg_quality < 1

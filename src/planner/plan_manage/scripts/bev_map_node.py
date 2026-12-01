@@ -44,6 +44,9 @@ class BevMapNode(Node):
         self.latest_scan = None
         self.latest_odom = None
         self.range_m = args.range_m
+        self.stable_image = None
+        self.stable_image_bytes = None
+        self.stable_pose = None
 
         self.create_subscription(
             PointCloud2,
@@ -132,6 +135,9 @@ class BevMapNode(Node):
                 self.range_m = self.args.range_m
             else:
                 return
+            self.stable_image = None
+            self.stable_image_bytes = None
+            self.stable_pose = None
         self.get_logger().info("BEV range: %.1f m" % self.range_m)
 
     @staticmethod
@@ -200,12 +206,64 @@ class BevMapNode(Node):
             keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         return (labels == keep).astype(np.uint8) * 255
 
+    @staticmethod
+    def _pose_anchor(odom):
+        position = odom.pose.pose.position
+        return (
+            float(position.x),
+            float(position.y),
+            yaw_from_quaternion(odom.pose.pose.orientation),
+        )
+
+    def _pose_changed(self, anchor, current):
+        dx = current[0] - anchor[0]
+        dy = current[1] - anchor[1]
+        dyaw = math.atan2(
+            math.sin(current[2] - anchor[2]),
+            math.cos(current[2] - anchor[2]),
+        )
+        return (
+            math.hypot(dx, dy) > self.args.stable_translation_m
+            or abs(dyaw) > math.radians(self.args.stable_yaw_deg)
+        )
+
+    def _publish_image(self, image, encoded=None):
+        message = Image()
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.frame_id = "base"
+        message.height = self.args.size
+        message.width = self.args.size
+        message.encoding = "bgr8"
+        message.is_bigendian = 0
+        message.step = self.args.size * 3
+        message._data = (
+            image.tobytes() if encoded is None else encoded
+        )
+        self.image_pub.publish(message)
+
     def render(self):
         with self.lock:
             cloud = self.latest_cloud
             odom = self.latest_odom
             range_m = self.range_m
-        if cloud is None or odom is None:
+            stable_image = self.stable_image
+            stable_image_bytes = self.stable_image_bytes
+            stable_pose = self.stable_pose
+        if odom is None:
+            return
+
+        current_pose = self._pose_anchor(odom)
+        if (
+            stable_image is not None
+            and stable_pose is not None
+            and not self._pose_changed(stable_pose, current_pose)
+        ):
+            self._publish_image(
+                stable_image,
+                stable_image_bytes,
+            )
+            return
+        if cloud is None:
             return
 
         size = self.args.size
@@ -323,10 +381,9 @@ class BevMapNode(Node):
             cv2.CHAIN_APPROX_SIMPLE,
         )
 
-        image = np.full((size, size, 3), (25, 25, 28), dtype=np.uint8)
-        image[circle] = (31, 31, 34)
-        image[obstacle_display > 0] = (49, 51, 58)
-        image[road_mask > 0] = (103, 106, 102)
+        image = np.full((size, size, 3), (24, 24, 26), dtype=np.uint8)
+        image[obstacle_display > 0] = (48, 48, 92)
+        image[road_mask > 0] = (120, 170, 105)
 
         for contour in road_contours:
             if cv2.contourArea(contour) < 250:
@@ -336,8 +393,8 @@ class BevMapNode(Node):
                 image,
                 [simplified],
                 -1,
-                (232, 232, 226),
-                2,
+                (0, 225, 255),
+                3,
                 cv2.LINE_AA,
             )
         for contour in obstacle_contours:
@@ -348,24 +405,43 @@ class BevMapNode(Node):
                 image,
                 [simplified],
                 -1,
-                (95, 98, 106),
-                1,
+                (65, 65, 175),
+                2,
                 cv2.LINE_AA,
             )
 
-        cv2.line(
+        arrow_tip = (center, center - int(round(0.58 * px_per_m)))
+        cv2.arrowedLine(
             image,
             (center, center),
-            (center, center - int(round(0.5 * px_per_m))),
-            (45, 220, 45),
-            3,
+            arrow_tip,
+            (245, 245, 245),
+            7,
+            cv2.LINE_AA,
+            tipLength=0.28,
+        )
+        cv2.arrowedLine(
+            image,
+            (center, center),
+            arrow_tip,
+            (255, 0, 255),
+            4,
+            cv2.LINE_AA,
+            tipLength=0.28,
+        )
+        cv2.circle(
+            image,
+            (center, center),
+            max(7, int(round(0.14 * px_per_m))),
+            (245, 245, 245),
+            -1,
             cv2.LINE_AA,
         )
         cv2.circle(
             image,
             (center, center),
-            max(3, int(round(0.08 * px_per_m))),
-            (45, 220, 45),
+            max(4, int(round(0.09 * px_per_m))),
+            (255, 0, 255),
             -1,
             cv2.LINE_AA,
         )
@@ -436,7 +512,7 @@ class BevMapNode(Node):
             contour_marker(
                 1,
                 road_contours,
-                (0.9, 0.9, 0.88),
+                (1.0, 0.88, 0.0),
                 0.10,
                 250,
             )
@@ -445,7 +521,7 @@ class BevMapNode(Node):
             contour_marker(
                 2,
                 obstacle_contours,
-                (0.36, 0.38, 0.42),
+                (0.68, 0.25, 0.25),
                 0.08,
                 280,
             )
@@ -464,23 +540,19 @@ class BevMapNode(Node):
         robot_marker.scale.x = 0.75
         robot_marker.scale.y = 0.18
         robot_marker.scale.z = 0.18
-        robot_marker.color.r = 0.2
-        robot_marker.color.g = 1.0
-        robot_marker.color.b = 0.2
+        robot_marker.color.r = 1.0
+        robot_marker.color.g = 0.0
+        robot_marker.color.b = 1.0
         robot_marker.color.a = 1.0
         markers.markers.append(robot_marker)
         self.marker_pub.publish(markers)
 
-        message = Image()
-        message.header.stamp = self.get_clock().now().to_msg()
-        message.header.frame_id = "base"
-        message.height = size
-        message.width = size
-        message.encoding = "bgr8"
-        message.is_bigendian = 0
-        message.step = size * 3
-        message._data = image.tobytes()
-        self.image_pub.publish(message)
+        encoded = image.tobytes()
+        with self.lock:
+            self.stable_image = image
+            self.stable_image_bytes = encoded
+            self.stable_pose = current_pose
+        self._publish_image(image, encoded)
 
 
 def main():
@@ -495,11 +567,15 @@ def main():
     parser.add_argument("--grid-topic", default="/bev_map/occupancy")
     parser.add_argument("--marker-topic", default="/bev_map/markers")
     parser.add_argument("--zoom-topic", default="/bev_map/zoom")
-    parser.add_argument("--range-m", type=float, default=11.0)
+    parser.add_argument("--range-m", type=float, default=9.0)
     parser.add_argument("--min-range-m", type=float, default=3.0)
     parser.add_argument("--max-range-m", type=float, default=20.0)
     parser.add_argument("--size", type=int, default=640)
     parser.add_argument("--rate", type=float, default=8.0)
+    parser.add_argument(
+        "--stable-translation-m", type=float, default=0.04
+    )
+    parser.add_argument("--stable-yaw-deg", type=float, default=1.5)
     args = parser.parse_args()
     if (
         args.range_m <= 0.0
@@ -508,8 +584,10 @@ def main():
         or args.range_m > args.max_range_m
         or args.size < 128
         or args.rate <= 0.0
+        or args.stable_translation_m <= 0.0
+        or args.stable_yaw_deg <= 0.0
     ):
-        parser.error("BEV range, size or rate is invalid")
+        parser.error("BEV range, size, rate or stability is invalid")
     rclpy.init()
     node = BevMapNode(args)
     try:
