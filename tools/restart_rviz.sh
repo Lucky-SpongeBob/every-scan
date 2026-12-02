@@ -89,6 +89,7 @@ ros2 daemon stop >/dev/null 2>&1 || true
   die "缺少 default_real.rviz，请先编译 scan_planner"
 
 stop_local_pgids "旧 RViz" 'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py' quiet
+stop_local_pgids "旧 BEV 查看器" 'bev_viewer\.py' quiet
 
 if ! bridge_running; then
   start_bridge

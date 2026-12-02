@@ -176,6 +176,204 @@ def annotate_temporal_image(image, label, stamp, age_s):
     return annotated
 
 
+def annotate_bev_for_vlm(image):
+    annotated = image.copy()
+    height, width = annotated.shape[:2]
+    overlay = annotated.copy()
+    for fraction in (0.25, 0.5, 0.75):
+        u = min(width - 1, int(round(fraction * (width - 1))))
+        v = min(height - 1, int(round(fraction * (height - 1))))
+        cv2.line(
+            overlay,
+            (u, 0),
+            (u, height - 1),
+            (80, 80, 80),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            overlay,
+            (0, v),
+            (width - 1, v),
+            (80, 80, 80),
+            1,
+            cv2.LINE_AA,
+        )
+    return cv2.addWeighted(annotated, 0.82, overlay, 0.18, 0.0)
+
+
+def annotate_bev_target(image, target):
+    annotated = image.copy()
+    if target is None:
+        return annotated
+    bev_x = min(1.0, max(0.0, float(target.get("bev_x", 0.5))))
+    bev_y = min(1.0, max(0.0, float(target.get("bev_y", 0.5))))
+    height, width = annotated.shape[:2]
+    u = int(round(bev_x * (width - 1)))
+    v = int(round(bev_y * (height - 1)))
+    cv2.circle(
+        annotated,
+        (u, v),
+        19,
+        (20, 20, 20),
+        7,
+        cv2.LINE_AA,
+    )
+    cv2.circle(
+        annotated,
+        (u, v),
+        19,
+        (255, 255, 0),
+        3,
+        cv2.LINE_AA,
+    )
+    cv2.drawMarker(
+        annotated,
+        (u, v),
+        (255, 255, 0),
+        cv2.MARKER_CROSS,
+        28,
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        annotated,
+        "VLM BEV TARGET (%.3f, %.3f)" % (bev_x, bev_y),
+        (12, max(24, v - 28)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (255, 255, 0),
+        2,
+        cv2.LINE_AA,
+    )
+    return annotated
+
+
+def bev_road_support(image, bev_x, bev_y, radius=4):
+    height, width = image.shape[:2]
+    u = int(round(min(1.0, max(0.0, bev_x)) * (width - 1)))
+    v = int(round(min(1.0, max(0.0, bev_y)) * (height - 1)))
+    y0 = max(0, v - radius)
+    y1 = min(height, v + radius + 1)
+    x0 = max(0, u - radius)
+    x1 = min(width, u + radius + 1)
+    patch = image[y0:y1, x0:x1].astype(np.float32)
+    road_color = np.array([120.0, 170.0, 105.0], dtype=np.float32)
+    distance = np.linalg.norm(patch - road_color, axis=2)
+    fraction = float(np.count_nonzero(distance < 70.0)) / float(
+        distance.size
+    )
+    return fraction, (u, v)
+
+
+def build_bev_candidates(image, range_m, max_candidates=12):
+    height, width = image.shape[:2]
+    if height < 16 or width < 16 or range_m <= 0.1:
+        return []
+    pixels_per_m = float(width) / float(range_m)
+    road_color = np.array([120.0, 170.0, 105.0], dtype=np.float32)
+    distance = np.linalg.norm(
+        image.astype(np.float32) - road_color,
+        axis=2,
+    )
+    road = (distance < 70.0).astype(np.uint8) * 255
+    road = cv2.morphologyEx(
+        road,
+        cv2.MORPH_CLOSE,
+        np.ones((5, 5), np.uint8),
+    )
+    road = cv2.morphologyEx(
+        road,
+        cv2.MORPH_OPEN,
+        np.ones((3, 3), np.uint8),
+    )
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(road, 8)
+    if count > 1:
+        center = width // 2
+        radius = max(4, int(round(0.6 * pixels_per_m)))
+        yy, xx = np.ogrid[:height, :width]
+        ring = (
+            (xx - center) ** 2 + (yy - center) ** 2
+            <= radius ** 2
+        ) & (
+            (xx - center) ** 2 + (yy - center) ** 2
+            >= max(1, radius - 4) ** 2
+        )
+        label_values = labels[ring & (labels > 0)]
+        if label_values.size:
+            keep = int(np.bincount(label_values).argmax())
+        else:
+            keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        road = (labels == keep).astype(np.uint8) * 255
+    clearance = cv2.distanceTransform(road, cv2.DIST_L2, 5)
+    center = width / 2.0
+    sector_best = {}
+    min_clearance_px = max(3.0, 0.22 * pixels_per_m)
+    road_y, road_x = np.nonzero(
+        (road > 0) & (clearance >= min_clearance_px)
+    )
+    for v, u in zip(road_y, road_x):
+        clear_m = float(clearance[v, u]) / pixels_per_m
+        forward = (center - float(v)) / pixels_per_m
+        left = (center - float(u)) / pixels_per_m
+        radius_m = math.hypot(forward, left)
+        if radius_m < 1.4 or radius_m > 4.2:
+            continue
+        angle = math.atan2(left, forward)
+        sector = int(
+            math.floor((angle + math.pi) / (2.0 * math.pi) * 12)
+        ) % 12
+        score = clear_m - 0.12 * abs(radius_m - 2.8)
+        current = sector_best.get(sector)
+        if current is None or score > current["score"]:
+            sector_best[sector] = {
+                "score": score,
+                "u": int(u),
+                "v": int(v),
+                "bev_x": float(u) / float(width - 1),
+                "bev_y": float(v) / float(height - 1),
+                "forward_m": round(forward, 3),
+                "left_m": round(left, 3),
+                "radius_m": round(radius_m, 3),
+                "clearance_m": round(clear_m, 3),
+                "sector": sector,
+            }
+    candidates = sorted(
+        sector_best.values(),
+        key=lambda item: item["sector"],
+    )[:max_candidates]
+    result = []
+    for index, candidate in enumerate(candidates, start=1):
+        candidate = dict(candidate)
+        candidate["id"] = index
+        candidate.pop("score", None)
+        candidate.pop("sector", None)
+        result.append(candidate)
+    return result
+
+
+def annotate_bev_candidates(image, candidates):
+    annotated = image.copy()
+    for candidate in candidates:
+        u = int(candidate["u"])
+        v = int(candidate["v"])
+        cv2.circle(annotated, (u, v), 11, (18, 18, 18), -1, cv2.LINE_AA)
+        cv2.circle(annotated, (u, v), 11, (255, 255, 0), 2, cv2.LINE_AA)
+        text = str(candidate["id"])
+        size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 2)[0]
+        cv2.putText(
+            annotated,
+            text,
+            (u - size[0] // 2, v + size[1] // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
 class VlmPixelShadow(Node):
     def __init__(self, args):
         super().__init__("vlm_pixel_shadow")
@@ -224,6 +422,19 @@ class VlmPixelShadow(Node):
         self.auto_cycle = 0
         self.auto_message = ""
         self.auto_last_publish = 0.0
+        self.navigation_instruction = ""
+        self.mission_start_pose = None
+        self.mission_completed = False
+        self.instruction_tasks = []
+        self.instruction_tasks_instruction = ""
+        self.decomposition_busy = False
+        self.subtask_index = -1
+        self.subtask_start_pose = None
+        self.subtask_verification_busy = False
+        self.last_subtask_result = ""
+        self.last_subtask_front_clearance = None
+        self.selection_mode = "bev"
+        self.bev_display_target = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
@@ -282,11 +493,19 @@ class VlmPixelShadow(Node):
         self.image_pub = self.create_publisher(
             Image, args.image_output_topic, image_qos
         )
+        self.bev_target_image_pub = self.create_publisher(
+            Image,
+            "/vlm_pixel_shadow/bev_target_image",
+            image_qos,
+        )
         self.status_pub = self.create_publisher(
             String, args.status_topic, status_qos
         )
         self.auto_status_pub = self.create_publisher(
             String, "/vlm_pixel_shadow/auto_status", status_qos
+        )
+        self.instruction_tasks_pub = self.create_publisher(
+            String, "/vlm_pixel_shadow/instruction_tasks", status_qos
         )
         self.cmd_vel_pub = self.create_publisher(
             Twist, args.cmd_vel_topic, 10
@@ -366,6 +585,15 @@ class VlmPixelShadow(Node):
         with self.lock:
             self.latest_bev_image = image
             self.latest_bev_header = message.header
+            target = (
+                None
+                if self.bev_display_target is None
+                else dict(self.bev_display_target)
+            )
+        annotated = annotate_bev_target(image, target)
+        self.bev_target_image_pub.publish(
+            bgr_to_image_message(annotated, message.header)
+        )
 
     def odom_callback(self, message):
         now = time.monotonic()
@@ -469,6 +697,58 @@ class VlmPixelShadow(Node):
             "points": count,
             "frame": frame,
             "source": "lidar_rear_cone",
+        }
+
+    def front_clearance(self):
+        with self.lock:
+            cloud = self.latest_cloud
+            cloud_header = self.latest_cloud_header
+        if cloud is None or cloud_header is None:
+            return None
+        frame = cloud_header.frame_id or self.args.distance_frame
+        if frame not in ("body", "base", self.args.distance_frame):
+            return None
+        try:
+            points = np.asarray(
+                list(
+                    point_cloud2.read_points(
+                        cloud,
+                        field_names=("x", "y", "z"),
+                        skip_nans=True,
+                    )
+                ),
+                dtype=np.float64,
+            )
+        except Exception as exc:
+            self.get_logger().warning(
+                "cannot inspect front LiDAR clearance: %s" % exc
+            )
+            return None
+        if points.ndim != 2 or points.shape[0] < 20:
+            return None
+        x = points[:, 0]
+        y = points[:, 1]
+        z = points[:, 2]
+        ground_z = float(np.percentile(z, 5))
+        cone = (
+            (x > 0.45)
+            & (x <= self.args.front_scan_range)
+            & (np.abs(y) <= 0.25 + 0.18 * x)
+            & (z > ground_z + 0.15)
+        )
+        count = int(np.count_nonzero(cone))
+        if count < 3:
+            return {
+                "distance_m": round(self.args.front_scan_range, 3),
+                "points": count,
+                "frame": frame,
+                "source": "clear",
+            }
+        return {
+            "distance_m": round(float(np.min(x[cone])), 3),
+            "points": count,
+            "frame": frame,
+            "source": "lidar_front_cone",
         }
 
     def current_yaw(self):
@@ -966,6 +1246,30 @@ class VlmPixelShadow(Node):
             if not force and now - self.auto_last_publish < 0.5:
                 return
             self.auto_last_publish = now
+            mission_distance = 0.0
+            mission_yaw_deg = 0.0
+            if (
+                self.mission_start_pose is not None
+                and self.latest_odom is not None
+            ):
+                position = self.latest_odom.pose.pose.position
+                current_yaw = yaw_from_quaternion(
+                    self.latest_odom.pose.pose.orientation
+                )
+                mission_distance = math.hypot(
+                    float(position.x) - self.mission_start_pose[0],
+                    float(position.y) - self.mission_start_pose[1],
+                )
+                mission_yaw_deg = math.degrees(
+                    wrap_angle(
+                        current_yaw - self.mission_start_pose[2]
+                    )
+                )
+            current_subtask = (
+                self.instruction_tasks[self.subtask_index]
+                if 0 <= self.subtask_index < len(self.instruction_tasks)
+                else None
+            )
             data = {
                 "ok": True,
                 "auto_active": self.auto_active,
@@ -976,6 +1280,42 @@ class VlmPixelShadow(Node):
                 "auto_message": self.auto_message,
                 "motion_state": motion,
                 "motion_stable_s": round(stable_for, 2),
+                "navigation_instruction": self.navigation_instruction,
+                "navigation_guided": bool(self.navigation_instruction),
+                "mission_complete": self.mission_completed,
+                "mission_distance_m": round(mission_distance, 3),
+                "mission_yaw_deg": round(mission_yaw_deg, 2),
+                "subtask_index": self.subtask_index,
+                "subtask_count": len(self.instruction_tasks),
+                "current_subtask": (
+                    "" if current_subtask is None
+                    else current_subtask.get("task", "")
+                ),
+                "current_subtask_success": (
+                    "" if current_subtask is None
+                    else current_subtask.get("success", "")
+                ),
+                "subtask_verification_busy": (
+                    self.subtask_verification_busy
+                ),
+                "last_subtask_result": self.last_subtask_result,
+                "front_clearance_m": (
+                    None
+                    if self.last_subtask_front_clearance is None
+                    else round(self.last_subtask_front_clearance, 3)
+                ),
+                "front_wall_stop_distance_m": (
+                    self.args.front_wall_stop_distance
+                ),
+                "front_min_safe_distance_m": (
+                    self.args.front_min_safe_distance
+                ),
+                "front_too_close": (
+                    self.last_subtask_front_clearance is not None
+                    and self.last_subtask_front_clearance
+                    < self.args.front_min_safe_distance
+                ),
+                "selection_mode": self.selection_mode,
             }
         self.auto_status_pub.publish(
             String(data=json.dumps(data, ensure_ascii=False))
@@ -994,6 +1334,8 @@ class VlmPixelShadow(Node):
             self.rotation_requested_rad = 0.0
             self.rotation_target_yaw = None
             self.backup_active = False
+            self.mission_completed = False
+            self.bev_display_target = None
         self.publish_rotation_command(0.0)
         self.publish_backup_command(0.0)
         self.publish_execution_pause(False)
@@ -1004,25 +1346,65 @@ class VlmPixelShadow(Node):
         self.marker_pub.publish(markers)
         return had_candidate
 
-    def start_auto_mode(self):
+    def start_auto_mode(self, instruction="", subtasks=None):
         if not self.args.drive:
             self.get_logger().warning(
                 "Auto execution ignored: drive mode is disabled"
             )
             return
+        instruction = " ".join(str(instruction or "").split())[:240]
+        subtasks = [
+            dict(task) for task in (subtasks or [])
+        ]
         with self.lock:
             if self.auto_active:
                 self.auto_message = "自动执行已在运行"
             else:
+                self.navigation_instruction = instruction
+                self.mission_completed = False
+                self.instruction_tasks = subtasks
+                self.instruction_tasks_instruction = (
+                    instruction if subtasks else ""
+                )
+                self.subtask_index = 0 if subtasks else -1
+                self.subtask_verification_busy = False
+                self.last_subtask_result = ""
+                self.last_subtask_front_clearance = None
+                if instruction and self.latest_odom is not None:
+                    position = self.latest_odom.pose.pose.position
+                    self.mission_start_pose = (
+                        float(position.x),
+                        float(position.y),
+                        yaw_from_quaternion(
+                            self.latest_odom.pose.pose.orientation
+                        ),
+                    )
+                else:
+                    self.mission_start_pose = None
+                self.subtask_start_pose = self.mission_start_pose
                 self.auto_active = True
                 self.auto_phase = "waiting_still"
                 self.auto_stop_requested = False
                 self.auto_action_started_at = 0.0
                 self.auto_action = "none"
                 self.auto_cycle = 0
-                self.auto_message = "自动执行已启动，等待机械狗停稳"
+                self.auto_message = (
+                    "指令导航已启动：子任务 1/%d，等待机械狗停稳"
+                    % len(subtasks)
+                    if subtasks
+                    else (
+                        "指令导航已启动，等待机械狗停稳"
+                        if instruction
+                        else "自动执行已启动，等待机械狗停稳"
+                    )
+                )
         self.publish_auto_status(force=True)
-        self.get_logger().info("Auto execution started")
+        if instruction:
+            self.get_logger().info(
+                "Natural-language navigation started: %s" % instruction
+            )
+        else:
+            self.get_logger().info("Auto execution started")
 
     def request_auto_stop(self):
         now = time.monotonic()
@@ -1062,8 +1444,26 @@ class VlmPixelShadow(Node):
             self.auto_phase = "selecting"
             self.auto_action = "none"
             self.auto_action_started_at = 0.0
+            current_subtask = (
+                self.instruction_tasks[self.subtask_index]
+                if 0 <= self.subtask_index < len(self.instruction_tasks)
+                else None
+            )
             self.auto_message = (
-                "第 %d 轮：正在让 VLM 重新选点" % self.auto_cycle
+                "子任务 %d/%d：正在规划下一步"
+                % (
+                    self.subtask_index + 1,
+                    len(self.instruction_tasks),
+                )
+                if current_subtask is not None
+                else (
+                    (
+                        "第 %d 轮：正在按指令规划下一中间点"
+                        if self.navigation_instruction
+                        else "第 %d 轮：正在让 VLM 重新选点"
+                    )
+                    % self.auto_cycle
+                )
             )
             self.last_query_at = 0.0
         self.publish_auto_status(force=True)
@@ -1073,7 +1473,7 @@ class VlmPixelShadow(Node):
             % (self.auto_cycle, had_candidate)
         )
 
-    def finish_auto(self, message, failed=False):
+    def finish_auto(self, message, failed=False, completed=False):
         with self.lock:
             self.auto_active = False
             self.auto_phase = "idle"
@@ -1081,6 +1481,7 @@ class VlmPixelShadow(Node):
             self.auto_action_started_at = 0.0
             self.auto_action = "none"
             self.auto_message = message
+            self.mission_completed = bool(completed)
         self.publish_auto_status(force=True)
         if failed:
             self.get_logger().warning("Auto execution stopped: %s" % message)
@@ -1188,16 +1589,654 @@ class VlmPixelShadow(Node):
                     self.finish_auto("当前动作已完成，自动执行结束")
                     return
                 with self.lock:
+                    has_subtask = (
+                        0 <= self.subtask_index
+                        < len(self.instruction_tasks)
+                    )
+                if has_subtask:
+                    self.start_subtask_verification()
+                    return
+                with self.lock:
                     self.auto_phase = "waiting_still"
                     self.auto_message = (
                         "自动执行：已停稳，准备下一轮选点"
                     )
                 self.publish_auto_status(force=True)
+        elif phase == "verifying_subtask":
+            if stop_requested and not self.subtask_verification_busy:
+                self.finish_auto("当前动作已完成，自动执行结束")
+                return
 
         self.publish_auto_status()
 
+    def start_subtask_verification(self):
+        with self.lock:
+            if not self.auto_active or self.subtask_verification_busy:
+                return
+            if not 0 <= self.subtask_index < len(self.instruction_tasks):
+                return
+            subtask = dict(
+                self.instruction_tasks[self.subtask_index]
+            )
+            index = self.subtask_index
+            count = len(self.instruction_tasks)
+            self.subtask_verification_busy = True
+            self.busy = True
+            self.auto_phase = "verifying_subtask"
+            self.auto_message = (
+                "子任务 %d/%d：停稳后正在判定是否完成"
+                % (index + 1, count)
+            )
+        self.publish_auto_status(force=True)
+        self.get_logger().info(
+            "Verifying subtask %d/%d: %s"
+            % (index + 1, count, subtask.get("task", ""))
+        )
+        threading.Thread(
+            target=self.subtask_verification_worker,
+            args=(index, subtask),
+            name="vlm-subtask-verification",
+            daemon=True,
+        ).start()
+
+    def subtask_verification_worker(self, index, subtask):
+        verification = None
+        error = None
+        try:
+            verification = self.verify_subtask_completion(
+                index,
+                subtask,
+            )
+        except Exception as exc:
+            error = str(exc)
+            verification = {
+                "completed": False,
+                "confidence": 0.0,
+                "reason": "判定失败：%s" % error,
+            }
+            self.get_logger().warning(
+                "Subtask verification failed: %s" % error
+            )
+
+        action = "continue"
+        with self.lock:
+            front_clearance = verification.get("front_clearance")
+            self.last_subtask_front_clearance = (
+                float(front_clearance["distance_m"])
+                if isinstance(front_clearance, dict)
+                and "distance_m" in front_clearance
+                else None
+            )
+            active = (
+                self.auto_active
+                and self.subtask_index == index
+            )
+            stop_requested = self.auto_stop_requested
+            count = len(self.instruction_tasks)
+            if active and verification.get("completed"):
+                if 0 <= index < len(self.instruction_tasks):
+                    self.instruction_tasks[index]["completed"] = True
+                self.last_subtask_result = (
+                    "已完成：" + verification.get("reason", "")
+                )
+                if index + 1 >= count:
+                    action = "all_complete"
+                else:
+                    action = "advance"
+                    self.subtask_index = index + 1
+                    self.subtask_start_pose = (
+                        self._current_pose_locked()
+                    )
+                    self.last_subtask_result = ""
+                    self.last_subtask_front_clearance = None
+                    self.auto_phase = "waiting_still"
+                    self.auto_message = (
+                        "子任务 %d/%d 已完成，开始子任务 %d/%d"
+                        % (
+                            index + 1,
+                            count,
+                            index + 2,
+                            count,
+                        )
+                    )
+                    self.last_query_at = 0.0
+            elif active:
+                action = "continue"
+                self.last_subtask_result = (
+                    "未完成：" + verification.get("reason", "")
+                )
+                self.auto_phase = "waiting_still"
+                self.auto_message = (
+                    "子任务 %d/%d 未完成，继续规划"
+                    % (index + 1, count)
+                )
+                self.last_query_at = 0.0
+            if stop_requested:
+                action = "stopped"
+            self.subtask_verification_busy = False
+            self.busy = False
+
+        if action == "all_complete":
+            self.finish_auto(
+                "所有子任务已完成",
+                completed=True,
+            )
+        elif action == "stopped":
+            self.finish_auto("当前动作已完成，自动执行结束")
+        elif action == "advance":
+            self.publish_auto_status(force=True)
+        elif action == "continue":
+            self.publish_auto_status(force=True)
+
+    def _current_pose_locked(self):
+        if self.latest_odom is None:
+            return None
+        position = self.latest_odom.pose.pose.position
+        return (
+            float(position.x),
+            float(position.y),
+            yaw_from_quaternion(
+                self.latest_odom.pose.pose.orientation
+            ),
+        )
+
+    def verify_subtask_completion(self, index, subtask):
+        with self.lock:
+            image = (
+                None
+                if self.latest_image is None
+                else self.latest_image.copy()
+            )
+            header = self.latest_image_header
+            bev_image = (
+                None
+                if self.latest_bev_image is None
+                else self.latest_bev_image.copy()
+            )
+            bev_header = self.latest_bev_header
+            instruction = self.navigation_instruction
+            subtask_start_pose = self.subtask_start_pose
+            latest_odom = self.latest_odom
+        if image is None or header is None:
+            raise RuntimeError("front camera image is unavailable")
+        if bev_image is None or bev_header is None:
+            raise RuntimeError("BEV image is unavailable")
+
+        distance = 0.0
+        yaw_deg = 0.0
+        if subtask_start_pose is not None and latest_odom is not None:
+            position = latest_odom.pose.pose.position
+            current_yaw = yaw_from_quaternion(
+                latest_odom.pose.pose.orientation
+            )
+            distance = math.hypot(
+                float(position.x) - subtask_start_pose[0],
+                float(position.y) - subtask_start_pose[1],
+            )
+            yaw_deg = math.degrees(
+                wrap_angle(current_yaw - subtask_start_pose[2])
+            )
+        front_clearance = self.front_clearance()
+        if front_clearance is None:
+            front_distance_text = "不可用"
+            front_wall_near = False
+            front_too_close = False
+        else:
+            front_distance_text = "%.2f" % float(
+                front_clearance["distance_m"]
+            )
+            front_wall_near = (
+                float(front_clearance["distance_m"])
+                <= self.args.front_wall_stop_distance
+            )
+            front_too_close = (
+                float(front_clearance["distance_m"])
+                < self.args.front_min_safe_distance
+            )
+
+        front = image
+        if (
+            self.args.vlm_image_width > 0
+            and front.shape[1] > self.args.vlm_image_width
+        ):
+            scale = self.args.vlm_image_width / front.shape[1]
+            front = cv2.resize(
+                front,
+                (
+                    self.args.vlm_image_width,
+                    max(1, int(round(front.shape[0] * scale))),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        front = annotate_temporal_image(
+            front,
+            "CURRENT_FRONT",
+            header.stamp,
+            0.0,
+        )
+        query_images = [
+            {
+                "label": (
+                    "IMAGE 1 CURRENT_FRONT timestamp=%s "
+                    "front fisheye camera"
+                )
+                % format_stamp(header.stamp),
+                "jpeg": self._encode_vlm_image(
+                    front, self.args.vlm_image_width
+                ),
+            },
+            {
+                "label": (
+                    "IMAGE 2 BEV timestamp=%s age=%.2fs "
+                    "robot-centered top-down; teal=walkable road; "
+                    "yellow=road boundary; dark red=obstacle; "
+                    "magenta=robot position and heading"
+                )
+                % (
+                    format_stamp(bev_header.stamp),
+                    max(
+                        0.0,
+                        (
+                            stamp_ns(header.stamp)
+                            - stamp_ns(bev_header.stamp)
+                        )
+                        / 1e9,
+                    ),
+                ),
+                "jpeg": self._encode_vlm_image(
+                    bev_image, self.args.bev_image_width
+                ),
+            },
+        ]
+        count = len(self.instruction_tasks)
+        prompt = (
+            "下面附上两张图：CURRENT_FRONT 是机械狗当前前置相机画面，"
+            "BEV 是机械狗周围道路结构俯视图。\n"
+            "用户完整导航指令：%s\n"
+            "当前子任务 %d/%d：%s\n"
+            "本子任务完成条件：%s\n"
+            "自本子任务开始已移动 %.2f 米，净旋转 %+.1f 度。\n"
+            "机器人当前已停稳：true（只有停稳后才会进入本判定）。\n"
+            "前方雷达最近正面障碍/墙壁距离：%s 米；"
+            "室内近墙阈值：%.2f 米；front_wall_near=%s；"
+            "最小安全距离：%.2f 米；front_too_close=%s。\n"
+            "距离语义：front_wall_near 表示已经接近障碍物，是停靠完成的"
+            "正向证据，不是失败原因。距离在%.2f到%.2f米之间表示已经靠近"
+            "但仍保持安全距离。只有 front_too_close=true 才表示过近危险；"
+            "若 front_too_close=true，不应判定为安全停靠完成。"
+            "判定分工：涉及路口、拐角、走廊尽头、分叉或道路转向时，"
+            "必须主要依据 BEV 的青绿色道路结构和黄色边界几何形状判断；"
+            "涉及饮水机、门、桌椅、人员等具体物体时，必须依据 "
+            "CURRENT_FRONT，只有物体清晰可见且已经接近到合适位置才能"
+            "判定完成，不能仅凭 BEV 猜测物体存在。"
+            "当完成条件包含“接近墙壁、走到尽头、在墙前停下”时，"
+            "若 front_wall_near=true、front_too_close=false 且机器人已"
+            "停稳，应判定为已完成，可结合 BEV 的断头或端点结构确认；"
+            "如果完成条件只是“走到路口后停下”，BEV 已清楚"
+            "显示交汇、分叉或转向结构且机器人已停稳，即使没有近墙也可以"
+            "判定完成。不得把下一子任务是否完成作为当前条件。"
+            "请判断当前子任务是否已经完成；不确定时返回 false。"
+            "严格只输出JSON："
+            '{"completed":false,"front_wall_near":false,'
+            '"front_too_close":false,"robot_stopped":true,'
+            '"bev_structure_matches":false,"target_object_visible":false,'
+            '"confidence":0.8,'
+            '"reason":"20字内中文原因"}'
+            % (
+                instruction[:240],
+                index + 1,
+                count,
+                subtask.get("task", ""),
+                subtask.get("success", ""),
+                distance,
+                yaw_deg,
+                front_distance_text,
+                self.args.front_wall_stop_distance,
+                "true" if front_wall_near else "false",
+                self.args.front_min_safe_distance,
+                "true" if front_too_close else "false",
+                self.args.front_min_safe_distance,
+                self.args.front_wall_stop_distance,
+            )
+        )
+        decision = query_json(
+            self.args,
+            prompt,
+            query_images,
+            max_tokens=256,
+        )
+        completed_value = decision.get("completed", False)
+        if isinstance(completed_value, str):
+            completed = completed_value.strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+        else:
+            completed = bool(completed_value)
+        def decision_bool(name):
+            value = decision.get(name, False)
+            if isinstance(value, str):
+                return value.strip().lower() in ("1", "true", "yes")
+            return bool(value)
+
+        result = {
+            "completed": completed,
+            "front_wall_near": front_wall_near,
+            "front_too_close": front_too_close,
+            "robot_stopped": True,
+            "bev_structure_matches": decision_bool(
+                "bev_structure_matches"
+            ),
+            "target_object_visible": decision_bool(
+                "target_object_visible"
+            ),
+            "confidence": max(
+                0.0,
+                min(1.0, float(decision.get("confidence", 0.0))),
+            ),
+            "reason": str(decision.get("reason", ""))[:100],
+            "front_clearance": front_clearance,
+        }
+        self.get_logger().info(
+            "Subtask %d verification: completed=%s front=%.2fm "
+            "front_near=%s too_close=%s stopped=%s "
+            "bev_match=%s object_visible=%s"
+            % (
+                index + 1,
+                result["completed"],
+                (
+                    -1.0
+                    if front_clearance is None
+                    else float(front_clearance["distance_m"])
+                ),
+                result["front_wall_near"],
+                result["front_too_close"],
+                result["robot_stopped"],
+                result["bev_structure_matches"],
+                result["target_object_visible"],
+            )
+        )
+        return result
+
+    def _encode_vlm_image(self, image, width):
+        encoded = image
+        if width > 0 and encoded.shape[1] > width:
+            scale = width / encoded.shape[1]
+            encoded = cv2.resize(
+                encoded,
+                (
+                    width,
+                    max(1, int(round(encoded.shape[0] * scale))),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, buffer = cv2.imencode(
+            ".jpg",
+            encoded,
+            [
+                cv2.IMWRITE_JPEG_QUALITY,
+                self.args.vlm_jpeg_quality,
+            ],
+        )
+        if not ok:
+            raise RuntimeError("failed to encode VLM image")
+        return buffer.tobytes()
+
+    def publish_instruction_tasks(self, payload):
+        self.instruction_tasks_pub.publish(
+            String(data=json.dumps(payload, ensure_ascii=False))
+        )
+
+    def start_instruction_decomposition(
+        self,
+        instruction,
+        then_start_navigation=False,
+    ):
+        instruction = " ".join(str(instruction or "").split())[:240]
+        if not instruction:
+            self.publish_instruction_tasks(
+                {
+                    "ok": False,
+                    "error": "自然语言导航指令为空",
+                    "instruction": "",
+                    "subtasks": [],
+                }
+            )
+            return
+        with self.lock:
+            if self.decomposition_busy or self.busy:
+                error = "VLM 正在处理其他请求"
+            elif self.auto_active:
+                error = "请先停止指令导航再分解任务"
+            else:
+                error = None
+                self.decomposition_busy = True
+                self.busy = True
+                self.instruction_tasks = []
+                self.instruction_tasks_instruction = instruction
+        if error is not None:
+            self.publish_instruction_tasks(
+                {
+                    "ok": False,
+                    "error": error,
+                    "instruction": instruction,
+                    "subtasks": [],
+                }
+            )
+            self.get_logger().warning(
+                "Instruction decomposition ignored: %s" % error
+            )
+            return
+        self.publish_instruction_tasks(
+            {
+                "ok": True,
+                "busy": True,
+                "instruction": instruction,
+                "subtasks": [],
+            }
+        )
+        self.get_logger().info(
+            "Decomposing navigation instruction: %s" % instruction
+        )
+        threading.Thread(
+            target=self.instruction_decomposition_worker,
+            args=(instruction, then_start_navigation),
+            name="vlm-instruction-decomposition",
+            daemon=True,
+        ).start()
+
+    def instruction_decomposition_worker(
+        self,
+        instruction,
+        then_start_navigation,
+    ):
+        try:
+            tasks, elapsed_ms = self.decompose_instruction(instruction)
+            with self.lock:
+                self.instruction_tasks = tasks
+                self.instruction_tasks_instruction = instruction
+            self.publish_instruction_tasks(
+                {
+                    "ok": True,
+                    "busy": False,
+                    "instruction": instruction,
+                    "subtasks": tasks,
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+            self.get_logger().info(
+                "Instruction decomposed into %d subtasks" % len(tasks)
+            )
+            if then_start_navigation:
+                self.start_auto_mode(
+                    instruction=instruction,
+                    subtasks=tasks,
+                )
+        except Exception as exc:
+            self.publish_instruction_tasks(
+                {
+                    "ok": False,
+                    "busy": False,
+                    "instruction": instruction,
+                    "subtasks": [],
+                    "error": str(exc),
+                }
+            )
+            self.get_logger().warning(
+                "Instruction decomposition failed: %s" % exc
+            )
+        finally:
+            with self.lock:
+                self.decomposition_busy = False
+                self.busy = False
+
+    def decompose_instruction(self, instruction):
+        with self.lock:
+            image = (
+                None
+                if self.latest_image is None
+                else self.latest_image.copy()
+            )
+            header = self.latest_image_header
+            bev_image = (
+                None
+                if self.latest_bev_image is None
+                else self.latest_bev_image.copy()
+            )
+            bev_header = self.latest_bev_header
+        if image is None or header is None:
+            raise RuntimeError("front camera image is unavailable")
+        if bev_image is None or bev_header is None:
+            raise RuntimeError("BEV image is unavailable")
+
+        front = annotate_temporal_image(
+            cv2.resize(
+                image,
+                (
+                    self.args.vlm_image_width,
+                    max(
+                        1,
+                        int(
+                            round(
+                                image.shape[0]
+                                * self.args.vlm_image_width
+                                / image.shape[1]
+                            )
+                        ),
+                    ),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+            if image.shape[1] > self.args.vlm_image_width
+            else image,
+            "CURRENT_FRONT",
+            header.stamp,
+            0.0,
+        )
+        query_images = [
+            {
+                "label": (
+                    "IMAGE 1 CURRENT_FRONT timestamp=%s "
+                    "front fisheye camera"
+                )
+                % format_stamp(header.stamp),
+                "jpeg": self._encode_vlm_image(
+                    front, self.args.vlm_image_width
+                ),
+            },
+            {
+                "label": (
+                    "IMAGE 2 BEV timestamp=%s age=%.2fs "
+                    "robot-centered top-down; teal=walkable road; "
+                    "yellow=road boundary; dark red=obstacle; "
+                    "magenta=robot position and heading"
+                )
+                % (
+                    format_stamp(bev_header.stamp),
+                    max(
+                        0.0,
+                        (
+                            stamp_ns(header.stamp)
+                            - stamp_ns(bev_header.stamp)
+                        )
+                        / 1e9,
+                    ),
+                ),
+                "jpeg": self._encode_vlm_image(
+                    bev_image, self.args.bev_image_width
+                ),
+            },
+        ]
+        prompt = (
+            "下面附上两张图：CURRENT_FRONT 是机械狗当前前置相机画面，"
+            "BEV 是机械狗周围道路结构俯视图；BEV 中青绿色是可通行道路，"
+            "亮黄色是道路边界，暗红色是障碍物，洋红色圆点和箭头表示"
+            "机械狗当前位置和朝向。\n"
+            "用户的长指令是：%s\n"
+            "请只做任务分解，不要选择运动目标，不要执行导航。"
+            "结合当前前视画面和 BEV 道路结构，把用户指令分解为按执行顺序"
+            "排列的最少必要子任务，通常为2到6个；简单指令可以只有一个。"
+            "每个子任务都应当是一个短距离、可执行的导航动作或明确的中间"
+            "目标，例如“沿当前通道前进到前方门口附近”。"
+            "必须保持原指令的空间关系、转向关系和最终目的，不得增加用户"
+            "没有要求的新目的地。每个子任务都要给出可观察的完成条件。"
+            "严格只输出JSON："
+            '{"subtasks":[{"id":1,"task":"子任务描述",'
+            '"success":"完成条件"}]}'
+            % instruction[:240]
+        )
+        started = time.monotonic()
+        decision = query_json(
+            self.args,
+            prompt,
+            query_images,
+            max_tokens=640,
+        )
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        raw_tasks = decision.get(
+            "subtasks",
+            decision.get("tasks", []),
+        )
+        if not isinstance(raw_tasks, list):
+            raise RuntimeError("VLM task decomposition did not return a list")
+        tasks = []
+        for item in raw_tasks[:8]:
+            if isinstance(item, dict):
+                task = str(
+                    item.get(
+                        "task",
+                        item.get("description", ""),
+                    )
+                ).strip()
+                success = str(
+                    item.get(
+                        "success",
+                        item.get("completion", ""),
+                    )
+                ).strip()
+            else:
+                task = str(item).strip()
+                success = ""
+            if not task:
+                continue
+            tasks.append(
+                {
+                    "id": len(tasks) + 1,
+                    "task": task[:160],
+                    "success": success[:120],
+                }
+            )
+        if not tasks:
+            raise RuntimeError("VLM returned no subtasks")
+        return tasks, round(elapsed_ms, 1)
+
     def maybe_query(self):
         with self.lock:
+            if self.decomposition_busy:
+                return
+            if self.mission_completed and not self.auto_active:
+                return
             if self.args.lock_target and self.locked_result is not None:
                 return
             if self.pending_rotation is not None:
@@ -1238,6 +2277,30 @@ class VlmPixelShadow(Node):
     def query_worker(self, image, header, camera_info):
         try:
             result = self.query(image, header, camera_info)
+            with self.lock:
+                guided_mission = bool(self.navigation_instruction)
+                auto_selecting = (
+                    self.auto_active
+                    and self.auto_phase == "selecting"
+                )
+            if guided_mission and result.get("mission_complete"):
+                if auto_selecting:
+                    self.finish_auto(
+                        "自然语言指令导航完成",
+                        completed=True,
+                    )
+                else:
+                    with self.lock:
+                        self.mission_completed = True
+                        self.auto_message = "自然语言指令导航完成"
+                    self.publish_auto_status(force=True)
+                self.get_logger().info(
+                    "Natural-language navigation instruction completed: %s"
+                    % result.get("reason", "")
+                )
+                result["approval_required"] = False
+                self.publish_result(result, image, header)
+                return
             if (
                 self.args.lock_target
                 and result.get("ok")
@@ -1248,9 +2311,14 @@ class VlmPixelShadow(Node):
                 with self.lock:
                     self.locked_result = result
                 self.get_logger().info(
-                    "VLM floor target locked at pixel (%d,%d); use the RViz "
+                    "VLM floor target locked at %s; use the RViz "
                     "reselect button to select a new target"
-                    % tuple(result["pixel"])
+                    % (
+                        "front pixel (%d,%d)" % tuple(result["pixel"])
+                        if result.get("pixel")
+                        else "BEV normalized (%.3f,%.3f)"
+                        % tuple(result["bev_pixel_normalized"])
+                    )
                 )
                 if self.goal_pub is not None:
                     result["approval_required"] = True
@@ -1390,9 +2458,120 @@ class VlmPixelShadow(Node):
         )
 
     def approval_callback(self, message):
-        command = message.data.strip().lower()
+        raw = message.data.strip()
+        command = raw.lower()
+        instruction = ""
+        payload = {}
+        if raw.startswith("{"):
+            try:
+                payload = json.loads(raw)
+                command = str(payload.get("command", "")).strip().lower()
+                instruction = str(
+                    payload.get("instruction", "")
+                ).strip()
+            except (ValueError, TypeError) as exc:
+                self.get_logger().warning(
+                    "Invalid VLM command JSON: %s" % exc
+                )
+                return
+        if command == "selection_mode":
+            mode = str(
+                payload.get("mode", "")
+            ).strip().lower()
+            if mode not in ("front", "bev"):
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            {
+                                "ok": False,
+                                "error": "选点方式只能是 front 或 bev",
+                                "approval_required": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                return
+            with self.lock:
+                auto_active = self.auto_active
+            if auto_active:
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            {
+                                "ok": False,
+                                "error": "请先停止指令导航再切换选点方式",
+                                "approval_required": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                return
+            with self.lock:
+                self.selection_mode = mode
+                self.bev_display_target = None
+            self.clear_selection_state()
+            self.publish_auto_status(force=True)
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            "ok": True,
+                            "selection_mode": mode,
+                            "approval_required": False,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            self.get_logger().info(
+                "VLM target selection mode: %s" % mode
+            )
+            return
+        if command == "mission_decompose":
+            self.start_instruction_decomposition(instruction)
+            return
+        if command == "mission_start":
+            if not instruction:
+                self.get_logger().warning(
+                    "Navigation instruction is empty"
+                )
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            {
+                                "ok": False,
+                                "error": "自然语言导航指令为空",
+                                "approval_required": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                return
+            with self.lock:
+                cached_tasks = (
+                    [dict(task) for task in self.instruction_tasks]
+                    if self.instruction_tasks_instruction == instruction
+                    else []
+                )
+            if cached_tasks:
+                self.start_auto_mode(
+                    instruction=instruction,
+                    subtasks=cached_tasks,
+                )
+            else:
+                self.start_instruction_decomposition(
+                    instruction,
+                    then_start_navigation=True,
+                )
+            return
+        if command == "mission_stop":
+            self.request_auto_stop()
+            return
         if command == "auto_start":
-            self.start_auto_mode()
+            self.start_auto_mode(instruction="")
             return
         if command == "auto_stop":
             self.request_auto_stop()
@@ -1617,6 +2796,15 @@ class VlmPixelShadow(Node):
                 else self.latest_bev_image.copy()
             )
             bev_header = self.latest_bev_header
+            navigation_instruction = self.navigation_instruction.strip()
+            mission_start_pose = self.mission_start_pose
+            instruction_tasks = [
+                dict(task) for task in self.instruction_tasks
+            ]
+            subtask_index = self.subtask_index
+            last_subtask_result = self.last_subtask_result
+            selection_mode = self.selection_mode
+            latest_odom = self.latest_odom
         if bev_image is not None and bev_header is not None:
             bev_age = max(
                 0.0,
@@ -1638,9 +2826,28 @@ class VlmPixelShadow(Node):
                     ),
                     interpolation=cv2.INTER_AREA,
                 )
+            bev_candidates = (
+                build_bev_candidates(
+                    bev_image,
+                    self.args.bev_range_m,
+                )
+                if selection_mode == "bev"
+                else []
+            )
+            if selection_mode == "bev":
+                self.get_logger().info(
+                    "BEV road candidates generated: %d"
+                    % len(bev_candidates)
+                )
+            annotated_bev = annotate_bev_for_vlm(bev_image)
+            if bev_candidates:
+                annotated_bev = annotate_bev_candidates(
+                    annotated_bev,
+                    bev_candidates,
+                )
             encoded_bev = cv2.imencode(
                 ".jpg",
-                bev_image,
+                annotated_bev,
                 [
                     cv2.IMWRITE_JPEG_QUALITY,
                     self.args.vlm_jpeg_quality,
@@ -1651,6 +2858,8 @@ class VlmPixelShadow(Node):
                     "label": (
                         "IMAGE 2 BEV timestamp=%s age=%.2fs "
                         "robot-centered top-down; forward=up; "
+                        "light grid=normalized coordinates; "
+                        "cyan numbered circles=valid candidate targets; "
                         "teal fill=walkable road; yellow outline=road "
                         "boundary; dark red=obstacle; magenta "
                         "arrow+dot=robot position and heading"
@@ -1671,6 +2880,115 @@ class VlmPixelShadow(Node):
                 "VLM requires exactly CURRENT_FRONT and BEV images"
             )
 
+        mission_distance = 0.0
+        mission_yaw_deg = 0.0
+        if mission_start_pose is not None and latest_odom is not None:
+            position = latest_odom.pose.pose.position
+            current_yaw = yaw_from_quaternion(
+                latest_odom.pose.pose.orientation
+            )
+            mission_distance = math.hypot(
+                float(position.x) - mission_start_pose[0],
+                float(position.y) - mission_start_pose[1],
+            )
+            mission_yaw_deg = math.degrees(
+                wrap_angle(current_yaw - mission_start_pose[2])
+            )
+        current_subtask = (
+            instruction_tasks[subtask_index]
+            if 0 <= subtask_index < len(instruction_tasks)
+            else None
+        )
+        subtask_active = current_subtask is not None
+        if subtask_active:
+            instruction_block = (
+                "用户完整导航指令：%s\n"
+                "当前执行子任务 %d/%d：%s\n"
+                "本子任务完成条件：%s\n"
+                "上一次子任务判定：%s\n"
+                "现在只围绕当前子任务选择一个能推进它的短程中间点，"
+                "不得提前执行后续子任务。当前选点环节 mission_complete "
+                "必须返回 false；子任务是否完成由机械狗停稳后的独立判定"
+                "环节决定。如果当前视角没有可推进的点，应旋转或后退。\n"
+                % (
+                    navigation_instruction[:240],
+                    subtask_index + 1,
+                    len(instruction_tasks),
+                    current_subtask.get("task", ""),
+                    current_subtask.get("success", ""),
+                    last_subtask_result or "无",
+                )
+            )
+        elif navigation_instruction:
+            instruction_block = (
+                "用户自然语言导航指令：%s\n"
+                "自指令开始已移动 %.2f 米，净旋转 %+.1f 度。\n"
+                "这是一个分步导航任务：每一步只选择一个朝指令目标推进的"
+                "短程中间点，持续朝正确区域、方向或物体前进，不要偏离指令。"
+                "只有当 CURRENT_FRONT 和 BEV 明确表明已经到达指令目标，"
+                "或指令要求立即停止时，才返回 mission_complete=true、"
+                "action=stop。仅仅暂时看不到候选点不算完成，此时应旋转或后退。\n"
+                % (
+                    navigation_instruction[:240],
+                    mission_distance,
+                    mission_yaw_deg,
+                )
+            )
+        else:
+            instruction_block = (
+                "当前没有用户自然语言导航指令，请选择安全的可通行方向；"
+                "mission_complete 必须返回 false。\n"
+            )
+        if selection_mode == "bev":
+            selection_rule = (
+                "任务：结合 CURRENT_FRONT 和 BEV，在 BEV 上为机械狗选择"
+                "下一步要到达的道路位置点。BEV 是选点主视图，用于判断"
+                "道路连通性、边界和整体方向；CURRENT_FRONT 仅用于辅助"
+                "理解近景障碍和场景语义。候选点必须满足：1) 位于 BEV "
+                "青绿色可通行道路内，并与机械狗洋红色位置连通；2) 远离"
+                "黄色道路边界和暗红色障碍区域；3) 尽量靠近通道中心。"
+                "BEV 使用归一化坐标：左上角(0,0)，右下角(1,1)，"
+                "x向右增大，y向下增大；机械狗在(0.5,0.5)，上方为前进"
+                "方向。x<0.5为左侧，x>0.5为右侧，y<0.5为前方，"
+                "y>0.5为后方。图中浅灰色网格对应0.25、0.50、0.75。"
+                "图中带编号的青色圆点是程序生成的安全候选点，位于青绿色"
+                "道路内部。必须从这些编号中选择一个，并返回 candidate_id。"
+                "不得选择未编号位置、黑色背景、黄色边界或暗红色障碍区域。"
+                "如果没有看到任何编号候选点，不要猜测坐标，应返回旋转或"
+                "后退指令。candidate_id=3 只是JSON格式示例，不得默认照抄。"
+            )
+            candidate_json = (
+                '{"walkable":true,"candidate_id":3,'
+                '"action":"none","backup_required":false,'
+                '"mission_complete":false,'
+                '"confidence":0.8,"reason":"20字内中文原因"}'
+            )
+            output_note = (
+                "有候选点时只返回图中存在的 candidate_id，"
+                "不要返回前视相机像素、BEV 像素坐标或世界坐标。"
+            )
+        else:
+            selection_rule = (
+                "任务：结合 CURRENT_FRONT 和 BEV，在前视相机画面中为"
+                "机械狗选择一个下一步要到达的地面点。CURRENT_FRONT 是"
+                "选点主视图，用于判断近景地面、障碍物和通道开口；BEV "
+                "只用于辅助判断所选方向在道路结构中是否连通。候选点必须"
+                "位于前视图中可见、连续且无遮挡的地面，并尽量靠近通道"
+                "中心，远离人物、家具、桌椅腿、墙面和两侧边界。"
+                "前视图使用归一化坐标：左上角(0,0)，右下角(1,1)，"
+                "x向右增大，y向下增大。优先选择距机器人约3到5.5米的"
+                "中近景地面点。"
+            )
+            candidate_json = (
+                '{"walkable":true,"x":0.52,"y":0.76,'
+                '"action":"none","backup_required":false,'
+                '"mission_complete":false,'
+                '"confidence":0.8,"reason":"20字内中文原因"}'
+            )
+            output_note = (
+                "有候选点时只返回 CURRENT_FRONT 前视相机归一化坐标"
+                "x、y，不要返回 BEV 坐标或世界坐标。"
+            )
         cv2.imwrite(
             self.args.query_image_path,
             query_image,
@@ -1681,17 +2999,7 @@ class VlmPixelShadow(Node):
             "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
             "图2 BEV 是机械狗周围道路结构的俯视图。\n"
             % "\n".join(frame_lines)
-        ) + (
-            "任务：结合 CURRENT_FRONT 和 BEV，为机械狗选择下一步要到达的"
-            "地面位置点。CURRENT_FRONT 用于判断近景地面、障碍物、通道开口"
-            "和目标的实际可见性；BEV 用于判断道路是否连通、道路边界和整体"
-            "可行方向。候选点必须同时满足：1) 位于 CURRENT_FRONT 中可见、"
-            "连续且无遮挡的地面；2) 位于 BEV 青绿色可通行道路内，并与机械狗"
-            "洋红色位置连通；3) 靠近通道中心，远离人物、家具、桌椅腿、墙面、"
-            "黄色边界和暗红色障碍。优先选择清晰可见的中近景地面点，目标距"
-            "机器人约3到5.5米，不要刻意选最远点。若两张图的信息冲突，"
-            "应以 CURRENT_FRONT 的近景可通行性为准，并用 BEV 排除不连通或"
-            "越过黄色边界的方向。先判断当前视角内是否存在可靠候选点。"
+        ) + instruction_block + selection_rule + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
             "如果没有任何可靠候选点，不要猜测坐标。若 BEV 显示青绿色道路在"
             "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
@@ -1701,27 +3009,28 @@ class VlmPixelShadow(Node):
             "且 BEV 也显示周围没有可走方向或空间不足以转身，应建议后退："
             "action 返回 backup，backup_required 返回 true，并根据前方阻挡"
             "程度给出0.1到0.3米的后退距离 backup_distance_m；机器人后方"
-            "净空会由雷达再次限制。CURRENT_FRONT 图中的灰色网格是归一化坐标，"
-            "x向右、y向下，均从0到1。有候选点时返回该地面点在 CURRENT_FRONT"
-            "中的归一化坐标，不要返回世界坐标、距离或 BEV 图像坐标。"
-            "严格只输出JSON："
-            '{"walkable":true,"x":0.52,"y":0.76,'
-            '"action":"none","backup_required":false,'
-            '"confidence":0.8,"reason":"20字内中文原因"}'
-            "无候选点时："
+            "净空会由雷达再次限制。"
+            + output_note
+            + "严格只输出JSON："
+            + candidate_json
+            + "无候选点时："
             '{"walkable":false,"action":"rotate","backup_required":false,'
-            '"direction":"left","rotate_deg":30,'
+            '"direction":"left","rotate_deg":30,"mission_complete":false,'
             '"confidence":0.8,"reason":"正前方无可用地面通道"}'
             "需要后退时："
             '{"walkable":false,"action":"backup","backup_required":true,'
-            '"backup_distance_m":0.3,"confidence":0.8,'
+            '"backup_distance_m":0.3,"mission_complete":false,'
+            '"confidence":0.8,'
             '"reason":"前方通道封死，需要后退恢复通行空间"}'
+            "已完成指令时："
+            '{"walkable":false,"action":"stop","backup_required":false,'
+            '"mission_complete":true,"confidence":0.9,'
+            '"reason":"已到达指令目标"}'
             "\nBEV图含义：图像以机械狗为中心，上方为前进方向；青绿色填充"
             "区域是可通行道路，亮黄色粗线是道路边界，暗红色区域是障碍物或"
             "不可通行区域，洋红色圆点表示机械狗当前位置，洋红色箭头表示其"
             "朝向。黄色边界以外、暗红色区域和深色背景都不是可通行道路。"
-            "注意：最终输出的 x、y 必须属于 CURRENT_FRONT 前视相机图像，"
-            "不能返回 BEV 图像坐标。"
+            + output_note
         )
         self.get_logger().info(
             "VLM two-image input: " + " | ".join(frame_lines)
@@ -1729,6 +3038,108 @@ class VlmPixelShadow(Node):
         started = time.monotonic()
         decision = query_json(self.args, prompt, query_images)
         elapsed_ms = (time.monotonic() - started) * 1000.0
+        if selection_mode == "bev":
+            pre_action = str(decision.get("action", "none")).strip().lower()
+            pre_walkable_value = decision.get("walkable", False)
+            if isinstance(pre_walkable_value, str):
+                pre_walkable = pre_walkable_value.strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+            else:
+                pre_walkable = bool(pre_walkable_value)
+            retry_reason = None
+            if pre_action in ("", "none") and pre_walkable:
+                candidate_id = decision.get("candidate_id")
+                valid_ids = {int(item["id"]) for item in bev_candidates}
+                if candidate_id is not None:
+                    try:
+                        candidate_id = int(candidate_id)
+                    except (TypeError, ValueError):
+                        candidate_id = -1
+                    if candidate_id not in valid_ids:
+                        retry_reason = (
+                            "candidate_id=%s 不存在" % candidate_id
+                        )
+                elif (
+                    "bev_x" in decision
+                    and "bev_y" in decision
+                    and bev_image is not None
+                ):
+                    try:
+                        check_x = float(decision["bev_x"])
+                        check_y = float(decision["bev_y"])
+                        if check_x > 1.0 or check_y > 1.0:
+                            check_x /= bev_image.shape[1]
+                            check_y /= bev_image.shape[0]
+                        support, _ = bev_road_support(
+                            bev_image,
+                            check_x,
+                            check_y,
+                        )
+                        if support < 0.55:
+                            retry_reason = (
+                                "道路颜色支持率只有 %.2f" % support
+                            )
+                    except (TypeError, ValueError) as exc:
+                        retry_reason = "坐标格式无效: %s" % exc
+                else:
+                    retry_reason = "没有返回 candidate_id"
+            if retry_reason is not None:
+                self.get_logger().warning(
+                    "Rejecting BEV target outside green road: %s; "
+                    "requesting one correction" % retry_reason
+                )
+                correction_prompt = prompt + (
+                    "\n上一次返回的 BEV 选点无效：%s。请重新观察 "
+                    "IMAGE 2 BEV 中带编号的青色圆点，必须选择一个实际"
+                    "存在的 candidate_id，不要照抄示例编号，也不要返回"
+                    "未编号位置、黑色背景、黄色边界或暗红色障碍区域。"
+                    "如果没有编号候选点，返回旋转或后退。严格按原 JSON "
+                    "格式输出。\n" % retry_reason
+                )
+                retry_started = time.monotonic()
+                decision = query_json(
+                    self.args,
+                    correction_prompt,
+                    query_images,
+                )
+                elapsed_ms += (time.monotonic() - retry_started) * 1000.0
+        action = str(decision.get("action", "none")).strip().lower()
+        mission_complete_value = decision.get(
+            "mission_complete", False
+        )
+        if isinstance(mission_complete_value, str):
+            mission_complete = (
+                mission_complete_value.strip().lower()
+                in ("1", "true", "yes")
+            )
+        else:
+            mission_complete = bool(mission_complete_value)
+        if action in ("stop", "complete", "arrived", "mission_complete"):
+            mission_complete = True
+        if (
+            mission_complete
+            and navigation_instruction
+            and not subtask_active
+        ):
+            return {
+                "ok": True,
+                "walkable": False,
+                "action": "mission_complete",
+                "mission_complete": True,
+                "navigation_instruction": navigation_instruction,
+                "goal_publishing": False,
+                "confidence": max(
+                    0.0,
+                    min(1.0, float(decision.get("confidence", 0.0))),
+                ),
+                "reason": str(
+                    decision.get("reason", "已到达指令目标")
+                )[:80],
+                "elapsed_ms": round(elapsed_ms, 1),
+            }
         walkable_value = decision.get("walkable", False)
         if isinstance(walkable_value, str):
             walkable = walkable_value.strip().lower() in (
@@ -1738,7 +3149,6 @@ class VlmPixelShadow(Node):
             )
         else:
             walkable = bool(walkable_value)
-        action = str(decision.get("action", "none")).strip().lower()
         if action in ("turn", "look_around", "look-around"):
             action = "rotate"
         backup_value = decision.get("backup_required", False)
@@ -1751,6 +3161,8 @@ class VlmPixelShadow(Node):
         else:
             backup_required = bool(backup_value)
         if action in ("backup", "reverse", "back") or backup_required:
+            with self.lock:
+                self.bev_display_target = None
             requested = decision.get(
                 "backup_distance_m",
                 decision.get("distance_m", self.args.backup_distance),
@@ -1782,6 +3194,8 @@ class VlmPixelShadow(Node):
                 "elapsed_ms": round(elapsed_ms, 1),
             }
         if action == "rotate" or not walkable:
+            with self.lock:
+                self.bev_display_target = None
             angle = decision.get(
                 "rotate_deg",
                 decision.get("rotation_deg", 30.0),
@@ -1816,6 +3230,116 @@ class VlmPixelShadow(Node):
                 "elapsed_ms": round(elapsed_ms, 1),
             }
 
+        if selection_mode == "bev":
+            candidate_id = decision.get("candidate_id")
+            if candidate_id is not None:
+                try:
+                    candidate_id = int(candidate_id)
+                except (TypeError, ValueError):
+                    candidate_id = -1
+                selected_candidate = next(
+                    (
+                        item
+                        for item in bev_candidates
+                        if int(item["id"]) == candidate_id
+                    ),
+                    None,
+                )
+                if selected_candidate is None:
+                    raise RuntimeError(
+                        "VLM selected nonexistent BEV candidate_id=%s"
+                        % candidate_id
+                    )
+                bev_x = float(selected_candidate["bev_x"])
+                bev_y = float(selected_candidate["bev_y"])
+            else:
+                if "bev_x" not in decision or "bev_y" not in decision:
+                    raise RuntimeError(
+                        "BEV selection mode requires candidate_id"
+                    )
+                bev_x = float(decision["bev_x"])
+                bev_y = float(decision["bev_y"])
+            if bev_x > 1.0 or bev_y > 1.0:
+                if bev_image is None:
+                    raise RuntimeError(
+                        "BEV point is in pixels but BEV image is unavailable"
+                    )
+                bev_x /= bev_image.shape[1]
+                bev_y /= bev_image.shape[0]
+            bev_x = min(1.0, max(0.0, bev_x))
+            bev_y = min(1.0, max(0.0, bev_y))
+            road_support, road_pixel = bev_road_support(
+                bev_image,
+                bev_x,
+                bev_y,
+            )
+            if road_support < 0.55:
+                raise RuntimeError(
+                    "VLM selected BEV point outside green road: "
+                    "bev=(%.3f,%.3f) support=%.2f pixel=(%d,%d)"
+                    % (
+                        bev_x,
+                        bev_y,
+                        road_support,
+                        road_pixel[0],
+                        road_pixel[1],
+                    )
+                )
+            target, debug = self.bev_target_to_world(
+                bev_x,
+                bev_y,
+                bev_header,
+            )
+            robot_origin = debug["robot_origin"]
+            slant_range = math.hypot(
+                float(target[0] - robot_origin[0]),
+                float(target[1] - robot_origin[1]),
+            )
+            with self.lock:
+                self.bev_display_target = {
+                    "bev_x": round(bev_x, 6),
+                    "bev_y": round(bev_y, 6),
+                }
+            return {
+                "ok": True,
+                "walkable": True,
+                "action": "none",
+                "goal_publishing": False,
+                "bev_pixel": [
+                    int(round(bev_x * (bev_image.shape[1] - 1))),
+                    int(round(bev_y * (bev_image.shape[0] - 1))),
+                ],
+                "bev_pixel_normalized": [
+                    round(bev_x, 5),
+                    round(bev_y, 5),
+                ],
+                "candidate_id": candidate_id,
+                "target_xyz": [
+                    round(float(value), 4) for value in target
+                ],
+                "robot_origin": robot_origin,
+                "range_origin": self.args.distance_frame,
+                "target_source": "bev_point",
+                "target_distance_m": debug["target_distance_m"],
+                "target_slant_range_m": round(slant_range, 3),
+                "bev_forward_m": debug["bev_forward_m"],
+                "bev_left_m": debug["bev_left_m"],
+                "bev_road_support": round(road_support, 4),
+                "tf_latest": debug["tf_latest"],
+                "confidence": max(
+                    0.0,
+                    min(1.0, float(decision.get("confidence", 0.0))),
+                ),
+                "reason": str(decision.get("reason", ""))[:80],
+                "elapsed_ms": round(elapsed_ms, 1),
+            }
+
+        if "x" not in decision or "y" not in decision:
+            raise RuntimeError(
+                "front-camera selection mode requires x and y"
+            )
+        with self.lock:
+            self.bev_display_target = None
         x_norm = float(decision["x"])
         y_norm = float(decision["y"])
         if x_norm > 1.0 or y_norm > 1.0:
@@ -1962,6 +3486,63 @@ class VlmPixelShadow(Node):
             )
             tf_latest = True
         return transform, tf_latest
+
+    def bev_target_to_world(self, bev_x, bev_y, bev_header):
+        bev_x = min(1.0, max(0.0, float(bev_x)))
+        bev_y = min(1.0, max(0.0, float(bev_y)))
+        query_time = Time.from_msg(bev_header.stamp)
+        transform, tf_latest = self.lookup_transform(
+            self.args.distance_frame,
+            query_time,
+        )
+        rotation = quaternion_matrix(transform.transform.rotation)
+        origin = np.array(
+            [
+                transform.transform.translation.x,
+                transform.transform.translation.y,
+                transform.transform.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        forward = (0.5 - bev_y) * self.args.bev_range_m
+        left = (0.5 - bev_x) * self.args.bev_range_m
+        local_target = np.array([forward, left, 0.0], dtype=np.float64)
+        world_target = origin + rotation @ local_target
+        try:
+            normal, offset, _ = self.ground_plane()
+            if abs(float(normal[2])) > 1e-4:
+                world_target[2] = -(
+                    offset
+                    + normal[0] * world_target[0]
+                    + normal[1] * world_target[1]
+                ) / normal[2]
+        except Exception:
+            world_target[2] = origin[2]
+        horizontal_range = math.hypot(
+            float(world_target[0] - origin[0]),
+            float(world_target[1] - origin[1]),
+        )
+        if horizontal_range < max(self.args.min_target_range, 0.2):
+            raise RuntimeError(
+                "selected BEV point is too close: %.3f m"
+                % horizontal_range
+            )
+        if horizontal_range > self.args.max_target_distance:
+            raise RuntimeError(
+                "selected BEV point is too far: %.3f m > %.3f m"
+                % (horizontal_range, self.args.max_target_distance)
+            )
+        return world_target, {
+            "bev_x": round(bev_x, 5),
+            "bev_y": round(bev_y, 5),
+            "bev_forward_m": round(forward, 3),
+            "bev_left_m": round(left, 3),
+            "tf_latest": tf_latest,
+            "robot_origin": [
+                round(float(value), 4) for value in origin
+            ],
+            "target_distance_m": round(horizontal_range, 3),
+        }
 
     def lidar_target_for_ray(
         self,
@@ -2478,7 +4059,9 @@ class VlmPixelShadow(Node):
         else:
             distance = float(result.get("target_distance_m", 0.0))
             message = "WAYPOINT OUT OF VIEW  %.2f m" % distance
-            if result.get("pixel") is None:
+            if result.get("bev_pixel_normalized"):
+                message = "VLM: BEV WAYPOINT %.2f m - APPROVE" % distance
+            elif result.get("pixel") is None:
                 message = "WAYPOINT BEHIND CAMERA  %.2f m" % distance
             if result.get("action") == "backup":
                 message = "VLM: BACKUP %.2f m - APPROVE" % float(
@@ -2530,7 +4113,9 @@ class VlmPixelShadow(Node):
             return
 
         target = result["target_xyz"]
-        origin = result["camera_origin"]
+        origin = result.get("camera_origin")
+        if origin is None:
+            origin = result.get("robot_origin", target)
         stamp = self.get_clock().now().to_msg()
         ray = Marker()
         ray.header.frame_id = self.args.frame_id
@@ -2680,6 +4265,24 @@ def main():
         help="maximum rear LiDAR range used for backup safety",
     )
     parser.add_argument(
+        "--front-scan-range",
+        type=float,
+        default=4.0,
+        help="maximum front LiDAR range used for wall proximity",
+    )
+    parser.add_argument(
+        "--front-wall-stop-distance",
+        type=float,
+        default=0.8,
+        help="indoor distance treated as approaching a front wall",
+    )
+    parser.add_argument(
+        "--front-min-safe-distance",
+        type=float,
+        default=0.4,
+        help="front distance below which the robot is considered too close",
+    )
+    parser.add_argument(
         "--backup-distance",
         type=float,
         default=0.3,
@@ -2823,6 +4426,12 @@ def main():
         help="maximum BEV image width sent to the VLM",
     )
     parser.add_argument(
+        "--bev-range-m",
+        type=float,
+        default=9.0,
+        help="total BEV width in metres, matching bev_map_node",
+    )
+    parser.add_argument(
         "--vlm-jpeg-quality",
         type=int,
         default=60,
@@ -2878,6 +4487,7 @@ def main():
         args.interval <= 0.0
         or args.vlm_image_width <= 0
         or args.bev_image_width <= 0
+        or args.bev_range_m <= 0.1
         or args.vlm_jpeg_quality < 1
         or args.vlm_jpeg_quality > 100
         or args.max_range <= 0.1
@@ -2901,6 +4511,11 @@ def main():
         or args.max_rotate_deg < args.min_rotate_deg
         or args.rotation_settle < 0.0
         or args.rear_scan_range <= 0.0
+        or args.front_scan_range <= 0.0
+        or args.front_wall_stop_distance <= 0.0
+        or args.front_wall_stop_distance > args.front_scan_range
+        or args.front_min_safe_distance <= 0.0
+        or args.front_min_safe_distance >= args.front_wall_stop_distance
         or args.backup_distance <= 0.0
         or args.backup_speed <= 0.0
         or args.backup_min_distance <= 0.0

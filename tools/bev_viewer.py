@@ -29,7 +29,7 @@ class RosBridge(QObject):
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         self.node.create_subscription(
             Image,
-            "/bev_map/image",
+            "/vlm_pixel_shadow/bev_target_image",
             self.image_callback,
             qos,
         )

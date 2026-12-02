@@ -7,7 +7,10 @@
 #include <string>
 
 #include <QLabel>
+#include <QLineEdit>
+#include <QComboBox>
 #include <QPushButton>
+#include <QTextEdit>
 #include <QTimer>
 
 #include <nav_msgs/msg/odometry.hpp>
@@ -32,18 +35,19 @@ private Q_SLOTS:
   void backupDistance();
   void rotateLeft30();
   void rotateRight30();
-  void zoomBevIn();
-  void zoomBevOut();
-  void resetBevZoom();
+  void decomposeInstruction();
+  void selectionModeChanged(int index);
+  void startInstructionNavigation();
+  void stopInstructionNavigation();
   void startAutoExecution();
   void stopAutoExecution();
   void refreshStatus();
 
 private:
   void publishCommand(const std::string & command);
-  void publishBevZoom(const std::string & command);
   void updateMotionLabel();
   void refreshAutoStatus();
+  void refreshInstructionTasks();
   void odomCallback(
     const nav_msgs::msg::Odometry::ConstSharedPtr & message);
 
@@ -63,22 +67,32 @@ private:
   QPushButton * backup_button_{nullptr};
   QPushButton * rotate_left_button_{nullptr};
   QPushButton * rotate_right_button_{nullptr};
-  QPushButton * bev_zoom_in_button_{nullptr};
-  QPushButton * bev_zoom_out_button_{nullptr};
-  QPushButton * bev_zoom_reset_button_{nullptr};
+  QLineEdit * instruction_input_{nullptr};
+  QLabel * instruction_status_label_{nullptr};
+  QPushButton * instruction_start_button_{nullptr};
+  QPushButton * instruction_stop_button_{nullptr};
+  QPushButton * instruction_decompose_button_{nullptr};
+  QTextEdit * subtask_output_{nullptr};
+  QLabel * subtask_progress_label_{nullptr};
+  QComboBox * selection_mode_combo_{nullptr};
   QPushButton * auto_start_button_{nullptr};
   QPushButton * auto_stop_button_{nullptr};
   QTimer * status_timer_{nullptr};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr command_pub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr bev_zoom_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr auto_status_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
+    instruction_tasks_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   std::mutex status_mutex_;
   std::mutex motion_mutex_;
   std::mutex auto_status_mutex_;
+  std::mutex instruction_tasks_mutex_;
   std::string latest_status_;
   std::string latest_auto_status_;
+  std::string latest_instruction_tasks_;
+  std::string last_rendered_instruction_tasks_;
+  std::string instruction_display_;
   std::deque<MotionSample> motion_samples_;
   std::chrono::steady_clock::time_point last_odom_time_;
   bool has_odom_{false};

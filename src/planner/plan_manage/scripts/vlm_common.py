@@ -25,7 +25,7 @@ def load_dotenv(path):
                 os.environ.setdefault(key, value)
 
 
-def query_json(args, prompt, image_jpeg):
+def query_json(args, prompt, image_jpeg, max_tokens=384):
     api_key = os.environ.get("VLM_API_KEY", "")
     if not api_key:
         raise RuntimeError("VLM_API_KEY is missing")
@@ -60,7 +60,7 @@ def query_json(args, prompt, image_jpeg):
                 "content": content,
             }
         ],
-        "max_tokens": 384,
+        "max_tokens": int(max_tokens),
         "temperature": 0,
         "response_format": {"type": "json_object"},
     }
