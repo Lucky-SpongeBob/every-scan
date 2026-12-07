@@ -2,6 +2,7 @@
 """Record RViz Publish Point clicks as numbered SCAN waypoints."""
 
 import argparse
+import json
 import math
 import os
 import select
@@ -16,6 +17,7 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.utilities import remove_ros_args
+from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -42,6 +44,7 @@ class Waypoint:
     y: float
     z: float
     resolved: bool = False
+    visited: bool = False
 
 
 class ClickedWaypointRecorder(Node):
@@ -67,15 +70,26 @@ class ClickedWaypointRecorder(Node):
         self.odom_xyz = None
         self.odom_speed = math.inf
         self.points = []
+        self.cruise_active = False
+        self.cruise_index = 0
+        self.cruise_goal_sent_at = 0.0
+        self.last_status = None
         qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
         self.marker_pub = self.create_publisher(MarkerArray, "/clicked_waypoints", qos)
-        self.goal_pub = None
-        if self.drive:
-            self.goal_pub = self.create_publisher(PoseStamped, goal_topic, 10)
+        self.goal_pub = self.create_publisher(PoseStamped, goal_topic, 10)
+        self.status_pub = self.create_publisher(
+            String, "/clicked_waypoints/status", qos
+        )
+        self.create_subscription(
+            String,
+            "/clicked_waypoints/control",
+            self.on_control,
+            10,
+        )
         self.create_subscription(PointStamped, topic, self.on_point, 10)
         self.create_subscription(
             Odometry,
@@ -84,7 +98,9 @@ class ClickedWaypointRecorder(Node):
             QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT),
         )
         self.create_timer(0.1, self.check_arrivals)
+        self.create_timer(0.5, self.publish_status)
         self.publish_markers()
+        self.publish_status(force=True)
         self.get_logger().info(
             f"Click waypoints on {topic}; output={self.output_path}, fixed_z={fixed_z}"
         )
@@ -94,8 +110,12 @@ class ClickedWaypointRecorder(Node):
         )
         if self.drive:
             self.get_logger().info(
-                f"Drive-on-click enabled: publish goals to {goal_topic} (requires navi_mode=1)"
+                f"Drive-on-click enabled while cruise is stopped: {goal_topic}"
             )
+        self.get_logger().info(
+            "Cruise control: /clicked_waypoints/control "
+            "(start/stop/clear), status: /clicked_waypoints/status"
+        )
 
     def on_point(self, msg):
         frame = msg.header.frame_id
@@ -114,7 +134,7 @@ class ClickedWaypointRecorder(Node):
             return
         self.points.append(waypoint)
         self.publish_markers()
-        if self.goal_pub is not None:
+        if self.drive and not self.cruise_active:
             goal = PoseStamped()
             goal.header.frame_id = "world"
             goal.header.stamp = self.get_clock().now().to_msg()
@@ -157,6 +177,127 @@ class ClickedWaypointRecorder(Node):
             )
         if resolved:
             self.publish_markers()
+        if not self.cruise_active:
+            return
+        if self.cruise_index < 0 or self.cruise_index >= len(self.points):
+            self.finish_cruise("巡航队列为空")
+            return
+        waypoint = self.points[self.cruise_index]
+        distance = math.hypot(waypoint.x - x, waypoint.y - y)
+        now = self.get_clock().now().nanoseconds / 1e9
+        if (
+            now - self.cruise_goal_sent_at >= 1.0
+            and distance <= self.arrival_threshold
+            and self.odom_speed <= self.arrival_speed
+        ):
+            waypoint.visited = True
+            waypoint.resolved = True
+            waypoint.z = z
+            self.get_logger().info(
+                f"Cruise waypoint {self.cruise_index + 1}/{len(self.points)} "
+                f"reached; distance={distance:.3f} speed={self.odom_speed:.3f}"
+            )
+            self.cruise_index += 1
+            self.publish_markers()
+            self.send_current_goal()
+
+    def on_control(self, msg):
+        command = msg.data.strip().lower()
+        if command == "start":
+            self.start_cruise()
+        elif command == "stop":
+            self.stop_cruise()
+        elif command == "clear":
+            self.clear()
+        else:
+            self.get_logger().warning(
+                f"Unknown cruise command: {msg.data}"
+            )
+
+    def start_cruise(self):
+        if not self.points:
+            self.get_logger().warning("Cannot start cruise without waypoints")
+            self.publish_status(force=True, message="没有可巡航的航点")
+            return
+        if self.cruise_active:
+            self.get_logger().warning("Cruise is already active")
+            return
+        for waypoint in self.points:
+            waypoint.visited = False
+        self.cruise_active = True
+        self.cruise_index = 0
+        self.cruise_goal_sent_at = 0.0
+        self.get_logger().info(
+            f"Cruise started with {len(self.points)} waypoint(s)"
+        )
+        self.send_current_goal()
+
+    def stop_cruise(self):
+        was_active = self.cruise_active
+        self.cruise_active = False
+        if self.odom_xyz is not None and was_active:
+            goal = PoseStamped()
+            goal.header.frame_id = "world"
+            goal.header.stamp = self.get_clock().now().to_msg()
+            goal.pose.position.x = self.odom_xyz[0]
+            goal.pose.position.y = self.odom_xyz[1]
+            goal.pose.position.z = 0.0
+            goal.pose.orientation.w = 1.0
+            self.goal_pub.publish(goal)
+        self.get_logger().info("Cruise stopped")
+        self.publish_status(force=True, message="巡航已停止")
+
+    def finish_cruise(self, message="巡航完成"):
+        self.cruise_active = False
+        self.get_logger().info(message)
+        self.publish_status(force=True, message=message)
+
+    def send_current_goal(self):
+        if self.cruise_index >= len(self.points):
+            self.finish_cruise("所有航点已完成")
+            return
+        waypoint = self.points[self.cruise_index]
+        goal = PoseStamped()
+        goal.header.frame_id = "world"
+        goal.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.position.x = waypoint.x
+        goal.pose.position.y = waypoint.y
+        goal.pose.position.z = 0.0
+        goal.pose.orientation.w = 1.0
+        self.goal_pub.publish(goal)
+        self.cruise_goal_sent_at = (
+            self.get_clock().now().nanoseconds / 1e9
+        )
+        self.get_logger().info(
+            f"Cruise goal {self.cruise_index + 1}/{len(self.points)}: "
+            f"[{waypoint.x:.3f}, {waypoint.y:.3f}]"
+        )
+        self.publish_status(force=True)
+
+    def publish_status(self, force=False, message=None):
+        total = len(self.points)
+        if self.cruise_active and 0 <= self.cruise_index < total:
+            default_message = (
+                f"正在前往航点 {self.cruise_index + 1}/{total}"
+            )
+        elif total:
+            default_message = f"已记录 {total} 个航点"
+        else:
+            default_message = "暂无航点"
+        payload = {
+            "active": self.cruise_active,
+            "index": self.cruise_index,
+            "total": total,
+            "message": message or default_message,
+            "visited": [
+                bool(waypoint.visited) for waypoint in self.points
+            ],
+        }
+        encoded = json.dumps(payload, ensure_ascii=False)
+        if not force and encoded == self.last_status:
+            return
+        self.last_status = encoded
+        self.status_pub.publish(String(data=encoded))
 
     def make_marker(self, marker_type, marker_id, namespace):
         marker = Marker()
@@ -194,7 +335,18 @@ class ClickedWaypointRecorder(Node):
             sphere.pose.position.y = waypoint.y
             sphere.pose.position.z = waypoint.z
             sphere.scale.x = sphere.scale.y = sphere.scale.z = 0.16
-            if waypoint.resolved:
+            if waypoint.visited:
+                sphere.color.r = 0.2
+                sphere.color.g = 0.5
+                sphere.color.b = 1.0
+            elif (
+                self.cruise_active
+                and index - 1 == self.cruise_index
+            ):
+                sphere.color.r = 0.1
+                sphere.color.g = 1.0
+                sphere.color.b = 1.0
+            elif waypoint.resolved:
                 sphere.color.r = 0.1
                 sphere.color.g = 1.0
                 sphere.color.b = 0.2
@@ -220,6 +372,11 @@ class ClickedWaypointRecorder(Node):
         self.marker_pub.publish(output)
 
     def undo(self):
+        if self.cruise_active:
+            self.get_logger().warning(
+                "Stop the cruise before undoing a waypoint"
+            )
+            return
         if not self.points:
             self.get_logger().warning("No waypoint to undo")
             return
@@ -230,8 +387,13 @@ class ClickedWaypointRecorder(Node):
         )
 
     def clear(self):
+        if self.cruise_active:
+            self.stop_cruise()
         self.points.clear()
+        self.cruise_active = False
+        self.cruise_index = 0
         self.publish_markers()
+        self.publish_status(force=True, message="航点已清除")
         self.get_logger().info("Cleared all waypoints")
 
     def build_yaml(self):
@@ -266,7 +428,10 @@ class ClickedWaypointRecorder(Node):
     def run_keyboard(self):
         if not sys.stdin.isatty():
             raise RuntimeError("keyboard control requires a TTY")
-        print("u: undo, c: clear, s: save, l: list, q: save+quit")
+        print(
+            "g: start cruise, x: stop cruise, u: undo, "
+            "c: clear, s: save, l: list, q: save+quit"
+        )
         settings = termios.tcgetattr(sys.stdin)
         tty.setcbreak(sys.stdin.fileno())
         try:
@@ -278,6 +443,10 @@ class ClickedWaypointRecorder(Node):
                 key = sys.stdin.read(1).lower()
                 if key == "u":
                     self.undo()
+                elif key == "g":
+                    self.start_cruise()
+                elif key == "x":
+                    self.stop_cruise()
                 elif key == "c":
                     self.clear()
                 elif key == "s":

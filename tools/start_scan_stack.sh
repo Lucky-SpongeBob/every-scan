@@ -24,6 +24,11 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-0}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
+VISUAL_JEV_ENABLE=${SCAN_VISUAL_JEV_ENABLE:-1}
+VISUAL_JEV_HOST=${SCAN_VISUAL_JEV_HOST:-10.126.56.7}
+VISUAL_JEV_SERVER_HOST=${SCAN_VISUAL_JEV_SERVER_HOST:-AnyaCoder@10.126.56.7}
+VISUAL_JEV_GPU=${SCAN_VISUAL_JEV_GPU:-0}
+VISUAL_JEV_PORT=${SCAN_VISUAL_JEV_PORT:-8771}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
@@ -49,6 +54,11 @@ case "$SEMANTIC_ENABLE" in
   1|true|on) SEMANTIC_ENABLED=1 ;;
   0|false|off) SEMANTIC_ENABLED=0 ;;
   *) die "SCAN_SEMANTIC_ENABLE 只能是 1/0: $SEMANTIC_ENABLE" ;;
+esac
+case "$VISUAL_JEV_ENABLE" in
+  1|true|on) VISUAL_JEV_ENABLED=1 ;;
+  0|false|off) VISUAL_JEV_ENABLED=0 ;;
+  *) die "SCAN_VISUAL_JEV_ENABLE 只能是 1/0: $VISUAL_JEV_ENABLE" ;;
 esac
 case "$VLM_ENABLE" in
   1|true|on) VLM_ENABLED=1 ;;
@@ -339,6 +349,10 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_CLICKED_WAYPOINTS_FILE=...      默认 <repo>/maps/clicked_waypoints.yaml
   SCAN_CLICKED_WAYPOINTS_Z=0.4         点击点未到达前使用的固定高度
   SCAN_CLICKED_WAYPOINTS_DRIVE=0       默认只记录；1 才会点选后立即发布目标
+  SCAN_VISUAL_JEV_ENABLE=1             1/0，是否启动 A4000 Visual Jev
+  SCAN_VISUAL_JEV_HOST=10.126.56.7     Visual Jev 服务地址
+  SCAN_VISUAL_JEV_PORT=8771            Visual Jev HTTP 端口
+  SCAN_KEEP_VISUAL_JEV=1               停止项目时保留 Visual Jev 服务
   SCAN_CAMERA_ENABLE=1                 1/0，默认把 Go2 前置相机接入 RViz
   SCAN_CAMERA_URL=...                  默认 http://$GO2_WIFI_HOST:8765/frame.jpg
   SCAN_CAMERA_FPS=5                    相机显示帧率，约 94 KB/帧
@@ -448,6 +462,15 @@ if (( CAMERA_ENABLED == 1 )); then
   else
     printf '警告: 前置相机暂未出图，检查 Go2 的 %s\n' "$CAMERA_URL" >&2
   fi
+  if (( VISUAL_JEV_ENABLED == 1 )); then
+    printf '启动 A4000 Visual Jev（TensorRT W4A16 整图，GPU %s）\n' "$VISUAL_JEV_GPU"
+    VISUAL_JEV_SERVER_HOST="$VISUAL_JEV_SERVER_HOST" \
+      VISUAL_JEV_HOST="$VISUAL_JEV_HOST" \
+      VISUAL_JEV_GPU="$VISUAL_JEV_GPU" \
+      VISUAL_JEV_PORT="$VISUAL_JEV_PORT" \
+      "$SCRIPT_DIR/start_visual_jev_a4000.sh" || \
+      printf '警告: A4000 Visual Jev 未就绪；场景判断按钮不可用，导航主链路继续启动。\n' >&2
+  fi
 fi
 if (( YOLO_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
@@ -514,6 +537,8 @@ else
 fi
 
 printf '\n[8/8] 打开工作站 RViz\n'
+export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
+export SCAN_CAMERA_URL="$CAMERA_URL"
 printf '启动完成。远端日志:\n'
 printf '  ssh %s tail -f %s/{livox,fastlio,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"

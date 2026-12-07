@@ -2,6 +2,7 @@
 """Publish a clean ego-centric BEV road-structure image."""
 
 import argparse
+import json
 import math
 import threading
 
@@ -47,6 +48,10 @@ class BevMapNode(Node):
         self.stable_image = None
         self.stable_image_bytes = None
         self.stable_pose = None
+        self.global_ground = None
+        self.global_obstacle = None
+        self.global_origin = None
+        self.global_last_update_pose = None
 
         self.create_subscription(
             PointCloud2,
@@ -82,6 +87,12 @@ class BevMapNode(Node):
         self.image_pub = self.create_publisher(
             Image, args.image_topic, image_qos
         )
+        self.global_image_pub = self.create_publisher(
+            Image, args.global_image_topic, image_qos
+        )
+        self.global_meta_pub = self.create_publisher(
+            String, args.global_meta_topic, 10
+        )
         self.grid_pub = self.create_publisher(
             OccupancyGrid, args.grid_topic, image_qos
         )
@@ -97,6 +108,10 @@ class BevMapNode(Node):
         transform.transform.rotation.w = math.sqrt(0.5)
         self.tf_broadcaster.sendTransform(transform)
         self.create_timer(1.0 / args.rate, self.render)
+        self.create_timer(
+            args.global_render_interval,
+            self.render_global,
+        )
         self.get_logger().info(
             "Clean BEV map ready: %s -> %s"
             % (args.cloud_topic, args.image_topic)
@@ -240,6 +255,319 @@ class BevMapNode(Node):
             image.tobytes() if encoded is None else encoded
         )
         self.image_pub.publish(message)
+
+    def _update_global_map(self, cloud, current_pose):
+        if self.global_ground is None:
+            cells = int(
+                math.ceil(
+                    self.args.global_map_size_m
+                    / self.args.global_resolution_m
+                )
+            )
+            self.global_ground = np.zeros(
+                (cells, cells),
+                dtype=np.float32,
+            )
+            self.global_obstacle = np.zeros(
+                (cells, cells),
+                dtype=np.float32,
+            )
+            half = self.args.global_map_size_m / 2.0
+            self.global_origin = (
+                current_pose[0] - half,
+                current_pose[1] - half,
+            )
+
+        if self.global_last_update_pose is not None:
+            dx = current_pose[0] - self.global_last_update_pose[0]
+            dy = current_pose[1] - self.global_last_update_pose[1]
+            dyaw = math.atan2(
+                math.sin(current_pose[2] - self.global_last_update_pose[2]),
+                math.cos(current_pose[2] - self.global_last_update_pose[2]),
+            )
+            if (
+                math.hypot(dx, dy)
+                < self.args.global_update_distance_m
+                and abs(dyaw)
+                < math.radians(self.args.global_update_yaw_deg)
+            ):
+                return
+
+        points = self._read_xyz(cloud)
+        if points is None or points.shape[0] < 20:
+            return
+        ground_z = self._estimate_ground_z(points[:, 2])
+        if ground_z is None:
+            return
+        resolution = self.args.global_resolution_m
+        origin_x, origin_y = self.global_origin
+        ix = np.floor((points[:, 0] - origin_x) / resolution).astype(np.int32)
+        iy = np.floor((points[:, 1] - origin_y) / resolution).astype(np.int32)
+        cells = self.global_ground.shape[0]
+        valid = (ix >= 0) & (ix < cells) & (iy >= 0) & (iy < cells)
+        if not np.any(valid):
+            return
+        points = points[valid]
+        ix = ix[valid]
+        iy = iy[valid]
+        z = points[:, 2]
+        ground_sel = np.abs(z - ground_z) <= 0.14
+        obstacle_sel = z > ground_z + 0.20
+
+        ground_cells = np.unique(
+            np.column_stack((iy[ground_sel], ix[ground_sel])),
+            axis=0,
+        )
+        if ground_cells.size:
+            gy, gx = ground_cells[:, 0], ground_cells[:, 1]
+            self.global_ground[gy, gx] = np.minimum(
+                8.0,
+                self.global_ground[gy, gx] + 1.0,
+            )
+            self.global_obstacle[gy, gx] = np.maximum(
+                -4.0,
+                self.global_obstacle[gy, gx] - 0.4,
+            )
+
+        obstacle_cells = np.unique(
+            np.column_stack((iy[obstacle_sel], ix[obstacle_sel])),
+            axis=0,
+        )
+        if obstacle_cells.size:
+            oy, ox = obstacle_cells[:, 0], obstacle_cells[:, 1]
+            self.global_obstacle[oy, ox] = np.minimum(
+                8.0,
+                self.global_obstacle[oy, ox] + 1.0,
+            )
+            self.global_ground[oy, ox] = np.maximum(
+                -4.0,
+                self.global_ground[oy, ox] - 0.4,
+            )
+
+        self.global_last_update_pose = current_pose
+
+    def render_global(self):
+        with self.lock:
+            cloud = self.latest_cloud
+            odom = self.latest_odom
+        if cloud is None or odom is None:
+            return
+        current_pose = self._pose_anchor(odom)
+        self._update_global_map(cloud, current_pose)
+        if self.global_ground is None:
+            return
+
+        active = (
+            (self.global_ground >= self.args.global_ground_threshold)
+            | (
+                self.global_obstacle
+                >= self.args.global_obstacle_threshold
+            )
+        )
+        ys, xs = np.nonzero(active)
+        if ys.size == 0:
+            return
+
+        resolution = self.args.global_resolution_m
+        origin_x, origin_y = self.global_origin
+        robot_ix = int(round((current_pose[0] - origin_x) / resolution))
+        robot_iy = int(round((current_pose[1] - origin_y) / resolution))
+        min_ix = min(int(xs.min()), robot_ix)
+        max_ix = max(int(xs.max()), robot_ix)
+        min_iy = min(int(ys.min()), robot_iy)
+        max_iy = max(int(ys.max()), robot_iy)
+        margin = 2.0
+        min_x = origin_x + min_ix * resolution - margin
+        max_x = origin_x + (max_ix + 1) * resolution + margin
+        min_y = origin_y + min_iy * resolution - margin
+        max_y = origin_y + (max_iy + 1) * resolution + margin
+        center_x = 0.5 * (min_x + max_x)
+        center_y = 0.5 * (min_y + max_y)
+        view_range = max(
+            10.0,
+            max_x - min_x,
+            max_y - min_y,
+        )
+        view_range = min(
+            self.args.global_map_size_m,
+            math.ceil(view_range / 5.0) * 5.0,
+        )
+
+        size = self.args.size
+        pixels_per_m = size / view_range
+        center = size // 2
+        yy, xx = np.mgrid[0:size, 0:size]
+        world_x = center_x + (xx - center) / pixels_per_m
+        world_y = center_y - (yy - center) / pixels_per_m
+        gx = np.floor(
+            (world_x - origin_x) / resolution
+        ).astype(np.int32)
+        gy = np.floor(
+            (world_y - origin_y) / resolution
+        ).astype(np.int32)
+        inside = (
+            (gx >= 0)
+            & (gx < self.global_ground.shape[1])
+            & (gy >= 0)
+            & (gy < self.global_ground.shape[0])
+        )
+        gxc = np.clip(gx, 0, self.global_ground.shape[1] - 1)
+        gyc = np.clip(gy, 0, self.global_ground.shape[0] - 1)
+        ground_score = self.global_ground[gyc, gxc]
+        obstacle_score = self.global_obstacle[gyc, gxc]
+        ground_score[~inside] = 0.0
+        obstacle_score[~inside] = 0.0
+
+        obstacle_mask = (
+            (obstacle_score >= self.args.global_obstacle_threshold)
+            & inside
+        ).astype(np.uint8) * 255
+        road_mask = (
+            (ground_score >= self.args.global_ground_threshold)
+            & (obstacle_score < self.args.global_obstacle_threshold)
+            & inside
+        ).astype(np.uint8) * 255
+        close_size = max(3, int(round(0.25 * pixels_per_m)) | 1)
+        open_size = max(3, int(round(0.10 * pixels_per_m)) | 1)
+        road_mask = cv2.morphologyEx(
+            road_mask,
+            cv2.MORPH_CLOSE,
+            np.ones((close_size, close_size), np.uint8),
+        )
+        road_mask = cv2.morphologyEx(
+            road_mask,
+            cv2.MORPH_OPEN,
+            np.ones((open_size, open_size), np.uint8),
+        )
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            road_mask,
+            8,
+        )
+        min_road_area = max(
+            120,
+            int(round(1.0 * pixels_per_m * pixels_per_m)),
+        )
+        filtered_road = np.zeros_like(road_mask)
+        for index in range(1, count):
+            if stats[index, cv2.CC_STAT_AREA] >= min_road_area:
+                filtered_road[labels == index] = 255
+        road_mask = filtered_road
+
+        near_size = max(9, int(round(1.2 * pixels_per_m)) | 1)
+        near_road = cv2.dilate(
+            road_mask,
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE,
+                (near_size, near_size),
+            ),
+        )
+        obstacle_mask &= near_road
+
+        image = np.full((size, size, 3), (24, 24, 26), dtype=np.uint8)
+        image[obstacle_mask > 0] = (48, 48, 92)
+        image[road_mask > 0] = (120, 170, 105)
+        for contour in cv2.findContours(
+            road_mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )[0]:
+            if cv2.contourArea(contour) < 40:
+                continue
+            cv2.drawContours(
+                image,
+                [cv2.approxPolyDP(contour, 2.0, True)],
+                -1,
+                (0, 225, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        for contour in cv2.findContours(
+            obstacle_mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )[0]:
+            if cv2.contourArea(contour) < 40:
+                continue
+            cv2.drawContours(
+                image,
+                [cv2.approxPolyDP(contour, 2.0, True)],
+                -1,
+                (65, 65, 175),
+                1,
+                cv2.LINE_AA,
+            )
+
+        robot_u = int(round(center + (current_pose[0] - center_x) * pixels_per_m))
+        robot_v = int(round(center - (current_pose[1] - center_y) * pixels_per_m))
+        if 0 <= robot_u < size and 0 <= robot_v < size:
+            tip_u = int(
+                round(
+                    robot_u
+                    + math.cos(current_pose[2]) * 0.7 * pixels_per_m
+                )
+            )
+            tip_v = int(
+                round(
+                    robot_v
+                    - math.sin(current_pose[2]) * 0.7 * pixels_per_m
+                )
+            )
+            cv2.arrowedLine(
+                image,
+                (robot_u, robot_v),
+                (tip_u, tip_v),
+                (245, 245, 245),
+                7,
+                cv2.LINE_AA,
+                tipLength=0.25,
+            )
+            cv2.arrowedLine(
+                image,
+                (robot_u, robot_v),
+                (tip_u, tip_v),
+                (255, 0, 255),
+                4,
+                cv2.LINE_AA,
+                tipLength=0.25,
+            )
+            cv2.circle(
+                image,
+                (robot_u, robot_v),
+                max(4, int(round(0.10 * pixels_per_m))),
+                (255, 0, 255),
+                -1,
+                cv2.LINE_AA,
+            )
+
+        message = Image()
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.frame_id = "world"
+        message.height = size
+        message.width = size
+        message.encoding = "bgr8"
+        message.is_bigendian = 0
+        message.step = size * 3
+        message._data = image.tobytes()
+        self.global_image_pub.publish(message)
+        self.global_meta_pub.publish(
+            String(
+                data=json.dumps(
+                    {
+                        "stamp": (
+                            message.header.stamp.sec
+                            + message.header.stamp.nanosec * 1e-9
+                        ),
+                        "size": size,
+                        "center_x": center_x,
+                        "center_y": center_y,
+                        "view_range_m": view_range,
+                        "robot_x": current_pose[0],
+                        "robot_y": current_pose[1],
+                        "robot_yaw": current_pose[2],
+                    }
+                )
+            )
+        )
 
     def render(self):
         with self.lock:
@@ -564,6 +892,14 @@ def main():
     parser.add_argument("--scan-topic", default="/LIO/clouds_lidar")
     parser.add_argument("--odom-topic", default="/LIO/odom_vehicle")
     parser.add_argument("--image-topic", default="/bev_map/image")
+    parser.add_argument(
+        "--global-image-topic",
+        default="/bev_map/global_image",
+    )
+    parser.add_argument(
+        "--global-meta-topic",
+        default="/bev_map/global_meta",
+    )
     parser.add_argument("--grid-topic", default="/bev_map/occupancy")
     parser.add_argument("--marker-topic", default="/bev_map/markers")
     parser.add_argument("--zoom-topic", default="/bev_map/zoom")
@@ -572,6 +908,27 @@ def main():
     parser.add_argument("--max-range-m", type=float, default=20.0)
     parser.add_argument("--size", type=int, default=640)
     parser.add_argument("--rate", type=float, default=8.0)
+    parser.add_argument(
+        "--global-map-size-m", type=float, default=120.0
+    )
+    parser.add_argument(
+        "--global-resolution-m", type=float, default=0.1
+    )
+    parser.add_argument(
+        "--global-update-distance-m", type=float, default=0.12
+    )
+    parser.add_argument(
+        "--global-update-yaw-deg", type=float, default=2.0
+    )
+    parser.add_argument(
+        "--global-render-interval", type=float, default=0.5
+    )
+    parser.add_argument(
+        "--global-ground-threshold", type=float, default=1.0
+    )
+    parser.add_argument(
+        "--global-obstacle-threshold", type=float, default=1.0
+    )
     parser.add_argument(
         "--stable-translation-m", type=float, default=0.04
     )
@@ -586,6 +943,13 @@ def main():
         or args.rate <= 0.0
         or args.stable_translation_m <= 0.0
         or args.stable_yaw_deg <= 0.0
+        or args.global_map_size_m <= 10.0
+        or args.global_resolution_m <= 0.0
+        or args.global_update_distance_m <= 0.0
+        or args.global_update_yaw_deg <= 0.0
+        or args.global_render_interval <= 0.0
+        or args.global_ground_threshold <= 0.0
+        or args.global_obstacle_threshold <= 0.0
     ):
         parser.error("BEV range, size, rate or stability is invalid")
     rclpy.init()

@@ -83,6 +83,9 @@ set -u
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file://$LOCAL_DDS_CONFIG
 export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+export VISUAL_JEV_HOST=${VISUAL_JEV_HOST:-10.126.56.7}
+export VISUAL_JEV_PORT=${VISUAL_JEV_PORT:-8771}
+export SCAN_CAMERA_URL="$CAMERA_URL"
 ros2 daemon stop >/dev/null 2>&1 || true
 
 [[ -f "$LOCAL_WS/install/scan_planner/share/scan_planner/rviz/default_real.rviz" ]] || \

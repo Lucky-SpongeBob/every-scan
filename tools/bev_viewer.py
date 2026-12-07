@@ -3,24 +3,30 @@
 
 import sys
 import threading
+import json
 
 import numpy as np
 import rclpy
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
+    QGraphicsEllipseItem,
     QGraphicsPixmapItem,
     QGraphicsScene,
     QGraphicsView,
 )
+from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
+from std_msgs.msg import String
 
 
 class RosBridge(QObject):
-    image_ready = pyqtSignal(QImage)
+    local_image_ready = pyqtSignal(QImage)
+    global_image_ready = pyqtSignal(QImage)
+    global_meta_ready = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -30,8 +36,25 @@ class RosBridge(QObject):
         self.node.create_subscription(
             Image,
             "/vlm_pixel_shadow/bev_target_image",
-            self.image_callback,
+            self.local_image_callback,
             qos,
+        )
+        self.node.create_subscription(
+            Image,
+            "/bev_map/global_image",
+            self.global_image_callback,
+            qos,
+        )
+        self.node.create_subscription(
+            String,
+            "/bev_map/global_meta",
+            self.global_meta_callback,
+            10,
+        )
+        self.global_goal_pub = self.node.create_publisher(
+            PoseStamped,
+            "/bev_map/clicked_goal",
+            10,
         )
         self.thread = threading.Thread(
             target=rclpy.spin,
@@ -40,9 +63,9 @@ class RosBridge(QObject):
         )
         self.thread.start()
 
-    def image_callback(self, message):
+    def _to_qimage(self, message):
         if message.encoding not in ("bgr8", "rgb8"):
-            return
+            return None
         row = np.frombuffer(message.data, dtype=np.uint8).reshape(
             message.height,
             message.step,
@@ -62,10 +85,39 @@ class RosBridge(QObject):
             3 * message.width,
             QImage.Format_RGB888,
         ).copy()
-        self.image_ready.emit(qimage)
+        return qimage
+
+    def local_image_callback(self, message):
+        image = self._to_qimage(message)
+        if image is not None:
+            self.local_image_ready.emit(image)
+
+    def global_image_callback(self, message):
+        image = self._to_qimage(message)
+        if image is not None:
+            self.global_image_ready.emit(image)
+
+    def global_meta_callback(self, message):
+        try:
+            meta = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        self.global_meta_ready.emit(meta)
+
+    def publish_global_goal(self, world_x, world_y):
+        message = PoseStamped()
+        message.header.frame_id = "world"
+        message.header.stamp = self.node.get_clock().now().to_msg()
+        message.pose.position.x = float(world_x)
+        message.pose.position.y = float(world_y)
+        message.pose.position.z = 0.0
+        message.pose.orientation.w = 1.0
+        self.global_goal_pub.publish(message)
 
 
 class BevView(QGraphicsView):
+    clicked_global_goal = pyqtSignal(float, float)
+
     def __init__(self):
         super().__init__()
         self.scene = QGraphicsScene(self)
@@ -79,13 +131,41 @@ class BevView(QGraphicsView):
         self.setBackgroundBrush(QColor(20, 20, 20))
         self.pixmap_item = QGraphicsPixmapItem()
         self.scene.addItem(self.pixmap_item)
+        self.local_image = None
+        self.global_image = None
+        self.global_meta = None
+        self.press_position = None
+        self.goal_marker = None
+        self.show_global = True
         self.first_frame = True
+        self.update_title()
+
+    def update_title(self):
+        mode = "Global" if self.show_global else "Local"
         self.setWindowTitle(
-            "BEV RGB Map - mouse wheel zoom / left drag"
+            "BEV %s Map - click target / M toggle / wheel zoom" % mode
         )
 
-    def update_image(self, qimage):
-        self.pixmap_item.setPixmap(QPixmap.fromImage(qimage))
+    def set_local_image(self, qimage):
+        self.local_image = qimage
+        if not self.show_global or self.global_image is None:
+            self.display_current()
+
+    def set_global_image(self, qimage):
+        self.global_image = qimage
+        if self.show_global:
+            self.display_current()
+
+    def set_global_meta(self, meta):
+        self.global_meta = meta
+
+    def display_current(self):
+        image = self.global_image if self.show_global else self.local_image
+        if image is None:
+            image = self.local_image or self.global_image
+        if image is None:
+            return
+        self.pixmap_item.setPixmap(QPixmap.fromImage(image))
         if self.first_frame:
             self.fitInView(
                 self.pixmap_item,
@@ -99,7 +179,64 @@ class BevView(QGraphicsView):
         if 0.15 < current * factor < 20.0:
             self.scale(factor, factor)
 
+    def mousePressEvent(self, event):
+        self.press_position = event.pos()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if (
+            self.show_global
+            and self.press_position is not None
+            and (event.pos() - self.press_position).manhattanLength() <= 4
+        ):
+            self.select_global_goal(event.pos())
+
+    def select_global_goal(self, view_position):
+        if self.global_meta is None or self.pixmap_item.pixmap().isNull():
+            return
+        scene_point = self.mapToScene(view_position)
+        if not self.pixmap_item.sceneBoundingRect().contains(scene_point):
+            return
+        if self.global_image is not None:
+            color = self.global_image.pixelColor(
+                int(scene_point.x()),
+                int(scene_point.y()),
+            )
+            if color.red() + color.green() + color.blue() < 90:
+                return
+        size = int(self.global_meta.get("size", 0))
+        view_range = float(self.global_meta.get("view_range_m", 0.0))
+        if size <= 0 or view_range <= 0.0:
+            return
+        center_x = float(self.global_meta.get("center_x", 0.0))
+        center_y = float(self.global_meta.get("center_y", 0.0))
+        center_px = size // 2
+        pixels_per_m = size / view_range
+        world_x = center_x + (scene_point.x() - center_px) / pixels_per_m
+        world_y = center_y - (scene_point.y() - center_px) / pixels_per_m
+        if self.goal_marker is not None:
+            self.scene.removeItem(self.goal_marker)
+        pen = QPen(QColor(40, 255, 80))
+        pen.setWidth(3)
+        self.goal_marker = QGraphicsEllipseItem(-8, -8, 16, 16)
+        self.goal_marker.setPen(pen)
+        self.goal_marker.setPos(scene_point)
+        self.scene.addItem(self.goal_marker)
+        self.clicked_global_goal.emit(world_x, world_y)
+        self.setWindowTitle(
+            "BEV Global Target [%.2f, %.2f]  M toggle" %
+            (world_x, world_y)
+        )
+
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key_M:
+            self.show_global = not self.show_global
+            self.update_title()
+            self.display_current()
+            if self.goal_marker is not None:
+                self.goal_marker.setVisible(self.show_global)
+            return
         if event.key() == Qt.Key_F:
             self.fitInView(
                 self.pixmap_item,
@@ -113,7 +250,10 @@ def main():
     app = QApplication(sys.argv)
     view = BevView()
     bridge = RosBridge()
-    bridge.image_ready.connect(view.update_image)
+    bridge.local_image_ready.connect(view.set_local_image)
+    bridge.global_image_ready.connect(view.set_global_image)
+    bridge.global_meta_ready.connect(view.set_global_meta)
+    view.clicked_global_goal.connect(bridge.publish_global_goal)
     view.setGeometry(1280, 0, 1280, 1400)
     view.show()
     return app.exec_()

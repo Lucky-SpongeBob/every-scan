@@ -4,7 +4,10 @@
 #include <sstream>
 
 #include <QHBoxLayout>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QSignalBlocker>
+#include <QStringList>
 #include <QVBoxLayout>
 #include <json/json.h>
 #include <json/writer.h>
@@ -36,11 +39,22 @@ double yawFromQuaternion(const geometry_msgs::msg::Quaternion & q)
 }  // namespace
 
 VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
-: rviz_common::Panel(parent)
+: rviz_common::Panel(parent),
+  visual_jev_decide_url_(qEnvironmentVariable(
+    "VISUAL_JEV_URL",
+    QString("http://%1:%2/decide")
+      .arg(
+        qEnvironmentVariable("VISUAL_JEV_HOST", "10.126.56.7"),
+        qEnvironmentVariable("VISUAL_JEV_PORT", "8771")))),
+  front_camera_url_(qEnvironmentVariable(
+    "SCAN_CAMERA_URL",
+    QString("http://%1:8765/frame.jpg")
+      .arg(qEnvironmentVariable("GO2_WIFI_HOST", "192.168.76.1"))))
 {
   auto * layout = new QVBoxLayout(this);
   layout->setContentsMargins(4, 4, 4, 4);
   layout->setSpacing(4);
+  visual_jev_network_ = new QNetworkAccessManager(this);
 
   auto * title = new QLabel("VLM 自然语言导航", this);
   QFont title_font = title->font();
@@ -55,16 +69,31 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   motion_label_->setStyleSheet(
     "QLabel { background-color: #555555; color: white; "
     "font-weight: bold; padding: 4px; }");
-  auto_label_ = new QLabel("自动执行：未启动", this);
+  auto_label_ = new QLabel("任务状态：空闲", this);
   auto_label_->setAlignment(Qt::AlignCenter);
   auto_label_->setMinimumHeight(28);
   auto_label_->setWordWrap(true);
   auto_label_->setStyleSheet(
     "QLabel { background-color: #444444; color: white; "
     "font-weight: bold; padding: 4px; }");
+  battery_bar_ = new QProgressBar(this);
+  battery_bar_->setRange(0, 100);
+  battery_bar_->setValue(0);
+  battery_bar_->setFormat("电量 --");
+  battery_bar_->setAlignment(Qt::AlignCenter);
+  battery_bar_->setFixedWidth(126);
+  battery_bar_->setMinimumHeight(28);
+  battery_bar_->setToolTip("机械狗 BMS 电量");
+  battery_bar_->setStyleSheet(
+    "QProgressBar { background-color: #2b3036; color: white; "
+    "border: 1px solid #666; border-radius: 4px; "
+    "font-weight: bold; text-align: center; }"
+    "QProgressBar::chunk { background-color: #555555; "
+    "border-radius: 3px; }");
   auto * status_row = new QHBoxLayout();
   status_row->addWidget(motion_label_, 1);
   status_row->addWidget(auto_label_, 1);
+  status_row->addWidget(battery_bar_);
   layout->addLayout(status_row);
 
   auto * instruction_row = new QHBoxLayout();
@@ -105,6 +134,41 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   instruction_button_layout->addWidget(instruction_decompose_button_);
   instruction_button_layout->addWidget(instruction_stop_button_);
   layout->addLayout(instruction_button_layout);
+
+  cruise_label_ = new QLabel("巡航：暂无航点", this);
+  cruise_label_->setWordWrap(true);
+  layout->addWidget(cruise_label_);
+
+  auto * cruise_row = new QHBoxLayout();
+  cruise_start_button_ = new QPushButton("开始巡航", this);
+  cruise_start_button_->setStyleSheet(
+    "QPushButton { background-color: #1f7a5a; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  cruise_start_button_->setEnabled(false);
+  cruise_stop_button_ = new QPushButton("停止巡航", this);
+  cruise_stop_button_->setStyleSheet(
+    "QPushButton { background-color: #9b2c2c; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  cruise_stop_button_->setEnabled(false);
+  cruise_clear_button_ = new QPushButton("清除航点", this);
+  cruise_clear_button_->setStyleSheet(
+    "QPushButton { background-color: #555b63; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  cruise_clear_button_->setEnabled(false);
+  cruise_row->addWidget(cruise_start_button_);
+  cruise_row->addWidget(cruise_stop_button_);
+  cruise_row->addWidget(cruise_clear_button_);
+  layout->addLayout(cruise_row);
+
+  bev_click_label_ = new QLabel("Global BEV 点击目标：无", this);
+  bev_click_label_->setWordWrap(true);
+  layout->addWidget(bev_click_label_);
+  bev_click_clear_button_ = new QPushButton("取消 BEV 目标", this);
+  bev_click_clear_button_->setStyleSheet(
+    "QPushButton { background-color: #555b63; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  bev_click_clear_button_->setEnabled(false);
+  layout->addWidget(bev_click_clear_button_);
 
   subtask_output_ = new QTextEdit(this);
   subtask_output_->setReadOnly(true);
@@ -179,6 +243,53 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   auto_row->addWidget(auto_start_button_);
   auto_row->addWidget(auto_stop_button_);
   layout->addLayout(auto_row);
+
+  visual_jev_toggle_button_ = new QPushButton(
+    "展开 Visual Jev 场景判断", this);
+  visual_jev_toggle_button_->setCheckable(true);
+  visual_jev_toggle_button_->setStyleSheet(
+    "QPushButton { background-color: #315a91; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  layout->addWidget(visual_jev_toggle_button_);
+
+  visual_jev_container_ = new QWidget(this);
+  auto * visual_jev_layout = new QVBoxLayout(visual_jev_container_);
+  visual_jev_layout->setContentsMargins(0, 0, 0, 0);
+  visual_jev_layout->setSpacing(4);
+  visual_jev_status_label_ = new QLabel(
+    "正在连接 A4000 上的 Visual Jev…",
+    visual_jev_container_);
+  visual_jev_status_label_->setWordWrap(true);
+  visual_jev_layout->addWidget(visual_jev_status_label_);
+  visual_jev_question_edit_ = new QLineEdit(visual_jev_container_);
+  visual_jev_question_edit_->setText(
+    "Which description best matches the scene ahead?");
+  visual_jev_question_edit_->setPlaceholderText("输入场景判断问题");
+  visual_jev_layout->addWidget(visual_jev_question_edit_);
+  visual_jev_options_edit_ = new QLineEdit(visual_jev_container_);
+  visual_jev_options_edit_->setText(
+    "an office or workspace, a hallway or corridor, "
+    "an outdoor area, another scene");
+  visual_jev_options_edit_->setPlaceholderText(
+    "候选答案用英文逗号分隔（2–16 项）");
+  visual_jev_layout->addWidget(visual_jev_options_edit_);
+  visual_jev_request_button_ = new QPushButton(
+    "判断当前前置相机画面",
+    visual_jev_container_);
+  visual_jev_request_button_->setEnabled(false);
+  visual_jev_request_button_->setStyleSheet(
+    "QPushButton { background-color: #315a91; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  visual_jev_layout->addWidget(visual_jev_request_button_);
+  visual_jev_result_view_ = new QTextEdit(visual_jev_container_);
+  visual_jev_result_view_->setReadOnly(true);
+  visual_jev_result_view_->setMinimumHeight(80);
+  visual_jev_result_view_->setMaximumHeight(140);
+  visual_jev_result_view_->setPlaceholderText(
+    "Visual Jev 判断结果和候选概率会显示在这里");
+  visual_jev_layout->addWidget(visual_jev_result_view_);
+  visual_jev_container_->hide();
+  layout->addWidget(visual_jev_container_);
   layout->addStretch();
 
   connect(approve_button_, &QPushButton::clicked,
@@ -198,22 +309,47 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   connect(selection_mode_combo_,
     QOverload<int>::of(&QComboBox::currentIndexChanged),
     this, &VlmApprovalPanel::selectionModeChanged);
+  connect(cruise_start_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::startCruise);
+  connect(cruise_stop_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::stopCruise);
+  connect(cruise_clear_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::clearWaypoints);
+  connect(bev_click_clear_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::clearBevClick);
   connect(instruction_stop_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::stopInstructionNavigation);
   connect(auto_start_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::startAutoExecution);
   connect(auto_stop_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::stopAutoExecution);
+  connect(visual_jev_request_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::requestVisualJev);
+  connect(visual_jev_toggle_button_, &QPushButton::toggled,
+    this, [this](bool expanded) {
+      visual_jev_container_->setVisible(expanded);
+      visual_jev_toggle_button_->setText(
+        expanded
+        ? "收起 Visual Jev 场景判断"
+        : "展开 Visual Jev 场景判断");
+    });
 
   status_timer_ = new QTimer(this);
   status_timer_->setInterval(150);
   connect(status_timer_, &QTimer::timeout,
     this, &VlmApprovalPanel::refreshStatus);
   status_timer_->start();
+
+  visual_jev_health_timer_ = new QTimer(this);
+  visual_jev_health_timer_->setInterval(10000);
+  connect(visual_jev_health_timer_, &QTimer::timeout,
+    this, &VlmApprovalPanel::refreshVisualJevHealth);
+  visual_jev_health_timer_->start();
 }
 
 void VlmApprovalPanel::onInitialize()
 {
+  refreshVisualJevHealth();
   auto ros_node = getDisplayContext()->getRosNodeAbstraction().lock();
   if (!ros_node) {
     status_label_->setText("错误：RViz ROS 节点不可用。");
@@ -227,6 +363,10 @@ void VlmApprovalPanel::onInitialize()
     instruction_start_button_->setEnabled(false);
     instruction_decompose_button_->setEnabled(false);
     instruction_stop_button_->setEnabled(false);
+    cruise_start_button_->setEnabled(false);
+    cruise_stop_button_->setEnabled(false);
+    cruise_clear_button_->setEnabled(false);
+    bev_click_clear_button_->setEnabled(false);
     auto_start_button_->setEnabled(false);
     auto_stop_button_->setEnabled(false);
     return;
@@ -235,6 +375,16 @@ void VlmApprovalPanel::onInitialize()
   auto node = ros_node->get_raw_node();
   command_pub_ = node->create_publisher<std_msgs::msg::String>(
     "/go2/vlm_approval", 10);
+  cruise_control_pub_ = node->create_publisher<std_msgs::msg::String>(
+    "/clicked_waypoints/control", 10);
+  bev_click_goal_pub_ = node->create_publisher<
+    geometry_msgs::msg::PoseStamped>(
+    "/move_base_simple/goal", 10);
+  rclcpp::QoS marker_qos(1);
+  marker_qos.transient_local().reliable();
+  bev_click_marker_pub_ = node->create_publisher<
+    visualization_msgs::msg::MarkerArray>(
+    "/bev_map/clicked_goal_marker", marker_qos);
   rclcpp::QoS status_qos(1);
   status_qos.transient_local().reliable();
   status_sub_ = node->create_subscription<std_msgs::msg::String>(
@@ -255,12 +405,31 @@ void VlmApprovalPanel::onInitialize()
       std::lock_guard<std::mutex> guard(instruction_tasks_mutex_);
       latest_instruction_tasks_ = message->data;
     });
+  cruise_status_sub_ = node->create_subscription<std_msgs::msg::String>(
+    "/clicked_waypoints/status", status_qos,
+    [this](std_msgs::msg::String::ConstSharedPtr message) {
+      std::lock_guard<std::mutex> guard(cruise_status_mutex_);
+      latest_cruise_status_ = message->data;
+    });
+  bev_click_sub_ = node->create_subscription<
+    geometry_msgs::msg::PoseStamped>(
+    "/bev_map/clicked_goal", 10,
+    [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
+      bevClickCallback(message);
+    });
   rclcpp::QoS odom_qos(10);
   odom_qos.best_effort();
   odom_sub_ = node->create_subscription<nav_msgs::msg::Odometry>(
     "/LIO/odom_vehicle", odom_qos,
     [this](nav_msgs::msg::Odometry::ConstSharedPtr message) {
       odomCallback(message);
+    });
+  rclcpp::QoS battery_qos(5);
+  battery_qos.best_effort();
+  battery_sub_ = node->create_subscription<std_msgs::msg::Float32>(
+    "/go2/battery_percent", battery_qos,
+    [this](std_msgs::msg::Float32::ConstSharedPtr message) {
+      batteryCallback(message);
     });
   backup_button_->setEnabled(true);
   rotate_left_button_->setEnabled(true);
@@ -270,6 +439,10 @@ void VlmApprovalPanel::onInitialize()
   instruction_start_button_->setEnabled(true);
   instruction_decompose_button_->setEnabled(true);
   instruction_stop_button_->setEnabled(false);
+  cruise_start_button_->setEnabled(false);
+  cruise_stop_button_->setEnabled(false);
+  cruise_clear_button_->setEnabled(false);
+  bev_click_clear_button_->setEnabled(false);
   auto_start_button_->setEnabled(true);
 }
 
@@ -284,11 +457,233 @@ void VlmApprovalPanel::publishCommand(const std::string & command)
   command_pub_->publish(message);
 }
 
+void VlmApprovalPanel::publishCruiseCommand(const std::string & command)
+{
+  if (!cruise_control_pub_) {
+    status_label_->setText("错误：巡航命令发布器未初始化。");
+    return;
+  }
+  std_msgs::msg::String message;
+  message.data = command;
+  cruise_control_pub_->publish(message);
+}
+
+void VlmApprovalPanel::setVisualJevStatus(
+  const QString & text,
+  bool ready)
+{
+  visual_jev_status_label_->setText(text);
+  visual_jev_request_button_->setEnabled(
+    ready && !visual_jev_request_active_);
+}
+
+void VlmApprovalPanel::refreshVisualJevHealth()
+{
+  if (!visual_jev_network_ || visual_jev_health_active_) {
+    return;
+  }
+  visual_jev_health_active_ = true;
+  QUrl health_url = visual_jev_decide_url_;
+  health_url.setPath("/health");
+  health_url.setQuery(QString());
+  auto * reply = visual_jev_network_->get(QNetworkRequest(health_url));
+  QTimer::singleShot(5000, reply, &QNetworkReply::abort);
+  connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    visual_jev_health_active_ = false;
+    const QByteArray payload = reply->readAll();
+    const auto network_error = reply->error();
+    const QString network_message = reply->errorString();
+    reply->deleteLater();
+    if (network_error != QNetworkReply::NoError) {
+      setVisualJevStatus("Visual Jev 未连接：" + network_message);
+      return;
+    }
+    Json::Value health;
+    Json::CharReaderBuilder builder;
+    std::string errors;
+    std::istringstream stream(payload.toStdString());
+    if (!Json::parseFromStream(builder, stream, &health, &errors)) {
+      setVisualJevStatus("Visual Jev 返回了无法识别的状态。");
+      return;
+    }
+    if (!health.get("ready", false).asBool()) {
+      const std::string loading = health.get(
+        "loading", "模型尚未就绪").asString();
+      setVisualJevStatus(
+        QString("Visual Jev 启动中：%1")
+          .arg(QString::fromStdString(loading)));
+      return;
+    }
+    const QString backend = QString::fromStdString(
+      health.get("backend", "unknown").asString());
+    if (backend != "tensorrt-w4a16-full-graph") {
+      setVisualJevStatus(
+        QString("Visual Jev 后端不可用，当前为 %1").arg(backend));
+      return;
+    }
+    setVisualJevStatus(
+      "Visual Jev 已就绪 · A4000 TensorRT 整图",
+      true);
+  });
+}
+
+void VlmApprovalPanel::requestVisualJev()
+{
+  if (!visual_jev_network_ || visual_jev_request_active_) {
+    return;
+  }
+  const QString instruction =
+    visual_jev_question_edit_->text().trimmed();
+  if (instruction.isEmpty()) {
+    visual_jev_status_label_->setText("请输入要判断的问题。");
+    return;
+  }
+  QStringList options = visual_jev_options_edit_->text().split(
+    ",", QString::SkipEmptyParts);
+  for (QString & option : options) {
+    option = option.trimmed();
+  }
+  options.removeAll(QString());
+  if (options.size() < 2 || options.size() > 16) {
+    visual_jev_status_label_->setText(
+      "候选答案需要 2–16 项，用英文逗号分隔。");
+    return;
+  }
+
+  visual_jev_request_active_ = true;
+  visual_jev_request_button_->setEnabled(false);
+  setVisualJevStatus("正在从 Go2 前置相机抓取画面…");
+  auto * reply = visual_jev_network_->get(
+    QNetworkRequest(front_camera_url_));
+  QTimer::singleShot(10000, reply, &QNetworkReply::abort);
+  connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    const QByteArray image_jpeg = reply->readAll();
+    const auto network_error = reply->error();
+    const QString network_message = reply->errorString();
+    reply->deleteLater();
+    if (network_error != QNetworkReply::NoError ||
+      image_jpeg.isEmpty())
+    {
+      visual_jev_request_active_ = false;
+      visual_jev_result_view_->setPlainText(
+        "读取 Go2 前置相机失败：" + network_message);
+      refreshVisualJevHealth();
+      return;
+    }
+    setVisualJevStatus("正在请求 A4000 TensorRT 整图判断…");
+    submitVisualJev(image_jpeg);
+  });
+}
+
+void VlmApprovalPanel::submitVisualJev(
+  const QByteArray & image_jpeg)
+{
+  const QString instruction =
+    visual_jev_question_edit_->text().trimmed();
+  QStringList options = visual_jev_options_edit_->text().split(
+    ",", QString::SkipEmptyParts);
+  for (QString & option : options) {
+    option = option.trimmed();
+  }
+  options.removeAll(QString());
+
+  Json::Value request;
+  request["state"] =
+    "The image is the current view from a Go2 robot's front camera.";
+  Json::Value question(Json::objectValue);
+  question["name"] = "visual_jev_scene";
+  question["type"] = "choice";
+  question["instructions"] = instruction.toStdString();
+  for (const QString & option : options) {
+    question["options"].append(option.toStdString());
+  }
+  request["questions"].append(question);
+  request["image_base64"] =
+    QString::fromLatin1(image_jpeg.toBase64()).toStdString();
+  Json::StreamWriterBuilder writer;
+  writer["indentation"] = "";
+  const QByteArray payload = QByteArray::fromStdString(
+    Json::writeString(writer, request));
+  QNetworkRequest network_request(visual_jev_decide_url_);
+  network_request.setHeader(
+    QNetworkRequest::ContentTypeHeader,
+    "application/json");
+  auto * reply = visual_jev_network_->post(
+    network_request, payload);
+  QTimer::singleShot(120000, reply, &QNetworkReply::abort);
+  connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    visual_jev_request_active_ = false;
+    const QByteArray response = reply->readAll();
+    const auto network_error = reply->error();
+    const QString network_message = reply->errorString();
+    reply->deleteLater();
+    if (network_error != QNetworkReply::NoError) {
+      visual_jev_result_view_->setPlainText(
+        "Visual Jev 请求失败：" + network_message);
+      refreshVisualJevHealth();
+      return;
+    }
+    Json::Value result;
+    Json::CharReaderBuilder builder;
+    std::string errors;
+    std::istringstream stream(response.toStdString());
+    if (!Json::parseFromStream(builder, stream, &result, &errors)) {
+      visual_jev_result_view_->setPlainText(
+        "无法解析 Visual Jev 的判断结果。");
+      refreshVisualJevHealth();
+      return;
+    }
+    if (result.isMember("error")) {
+      visual_jev_result_view_->setPlainText(
+        QString("Visual Jev 请求失败：%1")
+          .arg(QString::fromStdString(
+            result["error"].asString())));
+      refreshVisualJevHealth();
+      return;
+    }
+    QStringList lines;
+    const Json::Value answers = result["answers"];
+    for (const Json::Value & answer : answers) {
+      lines << QString("判断：%1")
+        .arg(QString::fromStdString(
+          answer.get("decision", "").asString()));
+      const Json::Value answer_options = answer["options"];
+      const Json::Value probabilities = answer["probabilities"];
+      for (
+        Json::ArrayIndex index = 0;
+        index < answer_options.size();
+        ++index)
+      {
+        const double probability =
+          index < probabilities.size()
+          ? probabilities[index].asDouble()
+          : 0.0;
+        lines << QString("  %1  %2%")
+          .arg(QString::fromStdString(
+            answer_options[index].asString()))
+          .arg(probability * 100.0, 0, 'f', 1);
+      }
+    }
+    const QString backend = QString::fromStdString(
+      result.get("backend", "unknown").asString());
+    const int elapsed_ms =
+      result.get("end_to_end_ms", 0).asInt();
+    lines << QString("后端：%1 · 耗时：%2 ms")
+      .arg(backend)
+      .arg(elapsed_ms);
+    visual_jev_result_view_->setPlainText(lines.join("\n"));
+    refreshVisualJevHealth();
+  });
+}
+
 void VlmApprovalPanel::odomCallback(
   const nav_msgs::msg::Odometry::ConstSharedPtr & message)
 {
   const auto now = std::chrono::steady_clock::now();
   const auto & pose = message->pose.pose;
+  updateBevNavigationDistance(
+    pose.position.x,
+    pose.position.y);
   const MotionSample sample{
     now,
     pose.position.x,
@@ -341,6 +736,219 @@ void VlmApprovalPanel::odomCallback(
     motion_state_candidate_ticks_ = 0;
   }
   motion_ready_ = true;
+}
+
+void VlmApprovalPanel::batteryCallback(
+  const std_msgs::msg::Float32::ConstSharedPtr & message)
+{
+  if (!std::isfinite(message->data)) {
+    return;
+  }
+  std::lock_guard<std::mutex> guard(battery_mutex_);
+  battery_percent_ = std::max(
+    0.0,
+    std::min(100.0, static_cast<double>(message->data)));
+  has_battery_ = true;
+  last_battery_time_ = std::chrono::steady_clock::now();
+}
+
+void VlmApprovalPanel::refreshBattery()
+{
+  bool has_battery = false;
+  double percent = 0.0;
+  {
+    std::lock_guard<std::mutex> guard(battery_mutex_);
+    has_battery = has_battery_;
+    percent = battery_percent_;
+    if (
+      has_battery &&
+      std::chrono::steady_clock::now() - last_battery_time_ >
+      std::chrono::seconds(5))
+    {
+      has_battery = false;
+    }
+  }
+  if (!has_battery) {
+    battery_bar_->setFormat("电量 --");
+    battery_bar_->setValue(0);
+    if (battery_style_class_ == "unknown") {
+      return;
+    }
+    battery_style_class_ = "unknown";
+    battery_bar_->setStyleSheet(
+      "QProgressBar { background-color: #2b3036; color: white; "
+      "border: 1px solid #666; border-radius: 4px; "
+      "font-weight: bold; text-align: center; }"
+      "QProgressBar::chunk { background-color: #555555; "
+      "border-radius: 3px; }");
+    battery_bar_->setToolTip("等待机械狗 BMS 电量数据");
+    return;
+  }
+
+  const int value = static_cast<int>(std::lround(percent));
+  battery_bar_->setValue(value);
+  battery_bar_->setFormat("电量 %p%");
+  battery_bar_->setToolTip(
+    QString("机械狗 BMS 电量：%1%").arg(value));
+  std::string style_class;
+  const char * chunk_color = "#2e9e5b";
+  if (value < 20) {
+    style_class = "low";
+    chunk_color = "#c73b3b";
+  } else if (value < 50) {
+    style_class = "medium";
+    chunk_color = "#c88518";
+  } else {
+    style_class = "good";
+  }
+  if (style_class == battery_style_class_) {
+    return;
+  }
+  battery_style_class_ = style_class;
+  battery_bar_->setStyleSheet(
+    QString(
+      "QProgressBar { background-color: #2b3036; color: white; "
+      "border: 1px solid #666; border-radius: 4px; "
+      "font-weight: bold; text-align: center; }"
+      "QProgressBar::chunk { background-color: %1; "
+      "border-radius: 3px; }")
+    .arg(chunk_color));
+}
+
+void VlmApprovalPanel::updateBevNavigationDistance(
+  double world_x,
+  double world_y)
+{
+  std::lock_guard<std::mutex> guard(bev_nav_mutex_);
+  if (!bev_navigation_active_) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  bev_nav_distance_ = std::hypot(
+    world_x - bev_nav_goal_x_,
+    world_y - bev_nav_goal_y_);
+  if (bev_nav_distance_ <= 0.45) {
+    if (bev_nav_within_goal_since_ ==
+      std::chrono::steady_clock::time_point{})
+    {
+      bev_nav_within_goal_since_ = now;
+    } else if (
+      now - bev_nav_within_goal_since_ >=
+      std::chrono::milliseconds(1200) &&
+      now - bev_nav_started_at_ >= std::chrono::seconds(2))
+    {
+      bev_navigation_active_ = false;
+      bev_navigation_completed_ = true;
+      bev_nav_completed_at_ = now;
+      bev_nav_arrival_ticks_ = 0;
+    }
+  } else {
+    bev_nav_within_goal_since_ =
+      std::chrono::steady_clock::time_point{};
+    bev_nav_arrival_ticks_ = 0;
+  }
+}
+
+bool VlmApprovalPanel::bevTaskDisplay(
+  QString & text,
+  std::string & style_class)
+{
+  bool active = false;
+  bool completed = false;
+  double goal_x = 0.0;
+  double goal_y = 0.0;
+  double distance = 0.0;
+  {
+    std::lock_guard<std::mutex> guard(bev_nav_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (
+      bev_navigation_completed_ &&
+      now - bev_nav_completed_at_ > std::chrono::seconds(5))
+    {
+      bev_navigation_completed_ = false;
+    }
+    active = bev_navigation_active_;
+    completed = bev_navigation_completed_;
+    goal_x = bev_nav_goal_x_;
+    goal_y = bev_nav_goal_y_;
+    distance = bev_nav_distance_;
+  }
+  if (active) {
+    text = QString(
+      "任务状态：正在执行基于 BEV 视图的全局导航\n"
+      "目标 [%1, %2] · 距目标 %3 m")
+      .arg(goal_x, 0, 'f', 2)
+      .arg(goal_y, 0, 'f', 2)
+      .arg(distance, 0, 'f', 2);
+    style_class = "bev";
+    return true;
+  }
+  if (completed) {
+    text = "任务状态：BEV 全局导航已完成";
+    style_class = "completed";
+    return true;
+  }
+  return false;
+}
+
+void VlmApprovalPanel::setTaskStatusLabel(
+  const QString & text,
+  const std::string & style_class)
+{
+  auto_label_->setText(text);
+  if (style_class == auto_style_class_) {
+    return;
+  }
+  auto_style_class_ = style_class;
+  if (style_class == "bev") {
+    auto_label_->setStyleSheet(
+      "QLabel { background-color: #b35c00; color: white; "
+      "font-weight: bold; padding: 6px; }");
+  } else if (style_class == "completed") {
+    auto_label_->setStyleSheet(
+      "QLabel { background-color: #218c3a; color: white; "
+      "font-weight: bold; padding: 6px; }");
+  } else if (style_class == "active") {
+    auto_label_->setStyleSheet(
+      "QLabel { background-color: #1769aa; color: white; "
+      "font-weight: bold; padding: 6px; }");
+  } else if (style_class == "stopping") {
+    auto_label_->setStyleSheet(
+      "QLabel { background-color: #8a6d1d; color: white; "
+      "font-weight: bold; padding: 6px; }");
+  } else {
+    auto_label_->setStyleSheet(
+      "QLabel { background-color: #444444; color: white; "
+      "font-weight: bold; padding: 6px; }");
+  }
+}
+
+void VlmApprovalPanel::bevClickCallback(
+  const geometry_msgs::msg::PoseStamped::ConstSharedPtr & message)
+{
+  if (
+    !message->header.frame_id.empty() &&
+    message->header.frame_id != "world" &&
+    message->header.frame_id != "map")
+  {
+    status_label_->setText(
+      "Global BEV 点击目标坐标系不是 world/map，已拒绝。");
+    return;
+  }
+  const double world_x = message->pose.position.x;
+  const double world_y = message->pose.position.y;
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_pending_bev_click_ = true;
+    pending_bev_x_ = world_x;
+    pending_bev_y_ = world_y;
+  }
+  publishBevGoalMarker(world_x, world_y);
+  status_label_->setText(
+    QString("已收到 Global BEV 点击目标 [%1, %2]，请确认后批准。")
+      .arg(world_x, 0, 'f', 3)
+      .arg(world_y, 0, 'f', 3));
+  refreshBevClickStatus();
 }
 
 void VlmApprovalPanel::updateMotionLabel()
@@ -410,6 +1018,15 @@ void VlmApprovalPanel::updateMotionLabel()
 
 void VlmApprovalPanel::approveGoal()
 {
+  bool has_bev_target = false;
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_bev_target = has_pending_bev_click_;
+  }
+  if (has_bev_target) {
+    approveBevClick();
+    return;
+  }
   if (!approve_button_->isEnabled()) {
     status_label_->setText("当前没有待批准的 VLM 候选点。");
     return;
@@ -493,6 +1110,203 @@ void VlmApprovalPanel::selectionModeChanged(int index)
     : "选点方式已切换为前视相机。");
 }
 
+void VlmApprovalPanel::startCruise()
+{
+  publishCruiseCommand("start");
+  cruise_label_->setText("巡航：已请求开始");
+  status_label_->setText(
+    "已请求开始多航点巡航，SCAN-Planner 将逐段使用局部 A*/B-spline 规划。");
+}
+
+void VlmApprovalPanel::stopCruise()
+{
+  publishCruiseCommand("stop");
+  cruise_label_->setText("巡航：已请求停止");
+  status_label_->setText("已请求停止巡航。");
+}
+
+void VlmApprovalPanel::clearWaypoints()
+{
+  publishCruiseCommand("clear");
+  cruise_label_->setText("巡航：航点已清除");
+  status_label_->setText("已请求清除全部点击航点。");
+}
+
+void VlmApprovalPanel::publishBevGoalMarker(
+  double world_x,
+  double world_y)
+{
+  if (!bev_click_marker_pub_) {
+    return;
+  }
+  const auto stamp = rclcpp::Clock(RCL_ROS_TIME).now();
+  visualization_msgs::msg::MarkerArray markers;
+  visualization_msgs::msg::Marker clear;
+  clear.action = visualization_msgs::msg::Marker::DELETEALL;
+  markers.markers.push_back(clear);
+
+  visualization_msgs::msg::Marker base;
+  base.header.frame_id = "world";
+  base.header.stamp = stamp;
+  base.ns = "bev_click_goal";
+  base.id = 1;
+  base.type = visualization_msgs::msg::Marker::CYLINDER;
+  base.action = visualization_msgs::msg::Marker::ADD;
+  base.pose.position.x = world_x;
+  base.pose.position.y = world_y;
+  base.pose.position.z = 0.025;
+  base.pose.orientation.w = 1.0;
+  base.scale.x = 0.32;
+  base.scale.y = 0.32;
+  base.scale.z = 0.04;
+  base.color.r = 1.0;
+  base.color.g = 0.42;
+  base.color.b = 0.04;
+  base.color.a = 0.95;
+  markers.markers.push_back(base);
+
+  visualization_msgs::msg::Marker stem;
+  stem.header.frame_id = "world";
+  stem.header.stamp = stamp;
+  stem.ns = "bev_click_goal";
+  stem.id = 2;
+  stem.type = visualization_msgs::msg::Marker::CYLINDER;
+  stem.action = visualization_msgs::msg::Marker::ADD;
+  stem.pose.position.x = world_x;
+  stem.pose.position.y = world_y;
+  stem.pose.position.z = 0.44;
+  stem.pose.orientation.w = 1.0;
+  stem.scale.x = 0.07;
+  stem.scale.y = 0.07;
+  stem.scale.z = 0.82;
+  stem.color.r = 1.0;
+  stem.color.g = 0.42;
+  stem.color.b = 0.04;
+  stem.color.a = 0.95;
+  markers.markers.push_back(stem);
+
+  visualization_msgs::msg::Marker head;
+  head.header.frame_id = "world";
+  head.header.stamp = stamp;
+  head.ns = "bev_click_goal";
+  head.id = 3;
+  head.type = visualization_msgs::msg::Marker::SPHERE;
+  head.action = visualization_msgs::msg::Marker::ADD;
+  head.pose.position.x = world_x;
+  head.pose.position.y = world_y;
+  head.pose.position.z = 0.92;
+  head.pose.orientation.w = 1.0;
+  head.scale.x = 0.24;
+  head.scale.y = 0.24;
+  head.scale.z = 0.24;
+  head.color.r = 1.0;
+  head.color.g = 0.42;
+  head.color.b = 0.04;
+  head.color.a = 0.98;
+  markers.markers.push_back(head);
+
+  visualization_msgs::msg::Marker label;
+  label.header.frame_id = "world";
+  label.header.stamp = stamp;
+  label.ns = "bev_click_goal";
+  label.id = 4;
+  label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+  label.action = visualization_msgs::msg::Marker::ADD;
+  label.pose.position.x = world_x;
+  label.pose.position.y = world_y;
+  label.pose.position.z = 1.18;
+  label.pose.orientation.w = 1.0;
+  label.scale.z = 0.20;
+  label.color.r = 1.0;
+  label.color.g = 0.52;
+  label.color.b = 0.08;
+  label.color.a = 0.98;
+  label.text = QString("BEV GOAL [%1, %2]")
+    .arg(world_x, 0, 'f', 2)
+    .arg(world_y, 0, 'f', 2)
+    .toStdString();
+  markers.markers.push_back(label);
+  bev_click_marker_pub_->publish(markers);
+}
+
+void VlmApprovalPanel::clearBevGoalMarker()
+{
+  if (!bev_click_marker_pub_) {
+    return;
+  }
+  visualization_msgs::msg::MarkerArray markers;
+  visualization_msgs::msg::Marker clear;
+  clear.action = visualization_msgs::msg::Marker::DELETEALL;
+  markers.markers.push_back(clear);
+  bev_click_marker_pub_->publish(markers);
+}
+
+void VlmApprovalPanel::approveBevClick()
+{
+  bool has_target = false;
+  double world_x = 0.0;
+  double world_y = 0.0;
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_target = has_pending_bev_click_;
+    world_x = pending_bev_x_;
+    world_y = pending_bev_y_;
+    has_pending_bev_click_ = false;
+  }
+  if (!has_target || !bev_click_goal_pub_) {
+    refreshBevClickStatus();
+    return;
+  }
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = "world";
+  goal.header.stamp = rclcpp::Clock(RCL_ROS_TIME).now();
+  goal.pose.position.x = world_x;
+  goal.pose.position.y = world_y;
+  goal.pose.position.z = 0.0;
+  goal.pose.orientation.w = 1.0;
+  bev_click_goal_pub_->publish(goal);
+  double current_x = world_x;
+  double current_y = world_y;
+  {
+    std::lock_guard<std::mutex> guard(motion_mutex_);
+    if (!motion_samples_.empty()) {
+      current_x = motion_samples_.back().x;
+      current_y = motion_samples_.back().y;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_nav_mutex_);
+    bev_navigation_active_ = true;
+    bev_navigation_completed_ = false;
+    bev_nav_goal_x_ = world_x;
+    bev_nav_goal_y_ = world_y;
+    bev_nav_distance_ = std::hypot(
+      current_x - world_x,
+      current_y - world_y);
+    bev_nav_arrival_ticks_ = 0;
+    bev_nav_started_at_ = std::chrono::steady_clock::now();
+    bev_nav_within_goal_since_ =
+      std::chrono::steady_clock::time_point{};
+  }
+  clearBevGoalMarker();
+  status_label_->setText(
+    QString("已批准 Global BEV 目标 [%1, %2]，已发送给 SCAN。")
+      .arg(world_x, 0, 'f', 3)
+      .arg(world_y, 0, 'f', 3));
+  refreshBevClickStatus();
+}
+
+void VlmApprovalPanel::clearBevClick()
+{
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_pending_bev_click_ = false;
+  }
+  clearBevGoalMarker();
+  refreshBevClickStatus();
+  status_label_->setText("已取消 Global BEV 点击目标。");
+}
+
 void VlmApprovalPanel::startInstructionNavigation()
 {
   const QString instruction = instruction_input_->text().trimmed();
@@ -516,7 +1330,9 @@ void VlmApprovalPanel::startInstructionNavigation()
   instruction_input_->setEnabled(false);
   instruction_start_button_->setEnabled(false);
   instruction_stop_button_->setEnabled(true);
-  auto_label_->setText("指令导航：已提交启动请求");
+  setTaskStatusLabel(
+    "任务状态：指令导航 · 已提交启动请求",
+    "active");
 }
 
 void VlmApprovalPanel::stopInstructionNavigation()
@@ -535,14 +1351,17 @@ void VlmApprovalPanel::startAutoExecution()
 {
   instruction_display_.clear();
   publishCommand("auto_start");
-  auto_label_->setText("自动执行：已提交启动请求");
+  setTaskStatusLabel(
+    "任务状态：自动执行 · 已提交启动请求",
+    "active");
 }
 
 void VlmApprovalPanel::stopAutoExecution()
 {
   publishCommand("auto_stop");
-  auto_label_->setText(
-    "自动执行：结束请求已发送，当前动作完成后停止。");
+  setTaskStatusLabel(
+    "任务状态：结束中 · 当前动作完成后停止",
+    "stopping");
 }
 
 void VlmApprovalPanel::refreshAutoStatus()
@@ -553,7 +1372,10 @@ void VlmApprovalPanel::refreshAutoStatus()
     status = latest_auto_status_;
   }
   if (status.empty()) {
-    auto_label_->setText("自动执行：未启动");
+    QString task_text = "任务状态：空闲";
+    std::string task_style = "off";
+    bevTaskDisplay(task_text, task_style);
+    setTaskStatusLabel(task_text, task_style);
     auto_start_button_->setEnabled(true);
     auto_stop_button_->setEnabled(false);
     instruction_status_label_->setText(
@@ -573,7 +1395,10 @@ void VlmApprovalPanel::refreshAutoStatus()
   std::string errors;
   std::istringstream stream(status);
   if (!Json::parseFromStream(builder, stream, &root, &errors)) {
-    auto_label_->setText(QString::fromStdString(status));
+    QString task_text = QString::fromStdString(status);
+    std::string task_style = "off";
+    bevTaskDisplay(task_text, task_style);
+    setTaskStatusLabel(task_text, task_style);
     return;
   }
 
@@ -624,24 +1449,43 @@ void VlmApprovalPanel::refreshAutoStatus()
   }
   const std::string message =
     root.get("auto_message", "").asString();
+  QString message_text = QString::fromStdString(message);
+  if (message_text.startsWith("自动执行：")) {
+    message_text = message_text.mid(5);
+  } else if (message_text.startsWith("自动执行")) {
+    message_text = message_text.mid(4);
+  }
+  if (message_text.startsWith("指令导航")) {
+    message_text = message_text.mid(4);
+  }
+  message_text = message_text.trimmed();
+  QString task_text;
   std::string style_class;
   if (!active) {
     style_class = "off";
-    auto_label_->setText(
-      message.empty()
-      ? QString("自动执行：未启动")
-      : QString("自动执行：已停止 · ")
-        + QString::fromStdString(message));
+    task_text = message.empty()
+      ? QString("任务状态：空闲")
+      : QString("任务状态：") + message_text;
   } else if (stop_requested) {
     style_class = "stopping";
-    auto_label_->setText(
-      QString("自动执行：结束中 · ")
-      + QString::fromStdString(message));
+    task_text = QString("任务状态：结束中 · ")
+      + (message_text.isEmpty() ? QString("等待当前动作完成")
+        : message_text);
   } else {
     style_class = "active";
-    auto_label_->setText(
-      QString("自动执行：运行中 · ")
-      + QString::fromStdString(message));
+    const QString task_message = message_text.isEmpty()
+      ? QString("运行中")
+      : message_text;
+    if (!current_subtask.empty()) {
+      task_text = QString("任务状态：指令导航 · 子任务 %1/%2 · %3")
+        .arg(subtask_index + 1)
+        .arg(subtask_count)
+        .arg(task_message);
+    } else if (!instruction.empty()) {
+      task_text = QString("任务状态：指令导航 · ") + task_message;
+    } else {
+      task_text = QString("任务状态：自动执行 · ") + task_message;
+    }
   }
   auto_start_button_->setEnabled(!active);
   auto_stop_button_->setEnabled(active && !stop_requested);
@@ -687,23 +1531,16 @@ void VlmApprovalPanel::refreshAutoStatus()
     subtask_progress_label_->setText("当前子任务：无");
   }
 
-  if (style_class == auto_style_class_) {
-    return;
+  QString bev_text;
+  std::string bev_style;
+  if (
+    bevTaskDisplay(bev_text, bev_style) &&
+    (bev_style == "bev" || !active))
+  {
+    task_text = bev_text;
+    style_class = bev_style;
   }
-  auto_style_class_ = style_class;
-  if (style_class == "active") {
-    auto_label_->setStyleSheet(
-      "QLabel { background-color: #1769aa; color: white; "
-      "font-weight: bold; padding: 6px; }");
-  } else if (style_class == "stopping") {
-    auto_label_->setStyleSheet(
-      "QLabel { background-color: #8a6d1d; color: white; "
-      "font-weight: bold; padding: 6px; }");
-  } else {
-    auto_label_->setStyleSheet(
-      "QLabel { background-color: #444444; color: white; "
-      "font-weight: bold; padding: 6px; }");
-  }
+  setTaskStatusLabel(task_text, style_class);
 }
 
 void VlmApprovalPanel::refreshInstructionTasks()
@@ -776,11 +1613,77 @@ void VlmApprovalPanel::refreshInstructionTasks()
     QString("指令已分解为 %1 个子任务。").arg(tasks.size()));
 }
 
+void VlmApprovalPanel::refreshCruiseStatus()
+{
+  std::string status;
+  {
+    std::lock_guard<std::mutex> guard(cruise_status_mutex_);
+    status = latest_cruise_status_;
+  }
+  if (status.empty()) {
+    cruise_label_->setText("巡航：等待航点记录器");
+    cruise_start_button_->setEnabled(false);
+    cruise_stop_button_->setEnabled(false);
+    cruise_clear_button_->setEnabled(false);
+    return;
+  }
+  Json::Value root;
+  Json::CharReaderBuilder builder;
+  std::string errors;
+  std::istringstream stream(status);
+  if (!Json::parseFromStream(builder, stream, &root, &errors)) {
+    cruise_label_->setText(QString::fromStdString(status));
+    return;
+  }
+  const bool active = root.get("active", false).asBool();
+  const int index = root.get("index", 0).asInt();
+  const int total = root.get("total", 0).asInt();
+  const std::string message =
+    root.get("message", "").asString();
+  cruise_label_->setText(
+    QString("巡航：")
+    + QString::fromStdString(message)
+    + (active
+      ? QString("（%1/%2）").arg(index + 1).arg(total)
+      : QString()));
+  cruise_start_button_->setEnabled(!active && total > 0);
+  cruise_stop_button_->setEnabled(active);
+  cruise_clear_button_->setEnabled(total > 0);
+}
+
+void VlmApprovalPanel::refreshBevClickStatus()
+{
+  bool has_target = false;
+  double world_x = 0.0;
+  double world_y = 0.0;
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_target = has_pending_bev_click_;
+    world_x = pending_bev_x_;
+    world_y = pending_bev_y_;
+  }
+  if (has_target) {
+    bev_click_label_->setText(
+      QString("Global BEV 点击目标：世界坐标 [%1, %2]")
+        .arg(world_x, 0, 'f', 3)
+        .arg(world_y, 0, 'f', 3));
+  } else {
+    bev_click_label_->setText("Global BEV 点击目标：无");
+  }
+  if (has_target) {
+    approve_button_->setText("批准 BEV 全局导航目标");
+    approve_button_->setEnabled(true);
+  }
+  bev_click_clear_button_->setEnabled(has_target);
+}
+
 void VlmApprovalPanel::refreshStatus()
 {
   updateMotionLabel();
+  refreshBattery();
   refreshAutoStatus();
   refreshInstructionTasks();
+  refreshCruiseStatus();
 
   std::string status;
   {
@@ -788,6 +1691,7 @@ void VlmApprovalPanel::refreshStatus()
     status = latest_status_;
   }
   if (status.empty()) {
+    refreshBevClickStatus();
     return;
   }
 
@@ -798,6 +1702,7 @@ void VlmApprovalPanel::refreshStatus()
   if (!Json::parseFromStream(builder, stream, &root, &errors)) {
     approve_button_->setEnabled(false);
     status_label_->setText(QString::fromStdString(status));
+    refreshBevClickStatus();
     return;
   }
 
@@ -919,6 +1824,7 @@ void VlmApprovalPanel::refreshStatus()
     display << "VLM 正在生成候选点。";
   }
   status_label_->setText(QString::fromStdString(display.str()));
+  refreshBevClickStatus();
 }
 
 }  // namespace scan_planner

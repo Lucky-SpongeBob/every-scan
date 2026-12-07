@@ -19,7 +19,7 @@ find_package(OpenCV REQUIRED)
 find_package(path_searching REQUIRED)
 find_package(plan_env REQUIRED)
 find_package(pluginlib REQUIRED)
-find_package(Qt5 REQUIRED COMPONENTS Widgets)
+find_package(Qt5 REQUIRED COMPONENTS Network Widgets)
 find_package(rclcpp REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(scan_planner_msgs REQUIRED)
@@ -55,9 +55,9 @@ add_library(vlm_approval_panel SHARED
   include/plan_manage/vlm_approval_panel.hpp)
 target_include_directories(vlm_approval_panel PRIVATE include)
 ament_target_dependencies(vlm_approval_panel
-  nav_msgs rclcpp rviz_common std_msgs jsoncpp)
+  geometry_msgs nav_msgs rclcpp rviz_common std_msgs visualization_msgs jsoncpp)
 target_link_libraries(vlm_approval_panel
-  Qt5::Widgets jsoncpp_lib)
+  Qt5::Network Qt5::Widgets jsoncpp_lib)
 pluginlib_export_plugin_description_file(rviz_common
   plugins_description.xml)
 

@@ -9,6 +9,7 @@ REMOTE_ROOT=${SCAN_REMOTE_ROOT:-$REMOTE_HOME/SCAN-Planner}
 REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
+KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-1}
 remote_stop_group() {
   local name=$1
   local pattern=$2
@@ -99,6 +100,12 @@ printf '停止工作站 VLM 节点...\n'
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
 stop_local_pgids "llama.cpp SSH tunnel" \
   'ssh .* -L 8001:127\.0\.0\.1:8001 AnyaCoder@10\.126\.62\.90'
+
+if [[ "$KEEP_VISUAL_JEV" == "1" ]]; then
+  printf '保留 A4000 Visual Jev 服务。\n'
+else
+  "$SCRIPT_DIR/start_visual_jev_a4000.sh" --stop || true
+fi
 
 printf '停止 Go2 服务...\n'
 if ! ssh -o ConnectTimeout=5 "$GO2_HOST" true; then
