@@ -73,6 +73,13 @@ latest-value queue, so a slow client drops old frames without blocking another
 client. A non-latched topic is serialized only while at least one connected
 client subscribes to it, so the bridge does not spend Go2 CPU building frames
 that no one will receive.
+The default server accepts clients without an IP filter. Set
+`SCAN_BRIDGE_ALLOW_CLIENT` only when restricting access; list every workstation
+IP separated by commas so each operator can connect to the same server.
+Stopping one workstation's SCAN stack leaves this shared Go2 bridge available
+for other connected workstations; each station stops only its local client.
+Set `SCAN_STOP_SHARED_BRIDGE=1` only when deliberately shutting down the shared
+Go2 bridge for every workstation.
 
 Each client can limit the uplink topics it receives:
 
@@ -99,6 +106,35 @@ Global compression is off by default. `/grid_map/occupancy_inflate` is always
 compressed per-topic and limited to 1 Hz because a raw frame is about 3.9 MB;
 use global `--compress` only on a severely bandwidth-limited link.
 `start_scan_stack.sh` starts and stops both ends automatically.
+
+The Go2 native `/gnss` string is forwarded over the same TCP bridge.
+`gps_status_node.py` accepts JSON, NMEA GGA/RMC/GLL, or standard
+`sensor_msgs/msg/NavSatFix` input and publishes `/go2/gps/fix` plus
+`/go2/gps/status`. The RViz panel shows live latitude, longitude, altitude,
+satellite count, update age, and accumulated displacement.
+When satellite fixes are unavailable, `maps/indoor_anchor.env` can define
+`SCAN_ANCHOR_LAT`, `SCAN_ANCHOR_LON`, `SCAN_ANCHOR_X`, `SCAN_ANCHOR_Y`, and
+`SCAN_ANCHOR_MAP_YAW_DEG`. `SCAN_ANCHOR_ACCURACY_M` records the anchor's
+absolute uncertainty. The node then converts LiDAR odometry from that desktop
+anchor into estimated indoor latitude/longitude and shows the distance from the
+fixed anchor. Moving the desktop later does not change this saved anchor.
+Override the file path with `SCAN_INDOOR_ANCHOR_FILE`.
+
+The global BEV viewer supports two-stage target navigation. Clicking a green
+road cell publishes `/bev_map/clicked_goal`; the panel then offers
+`BEV 全局规划`. That runs A* over the current global BEV road mask, publishes
+`/bev_map/global_plan`, and draws a blue route in the BEV image. RViz also
+shows it through the `BEV Global Plan` display. Only the subsequent
+`批准 BEV 路径并导航` action sends the target to SCAN-Planner.
+On approval, the route is split at A* corner points and representative frontier
+points instead of a fixed distance. Frontier points are free-road cells closest
+to the boundary of unknown space; nearby duplicates are removed while preserving
+the final goal. Waypoints are sent one at a time on
+`/move_base_simple/goal`. The next waypoint is released after the robot stays
+within `0.35 m` of the current one for `0.5 s`. SCAN-Planner replans its LiDAR
+A*/B-spline trajectory for each intermediate waypoint.
+The RViz panel option `按前沿航点拆分执行` is enabled by default. Clear it to
+send only the final BEV goal directly to SCAN-Planner.
 
 The workstation pulls the Go2 front camera directly from
 `http://192.168.77.18:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
@@ -134,7 +170,7 @@ For pixel-to-world validation, start the VLM shadow node with
 returns a normalized floor pixel, and the node locks that point in the world.
 The launcher now defaults to the multimodal
 `unsloth/Qwen3.5-27B-GGUF` llama.cpp server behind an SSH tunnel to
-`AnyaCoder@10.126.62.90:127.0.0.1:8001`. Set
+`YiweiShuang@10.126.62.90:127.0.0.1:8001`. Set
 `SCAN_VLM_API_BACKEND=remote` and provide `SCAN_VLM_API_URL`,
 `SCAN_VLM_MODEL`, plus `VLM_API_KEY` in the Go2 `~/.env` to use another
 OpenAI-compatible multimodal endpoint.

@@ -1,5 +1,6 @@
 #include "plan_manage/vlm_approval_panel.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -96,6 +97,14 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   status_row->addWidget(battery_bar_);
   layout->addLayout(status_row);
 
+  gps_label_ = new QLabel("GPS：等待 Go2 GNSS 数据", this);
+  gps_label_->setWordWrap(false);
+  gps_label_->setMinimumHeight(30);
+  gps_label_->setStyleSheet(
+    "QLabel { background-color: #444444; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  layout->addWidget(gps_label_);
+
   auto * instruction_row = new QHBoxLayout();
   auto * mode_label = new QLabel("选点方式：", this);
   selection_mode_combo_ = new QComboBox(this);
@@ -163,6 +172,13 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   bev_click_label_ = new QLabel("Global BEV 点击目标：无", this);
   bev_click_label_->setWordWrap(true);
   layout->addWidget(bev_click_label_);
+  bev_waypoint_split_checkbox_ = new QCheckBox(
+    "按前沿航点拆分执行", this);
+  bev_waypoint_split_checkbox_->setChecked(true);
+  bev_waypoint_split_checkbox_->setToolTip(
+    "开启：按 A* 拐点和 BEV frontier 点逐段发送；"
+    "关闭：只发送最终目标。");
+  layout->addWidget(bev_waypoint_split_checkbox_);
   bev_click_clear_button_ = new QPushButton("取消 BEV 目标", this);
   bev_click_clear_button_->setStyleSheet(
     "QPushButton { background-color: #555b63; color: white; "
@@ -380,6 +396,11 @@ void VlmApprovalPanel::onInitialize()
   bev_click_goal_pub_ = node->create_publisher<
     geometry_msgs::msg::PoseStamped>(
     "/move_base_simple/goal", 10);
+  bev_plan_request_pub_ = node->create_publisher<
+    geometry_msgs::msg::PoseStamped>(
+    "/bev_map/plan_request", 10);
+  bev_plan_control_pub_ = node->create_publisher<std_msgs::msg::String>(
+    "/bev_map/plan_control", 10);
   rclcpp::QoS marker_qos(1);
   marker_qos.transient_local().reliable();
   bev_click_marker_pub_ = node->create_publisher<
@@ -417,6 +438,38 @@ void VlmApprovalPanel::onInitialize()
     [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
       bevClickCallback(message);
     });
+  bev_plan_status_sub_ = node->create_subscription<std_msgs::msg::String>(
+    "/bev_map/global_plan_status", 10,
+    [this](std_msgs::msg::String::ConstSharedPtr message) {
+      std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+      latest_bev_plan_status_ = message->data;
+    });
+  bev_plan_path_sub_ = node->create_subscription<nav_msgs::msg::Path>(
+    "/bev_map/global_plan", 10,
+    [this](nav_msgs::msg::Path::ConstSharedPtr message) {
+      std::vector<std::pair<double, double>> points;
+      points.reserve(message->poses.size());
+      for (const auto & pose : message->poses) {
+        points.emplace_back(
+          pose.pose.position.x,
+          pose.pose.position.y);
+      }
+      std::lock_guard<std::mutex> guard(bev_path_mutex_);
+      latest_bev_path_points_ = std::move(points);
+    });
+  bev_waypoint_path_sub_ = node->create_subscription<nav_msgs::msg::Path>(
+    "/bev_map/global_waypoints", 10,
+    [this](nav_msgs::msg::Path::ConstSharedPtr message) {
+      std::vector<std::pair<double, double>> points;
+      points.reserve(message->poses.size());
+      for (const auto & pose : message->poses) {
+        points.emplace_back(
+          pose.pose.position.x,
+          pose.pose.position.y);
+      }
+      std::lock_guard<std::mutex> guard(bev_path_mutex_);
+      latest_bev_waypoints_ = std::move(points);
+    });
   rclcpp::QoS odom_qos(10);
   odom_qos.best_effort();
   odom_sub_ = node->create_subscription<nav_msgs::msg::Odometry>(
@@ -430,6 +483,13 @@ void VlmApprovalPanel::onInitialize()
     "/go2/battery_percent", battery_qos,
     [this](std_msgs::msg::Float32::ConstSharedPtr message) {
       batteryCallback(message);
+    });
+  gps_status_sub_ = node->create_subscription<std_msgs::msg::String>(
+    "/go2/gps/status", status_qos,
+    [this](std_msgs::msg::String::ConstSharedPtr message) {
+      std::lock_guard<std::mutex> guard(gps_status_mutex_);
+      latest_gps_status_ = message->data;
+      last_gps_status_time_ = std::chrono::steady_clock::now();
     });
   backup_button_->setEnabled(true);
   rotate_left_button_->setEnabled(true);
@@ -815,15 +875,166 @@ void VlmApprovalPanel::refreshBattery()
     .arg(chunk_color));
 }
 
+void VlmApprovalPanel::refreshGpsStatus()
+{
+  std::string status;
+  std::chrono::steady_clock::time_point received_at;
+  {
+    std::lock_guard<std::mutex> guard(gps_status_mutex_);
+    status = latest_gps_status_;
+    received_at = last_gps_status_time_;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (
+    status.empty() ||
+    now - received_at > std::chrono::seconds(2))
+  {
+    gps_label_->setText(
+      status.empty()
+      ? "GPS：等待 Go2 GNSS 数据"
+      : "GPS：定位状态节点无响应");
+    if (gps_style_class_ != "unknown") {
+      gps_style_class_ = "unknown";
+      gps_label_->setStyleSheet(
+        "QLabel { background-color: #444444; color: white; "
+        "font-weight: bold; padding: 5px; }");
+    }
+    return;
+  }
+
+  Json::Value root;
+  Json::CharReaderBuilder builder;
+  std::string errors;
+  std::istringstream stream(status);
+  if (!Json::parseFromStream(builder, stream, &root, &errors)) {
+    gps_label_->setText("GPS：定位状态数据解析失败");
+    return;
+  }
+
+  const bool ok = root.get("ok", false).asBool();
+  const double age_s =
+    root.isMember("age_s") && root["age_s"].isNumeric()
+    ? root["age_s"].asDouble()
+    : 0.0;
+  QString text;
+  std::string style_class;
+  if (ok) {
+    const bool indoor_anchor =
+      root.get("source", "").asString() == "slam_anchor";
+    const double latitude = root.get("lat", 0.0).asDouble();
+    const double longitude = root.get("lon", 0.0).asDouble();
+    const int coordinate_decimals = indoor_anchor ? 5 : 6;
+    const QString lat_hemisphere = latitude >= 0.0 ? "N" : "S";
+    const QString lon_hemisphere = longitude >= 0.0 ? "E" : "W";
+    text = QString(
+      "%1 | %2°%3, %4°%5")
+      .arg(indoor_anchor ? "室内推算" : "GPS")
+      .arg(std::abs(latitude), 0, 'f', coordinate_decimals)
+      .arg(lat_hemisphere)
+      .arg(std::abs(longitude), 0, 'f', coordinate_decimals)
+      .arg(lon_hemisphere);
+    QStringList details;
+    if (root.isMember("distance_from_anchor_m")) {
+      details << QString("距锚点 %1m")
+        .arg(root["distance_from_anchor_m"].asDouble(), 0, 'f', 2);
+    }
+    const int satellites = root.get("satellites", 0).asInt();
+    if (satellites > 0) {
+      details << QString("卫星 %1").arg(satellites);
+    }
+    details << QString("%1s前").arg(age_s, 0, 'f', 1);
+    text += " | " + details.join(" | ");
+    style_class = indoor_anchor ? "indoor" : "fix";
+    if (root.isMember("anchor_source")) {
+      gps_label_->setToolTip(QString::fromStdString(
+        root["anchor_source"].asString()));
+    } else {
+      gps_label_->setToolTip(QString());
+    }
+  } else {
+    const QString message = QString::fromStdString(
+      root.get("message", "等待卫星定位").asString());
+    text = "GPS：" + message;
+    if (root.isMember("age_s") && !root["age_s"].isNull()) {
+      text += QString(" · 更新 %1 s前").arg(age_s, 0, 'f', 1);
+    }
+    style_class = root.get("state", "").asString() == "waiting"
+      ? "waiting"
+      : "unknown";
+  }
+  gps_label_->setText(text);
+  if (style_class == gps_style_class_) {
+    return;
+  }
+  gps_style_class_ = style_class;
+  if (style_class == "fix") {
+    gps_label_->setStyleSheet(
+      "QLabel { background-color: #1f7a5a; color: white; "
+      "font-weight: bold; padding: 5px; }");
+  } else if (style_class == "indoor") {
+    gps_label_->setStyleSheet(
+      "QLabel { background-color: #2f5f8f; color: white; "
+      "font-weight: bold; padding: 5px; }");
+  } else if (style_class == "waiting") {
+    gps_label_->setStyleSheet(
+      "QLabel { background-color: #8a6d1d; color: white; "
+      "font-weight: bold; padding: 5px; }");
+  } else {
+    gps_label_->setStyleSheet(
+      "QLabel { background-color: #444444; color: white; "
+      "font-weight: bold; padding: 5px; }");
+  }
+}
+
 void VlmApprovalPanel::updateBevNavigationDistance(
   double world_x,
   double world_y)
 {
+  bool send_next = false;
+  double next_x = 0.0;
+  double next_y = 0.0;
   std::lock_guard<std::mutex> guard(bev_nav_mutex_);
   if (!bev_navigation_active_) {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
+  if (
+    bev_waypoint_active_ &&
+    bev_nav_waypoint_index_ < bev_nav_waypoints_.size())
+  {
+    const auto & waypoint =
+      bev_nav_waypoints_[bev_nav_waypoint_index_];
+    const double waypoint_distance = std::hypot(
+      world_x - waypoint.first,
+      world_y - waypoint.second);
+    if (waypoint_distance <= 0.35) {
+      if (bev_waypoint_within_since_ ==
+        std::chrono::steady_clock::time_point{})
+      {
+        bev_waypoint_within_since_ = now;
+      } else if (
+        now - bev_waypoint_within_since_ >=
+        std::chrono::milliseconds(500) &&
+        now - bev_last_waypoint_sent_ >=
+        std::chrono::milliseconds(700))
+      {
+        ++bev_nav_waypoint_index_;
+        bev_waypoint_within_since_ =
+          std::chrono::steady_clock::time_point{};
+        if (bev_nav_waypoint_index_ < bev_nav_waypoints_.size()) {
+          next_x = bev_nav_waypoints_[bev_nav_waypoint_index_].first;
+          next_y = bev_nav_waypoints_[bev_nav_waypoint_index_].second;
+          bev_last_waypoint_sent_ = now;
+          send_next = true;
+        } else {
+          bev_waypoint_active_ = false;
+        }
+      }
+    } else {
+      bev_waypoint_within_since_ =
+        std::chrono::steady_clock::time_point{};
+    }
+  }
   bev_nav_distance_ = std::hypot(
     world_x - bev_nav_goal_x_,
     world_y - bev_nav_goal_y_);
@@ -847,6 +1058,9 @@ void VlmApprovalPanel::updateBevNavigationDistance(
       std::chrono::steady_clock::time_point{};
     bev_nav_arrival_ticks_ = 0;
   }
+  if (send_next) {
+    publishBevGoal(next_x, next_y);
+  }
 }
 
 bool VlmApprovalPanel::bevTaskDisplay(
@@ -858,6 +1072,9 @@ bool VlmApprovalPanel::bevTaskDisplay(
   double goal_x = 0.0;
   double goal_y = 0.0;
   double distance = 0.0;
+  bool waypoint_active = false;
+  size_t waypoint_index = 0;
+  size_t waypoint_total = 0;
   {
     std::lock_guard<std::mutex> guard(bev_nav_mutex_);
     const auto now = std::chrono::steady_clock::now();
@@ -872,14 +1089,28 @@ bool VlmApprovalPanel::bevTaskDisplay(
     goal_x = bev_nav_goal_x_;
     goal_y = bev_nav_goal_y_;
     distance = bev_nav_distance_;
+    waypoint_active = bev_waypoint_active_;
+    waypoint_index = bev_nav_waypoint_index_;
+    waypoint_total = bev_nav_waypoints_.size();
   }
   if (active) {
-    text = QString(
-      "任务状态：正在执行基于 BEV 视图的全局导航\n"
-      "目标 [%1, %2] · 距目标 %3 m")
-      .arg(goal_x, 0, 'f', 2)
-      .arg(goal_y, 0, 'f', 2)
-      .arg(distance, 0, 'f', 2);
+    if (waypoint_active && waypoint_total > 0) {
+      text = QString(
+        "任务状态：正在执行基于 BEV 视图的全局导航 · 航点 %1/%2\n"
+        "最终目标 [%3, %4] · 距目标 %5 m")
+        .arg(std::min(waypoint_index + 1, waypoint_total))
+        .arg(waypoint_total)
+        .arg(goal_x, 0, 'f', 2)
+        .arg(goal_y, 0, 'f', 2)
+        .arg(distance, 0, 'f', 2);
+    } else {
+      text = QString(
+        "任务状态：正在执行基于 BEV 视图的全局导航\n"
+        "目标 [%1, %2] · 距目标 %3 m")
+        .arg(goal_x, 0, 'f', 2)
+        .arg(goal_y, 0, 'f', 2)
+        .arg(distance, 0, 'f', 2);
+    }
     style_class = "bev";
     return true;
   }
@@ -938,14 +1169,40 @@ void VlmApprovalPanel::bevClickCallback(
   const double world_x = message->pose.position.x;
   const double world_y = message->pose.position.y;
   {
+    std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+    latest_bev_plan_status_.clear();
+    last_rendered_bev_plan_status_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_path_mutex_);
+    latest_bev_path_points_.clear();
+    latest_bev_waypoints_.clear();
+  }
+  {
     std::lock_guard<std::mutex> guard(bev_click_mutex_);
     has_pending_bev_click_ = true;
     pending_bev_x_ = world_x;
     pending_bev_y_ = world_y;
+    bev_planning_active_ = false;
+    bev_path_ready_ = false;
+    bev_plan_points_ = 0;
+    bev_plan_length_m_ = 0.0;
+    bev_plan_waypoints_ = 0;
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_nav_mutex_);
+    bev_waypoint_active_ = false;
+    bev_nav_waypoints_.clear();
+    bev_nav_waypoint_index_ = 0;
+  }
+  if (bev_plan_control_pub_) {
+    std_msgs::msg::String clear;
+    clear.data = "clear";
+    bev_plan_control_pub_->publish(clear);
   }
   publishBevGoalMarker(world_x, world_y);
   status_label_->setText(
-    QString("已收到 Global BEV 点击目标 [%1, %2]，请确认后批准。")
+    QString("已收到 Global BEV 点击目标 [%1, %2]，请点击“BEV 全局规划”。")
       .arg(world_x, 0, 'f', 3)
       .arg(world_y, 0, 'f', 3));
   refreshBevClickStatus();
@@ -1024,7 +1281,16 @@ void VlmApprovalPanel::approveGoal()
     has_bev_target = has_pending_bev_click_;
   }
   if (has_bev_target) {
-    approveBevClick();
+    bool path_ready = false;
+    {
+      std::lock_guard<std::mutex> guard(bev_click_mutex_);
+      path_ready = bev_path_ready_;
+    }
+    if (path_ready) {
+      approveBevClick();
+    } else {
+      requestBevPlan();
+    }
     return;
   }
   if (!approve_button_->isEnabled()) {
@@ -1241,6 +1507,21 @@ void VlmApprovalPanel::clearBevGoalMarker()
   bev_click_marker_pub_->publish(markers);
 }
 
+void VlmApprovalPanel::publishBevGoal(double world_x, double world_y)
+{
+  if (!bev_click_goal_pub_) {
+    return;
+  }
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = "world";
+  goal.header.stamp = rclcpp::Clock(RCL_ROS_TIME).now();
+  goal.pose.position.x = world_x;
+  goal.pose.position.y = world_y;
+  goal.pose.position.z = 0.0;
+  goal.pose.orientation.w = 1.0;
+  bev_click_goal_pub_->publish(goal);
+}
+
 void VlmApprovalPanel::approveBevClick()
 {
   bool has_target = false;
@@ -1252,19 +1533,26 @@ void VlmApprovalPanel::approveBevClick()
     world_x = pending_bev_x_;
     world_y = pending_bev_y_;
     has_pending_bev_click_ = false;
+    bev_planning_active_ = false;
+    bev_path_ready_ = false;
+    bev_plan_points_ = 0;
+    bev_plan_length_m_ = 0.0;
+    bev_plan_waypoints_ = 0;
   }
   if (!has_target || !bev_click_goal_pub_) {
     refreshBevClickStatus();
     return;
   }
-  geometry_msgs::msg::PoseStamped goal;
-  goal.header.frame_id = "world";
-  goal.header.stamp = rclcpp::Clock(RCL_ROS_TIME).now();
-  goal.pose.position.x = world_x;
-  goal.pose.position.y = world_y;
-  goal.pose.position.z = 0.0;
-  goal.pose.orientation.w = 1.0;
-  bev_click_goal_pub_->publish(goal);
+  const bool split_waypoints =
+    bev_waypoint_split_checkbox_ &&
+    bev_waypoint_split_checkbox_->isChecked();
+  std::vector<std::pair<double, double>> path_points;
+  std::vector<std::pair<double, double>> planned_waypoints;
+  {
+    std::lock_guard<std::mutex> guard(bev_path_mutex_);
+    path_points = latest_bev_path_points_;
+    planned_waypoints = latest_bev_waypoints_;
+  }
   double current_x = world_x;
   double current_y = world_y;
   {
@@ -1274,23 +1562,81 @@ void VlmApprovalPanel::approveBevClick()
       current_y = motion_samples_.back().y;
     }
   }
+  std::vector<std::pair<double, double>> waypoints;
+  if (split_waypoints) {
+    const auto append_waypoint =
+      [&waypoints, current_x, current_y](
+        const std::pair<double, double> & point) {
+        if (
+          std::hypot(point.first - current_x, point.second - current_y) <
+          0.25)
+        {
+          return;
+        }
+        if (
+          !waypoints.empty() &&
+          std::hypot(
+            point.first - waypoints.back().first,
+            point.second - waypoints.back().second) < 0.25)
+        {
+          return;
+        }
+        waypoints.push_back(point);
+      };
+    if (!planned_waypoints.empty()) {
+      for (const auto & point : planned_waypoints) {
+        append_waypoint(point);
+      }
+    } else {
+      for (const auto & point : path_points) {
+        append_waypoint(point);
+      }
+    }
+    if (
+      waypoints.empty() ||
+      std::hypot(
+        waypoints.back().first - world_x,
+        waypoints.back().second - world_y) > 0.05)
+    {
+      waypoints.emplace_back(world_x, world_y);
+    }
+  } else {
+    waypoints.emplace_back(world_x, world_y);
+  }
+  const auto waypoint_started_at = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> guard(bev_nav_mutex_);
     bev_navigation_active_ = true;
     bev_navigation_completed_ = false;
     bev_nav_goal_x_ = world_x;
     bev_nav_goal_y_ = world_y;
+    bev_nav_waypoints_ = split_waypoints
+      ? waypoints
+      : std::vector<std::pair<double, double>>{};
+    bev_nav_waypoint_index_ = 0;
+    bev_waypoint_active_ = split_waypoints && !waypoints.empty();
+    bev_last_waypoint_sent_ = waypoint_started_at;
+    bev_waypoint_within_since_ =
+      std::chrono::steady_clock::time_point{};
     bev_nav_distance_ = std::hypot(
       current_x - world_x,
       current_y - world_y);
     bev_nav_arrival_ticks_ = 0;
-    bev_nav_started_at_ = std::chrono::steady_clock::now();
+    bev_nav_started_at_ = waypoint_started_at;
     bev_nav_within_goal_since_ =
       std::chrono::steady_clock::time_point{};
   }
+  publishBevGoal(waypoints.front().first, waypoints.front().second);
   clearBevGoalMarker();
   status_label_->setText(
-    QString("已批准 Global BEV 目标 [%1, %2]，已发送给 SCAN。")
+    split_waypoints
+    ? QString(
+      "已批准 BEV 路径，将分 %1 个前沿/拐点航点发送给 SCAN，"
+      "最终目标 [%2, %3]。")
+      .arg(waypoints.size())
+      .arg(world_x, 0, 'f', 3)
+      .arg(world_y, 0, 'f', 3)
+    : QString("已批准 BEV 路径，直接发送最终目标 [%1, %2] 给 SCAN。")
       .arg(world_x, 0, 'f', 3)
       .arg(world_y, 0, 'f', 3));
   refreshBevClickStatus();
@@ -1299,12 +1645,150 @@ void VlmApprovalPanel::approveBevClick()
 void VlmApprovalPanel::clearBevClick()
 {
   {
+    std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+    latest_bev_plan_status_.clear();
+    last_rendered_bev_plan_status_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_path_mutex_);
+    latest_bev_path_points_.clear();
+    latest_bev_waypoints_.clear();
+  }
+  {
     std::lock_guard<std::mutex> guard(bev_click_mutex_);
     has_pending_bev_click_ = false;
+    bev_planning_active_ = false;
+    bev_path_ready_ = false;
+    bev_plan_points_ = 0;
+    bev_plan_length_m_ = 0.0;
+    bev_plan_waypoints_ = 0;
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_nav_mutex_);
+    bev_waypoint_active_ = false;
+    bev_nav_waypoints_.clear();
+    bev_nav_waypoint_index_ = 0;
+  }
+  if (bev_plan_control_pub_) {
+    std_msgs::msg::String clear;
+    clear.data = "clear";
+    bev_plan_control_pub_->publish(clear);
   }
   clearBevGoalMarker();
   refreshBevClickStatus();
   status_label_->setText("已取消 Global BEV 点击目标。");
+}
+
+void VlmApprovalPanel::requestBevPlan()
+{
+  bool has_target = false;
+  bool planning = false;
+  double world_x = 0.0;
+  double world_y = 0.0;
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_target = has_pending_bev_click_;
+    planning = bev_planning_active_;
+    world_x = pending_bev_x_;
+    world_y = pending_bev_y_;
+  }
+  if (!has_target || planning || !bev_plan_request_pub_) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+    latest_bev_plan_status_.clear();
+    last_rendered_bev_plan_status_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_path_mutex_);
+    latest_bev_path_points_.clear();
+    latest_bev_waypoints_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    bev_planning_active_ = true;
+    bev_path_ready_ = false;
+    bev_plan_points_ = 0;
+    bev_plan_length_m_ = 0.0;
+    bev_plan_waypoints_ = 0;
+  }
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = "world";
+  goal.header.stamp = rclcpp::Clock(RCL_ROS_TIME).now();
+  goal.pose.position.x = world_x;
+  goal.pose.position.y = world_y;
+  goal.pose.orientation.w = 1.0;
+  bev_plan_request_pub_->publish(goal);
+  status_label_->setText(
+    QString("正在全局 BEV 地图上执行 A* 规划，目标 [%1, %2]。")
+      .arg(world_x, 0, 'f', 3)
+      .arg(world_y, 0, 'f', 3));
+  refreshBevClickStatus();
+}
+
+void VlmApprovalPanel::refreshBevPlanStatus()
+{
+  std::string status;
+  std::string last_status;
+  {
+    std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+    status = latest_bev_plan_status_;
+    last_status = last_rendered_bev_plan_status_;
+  }
+  if (status.empty() || status == last_status) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+    last_rendered_bev_plan_status_ = status;
+  }
+
+  Json::Value root;
+  Json::CharReaderBuilder builder;
+  std::string errors;
+  std::istringstream stream(status);
+  if (!Json::parseFromStream(builder, stream, &root, &errors)) {
+    return;
+  }
+  const bool ok = root.get("ok", false).asBool();
+  const double goal_x = root.get("goal_x", 0.0).asDouble();
+  const double goal_y = root.get("goal_y", 0.0).asDouble();
+  bool matches_target = false;
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    matches_target =
+      has_pending_bev_click_ &&
+      std::abs(pending_bev_x_ - goal_x) < 1e-3 &&
+      std::abs(pending_bev_y_ - goal_y) < 1e-3;
+    if (matches_target) {
+      bev_planning_active_ = false;
+      bev_path_ready_ = ok;
+      bev_plan_points_ = ok ? root.get("points", 0).asInt() : 0;
+      bev_plan_length_m_ =
+        ok ? root.get("length_m", 0.0).asDouble() : 0.0;
+      bev_plan_waypoints_ = ok ? root.get("waypoints", 0).asInt() : 0;
+    }
+  }
+  if (!matches_target) {
+    return;
+  }
+
+  const QString message = QString::fromStdString(
+    root.get("message", ok ? "BEV A* 规划完成" : "BEV A* 规划失败").asString());
+  if (ok) {
+    status_label_->setText(
+      message
+      + QString(
+        "\n路径点：%1，长度：%2 m，前沿航点：%3。"
+        "确认后点击“批准 BEV 路径并导航”。")
+        .arg(root.get("points", 0).asInt())
+        .arg(root.get("length_m", 0.0).asDouble(), 0, 'f', 2)
+        .arg(root.get("waypoints", 0).asInt()));
+  } else {
+    status_label_->setText(message);
+  }
+  refreshBevClickStatus();
 }
 
 void VlmApprovalPanel::startInstructionNavigation()
@@ -1654,25 +2138,53 @@ void VlmApprovalPanel::refreshCruiseStatus()
 void VlmApprovalPanel::refreshBevClickStatus()
 {
   bool has_target = false;
+  bool planning = false;
+  bool path_ready = false;
+  int plan_points = 0;
+  double plan_length_m = 0.0;
+  int plan_waypoints = 0;
   double world_x = 0.0;
   double world_y = 0.0;
   {
     std::lock_guard<std::mutex> guard(bev_click_mutex_);
     has_target = has_pending_bev_click_;
+    planning = bev_planning_active_;
+    path_ready = bev_path_ready_;
+    plan_points = bev_plan_points_;
+    plan_length_m = bev_plan_length_m_;
+    plan_waypoints = bev_plan_waypoints_;
     world_x = pending_bev_x_;
     world_y = pending_bev_y_;
   }
   if (has_target) {
-    bev_click_label_->setText(
-      QString("Global BEV 点击目标：世界坐标 [%1, %2]")
+    QString text = QString("Global BEV 点击目标：世界坐标 [%1, %2]")
         .arg(world_x, 0, 'f', 3)
-        .arg(world_y, 0, 'f', 3));
+        .arg(world_y, 0, 'f', 3);
+    if (planning) {
+      text += " · A* 规划中";
+    } else if (path_ready) {
+      text += QString(" · A* 路径已规划（%1 点，%2 m）")
+        .arg(plan_points)
+        .arg(plan_length_m, 0, 'f', 2);
+      if (plan_waypoints > 0) {
+        text += QString(" · %1 个前沿航点").arg(plan_waypoints);
+      }
+    }
+    bev_click_label_->setText(text);
   } else {
     bev_click_label_->setText("Global BEV 点击目标：无");
   }
   if (has_target) {
-    approve_button_->setText("批准 BEV 全局导航目标");
-    approve_button_->setEnabled(true);
+    if (planning) {
+      approve_button_->setText("BEV 全局规划中…");
+      approve_button_->setEnabled(false);
+    } else if (path_ready) {
+      approve_button_->setText("批准 BEV 路径并导航");
+      approve_button_->setEnabled(true);
+    } else {
+      approve_button_->setText("BEV 全局规划");
+      approve_button_->setEnabled(true);
+    }
   }
   bev_click_clear_button_->setEnabled(has_target);
 }
@@ -1681,6 +2193,8 @@ void VlmApprovalPanel::refreshStatus()
 {
   updateMotionLabel();
   refreshBattery();
+  refreshGpsStatus();
+  refreshBevPlanStatus();
   refreshAutoStatus();
   refreshInstructionTasks();
   refreshCruiseStatus();

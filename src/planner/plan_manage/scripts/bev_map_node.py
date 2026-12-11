@@ -9,8 +9,9 @@ import threading
 import cv2
 import numpy as np
 import rclpy
-from geometry_msgs.msg import Point, TransformStamped
-from nav_msgs.msg import OccupancyGrid, Odometry
+from bev_astar import plan_bev_path
+from geometry_msgs.msg import Point, PoseStamped, TransformStamped
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, PointCloud2
@@ -52,6 +53,13 @@ class BevMapNode(Node):
         self.global_obstacle = None
         self.global_origin = None
         self.global_last_update_pose = None
+        self.pending_plan_goal = None
+        self.global_path_world = None
+        self.global_waypoints_world = None
+        self.global_path_message = Path()
+        self.global_path_message.header.frame_id = "world"
+        self.global_waypoints_message = Path()
+        self.global_waypoints_message.header.frame_id = "world"
 
         self.create_subscription(
             PointCloud2,
@@ -83,6 +91,18 @@ class BevMapNode(Node):
             self.zoom_callback,
             10,
         )
+        self.create_subscription(
+            PoseStamped,
+            "/bev_map/plan_request",
+            self.plan_request_callback,
+            10,
+        )
+        self.create_subscription(
+            String,
+            "/bev_map/plan_control",
+            self.plan_control_callback,
+            10,
+        )
         image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         self.image_pub = self.create_publisher(
             Image, args.image_topic, image_qos
@@ -98,6 +118,15 @@ class BevMapNode(Node):
         )
         self.marker_pub = self.create_publisher(
             MarkerArray, args.marker_topic, image_qos
+        )
+        self.global_plan_pub = self.create_publisher(
+            Path, "/bev_map/global_plan", 10
+        )
+        self.global_waypoints_pub = self.create_publisher(
+            Path, "/bev_map/global_waypoints", 10
+        )
+        self.global_plan_status_pub = self.create_publisher(
+            String, "/bev_map/global_plan_status", 10
         )
         self.tf_broadcaster = StaticTransformBroadcaster(self)
         transform = TransformStamped()
@@ -154,6 +183,147 @@ class BevMapNode(Node):
             self.stable_image_bytes = None
             self.stable_pose = None
         self.get_logger().info("BEV range: %.1f m" % self.range_m)
+
+    def plan_request_callback(self, message):
+        with self.lock:
+            self.pending_plan_goal = (
+                float(message.pose.position.x),
+                float(message.pose.position.y),
+            )
+
+    def plan_control_callback(self, message):
+        if message.data.strip().lower() != "clear":
+            return
+        with self.lock:
+            self.pending_plan_goal = None
+            self.global_path_world = None
+            self.global_waypoints_world = None
+            self.global_path_message = Path()
+            self.global_path_message.header.frame_id = "world"
+            self.global_waypoints_message = Path()
+            self.global_waypoints_message.header.frame_id = "world"
+        self.global_plan_pub.publish(Path())
+        self.global_waypoints_pub.publish(Path())
+
+    def _publish_plan_status(
+        self,
+        goal,
+        success,
+        message,
+        points=None,
+        length_m=0.0,
+        waypoints=None,
+    ):
+        payload = {
+            "ok": bool(success),
+            "goal_x": float(goal[0]),
+            "goal_y": float(goal[1]),
+            "message": message,
+            "points": int(points or 0),
+            "length_m": round(float(length_m), 3),
+            "waypoints": int(waypoints or 0),
+        }
+        self.global_plan_status_pub.publish(
+            String(data=json.dumps(payload, ensure_ascii=False))
+        )
+
+    def _process_global_plan(
+        self,
+        current_pose,
+        road_mask,
+        unknown_mask,
+        center_x,
+        center_y,
+        view_range,
+    ):
+        with self.lock:
+            goal = self.pending_plan_goal
+            self.pending_plan_goal = None
+        if goal is None:
+            return
+        if road_mask is None or view_range <= 0.0:
+            self._publish_plan_status(
+                goal,
+                False,
+                "全局 BEV 地图尚未建立",
+            )
+            return
+        resolution = float(view_range) / road_mask.shape[0]
+        origin = (
+            float(center_x) - float(view_range) / 2.0,
+            float(center_y) - float(view_range) / 2.0,
+        )
+        free_grid = np.flipud(road_mask > 0)
+        ground_grid = free_grid.astype(np.float32)
+        obstacle_grid = np.zeros_like(ground_grid)
+        unknown_grid = np.flipud(unknown_mask > 0)
+        points, waypoints, message = plan_bev_path(
+            ground_grid,
+            obstacle_grid,
+            0.5,
+            0.5,
+            resolution,
+            origin,
+            (current_pose[0], current_pose[1]),
+            goal,
+            robot_radius_m=self.args.global_plan_robot_radius_m,
+            search_margin_m=self.args.global_plan_margin_m,
+            unknown=unknown_grid,
+        )
+        if points is None:
+            with self.lock:
+                self.global_path_world = None
+                self.global_waypoints_world = None
+                self.global_path_message = Path()
+                self.global_path_message.header.frame_id = "world"
+                self.global_waypoints_message = Path()
+                self.global_waypoints_message.header.frame_id = "world"
+            self.global_plan_pub.publish(Path())
+            self.global_waypoints_pub.publish(Path())
+            self._publish_plan_status(goal, False, message)
+            return
+
+        path = Path()
+        path.header.frame_id = "world"
+        path.header.stamp = self.get_clock().now().to_msg()
+        length = 0.0
+        for index, point in enumerate(points):
+            pose = PoseStamped()
+            pose.header = path.header
+            pose.pose.position.x = float(point[0])
+            pose.pose.position.y = float(point[1])
+            pose.pose.orientation.w = 1.0
+            path.poses.append(pose)
+            if index > 0:
+                length += math.hypot(
+                    point[0] - points[index - 1][0],
+                    point[1] - points[index - 1][1],
+                )
+        with self.lock:
+            self.global_path_world = points
+            self.global_path_message = path
+        self.global_plan_pub.publish(path)
+        waypoint_path = Path()
+        waypoint_path.header = path.header
+        for point in waypoints:
+            pose = PoseStamped()
+            pose.header = path.header
+            pose.pose.position.x = float(point[0])
+            pose.pose.position.y = float(point[1])
+            pose.pose.orientation.w = 1.0
+            waypoint_path.poses.append(pose)
+        with self.lock:
+            self.global_waypoints_world = waypoints
+            self.global_waypoints_message = waypoint_path
+        self.global_waypoints_pub.publish(waypoint_path)
+        self._publish_plan_status(
+            goal,
+            True,
+            message,
+            points=len(points),
+            length_m=length,
+            waypoints=len(waypoints),
+        )
 
     @staticmethod
     def _read_xyz(message):
@@ -462,6 +632,36 @@ class BevMapNode(Node):
             ),
         )
         obstacle_mask &= near_road
+        known_obstacle = (
+            obstacle_score >= self.args.global_obstacle_threshold
+        ) & inside
+        known_free_raw = (
+            (ground_score >= self.args.global_ground_threshold)
+            & (obstacle_score < self.args.global_obstacle_threshold)
+            & inside
+        )
+        unknown_mask = (
+            (~known_free_raw & ~known_obstacle).astype(np.uint8) * 255
+        )
+        self._process_global_plan(
+            current_pose,
+            road_mask,
+            unknown_mask,
+            center_x,
+            center_y,
+            view_range,
+        )
+        with self.lock:
+            path_world = (
+                list(self.global_path_world)
+                if self.global_path_world is not None
+                else None
+            )
+            waypoints_world = (
+                list(self.global_waypoints_world)
+                if self.global_waypoints_world is not None
+                else None
+            )
 
         image = np.full((size, size, 3), (24, 24, 26), dtype=np.uint8)
         image[obstacle_mask > 0] = (48, 48, 92)
@@ -538,6 +738,59 @@ class BevMapNode(Node):
                 -1,
                 cv2.LINE_AA,
             )
+
+        if path_world is not None and len(path_world) >= 2:
+            path_pixels = np.array(
+                [
+                    [
+                        int(round(
+                            center
+                            + (point[0] - center_x) * pixels_per_m
+                        )),
+                        int(round(
+                            center
+                            - (point[1] - center_y) * pixels_per_m
+                        )),
+                    ]
+                    for point in path_world
+                ],
+                dtype=np.int32,
+            )
+            cv2.polylines(
+                image,
+                [path_pixels],
+                False,
+                (255, 110, 0),
+                max(5, int(round(0.16 * pixels_per_m))),
+                cv2.LINE_AA,
+            )
+            for point in (path_pixels[0], path_pixels[-1]):
+                cv2.circle(
+                    image,
+                    tuple(point),
+                    max(5, int(round(0.13 * pixels_per_m))),
+                    (255, 110, 0),
+                    -1,
+                    cv2.LINE_AA,
+                )
+        if waypoints_world is not None:
+            for point in waypoints_world:
+                pixel = (
+                    int(round(
+                        center + (point[0] - center_x) * pixels_per_m
+                    )),
+                    int(round(
+                        center - (point[1] - center_y) * pixels_per_m
+                    )),
+                )
+                cv2.circle(
+                    image,
+                    pixel,
+                    max(4, int(round(0.10 * pixels_per_m))),
+                    (0, 255, 255),
+                    -1,
+                    cv2.LINE_AA,
+                )
 
         message = Image()
         message.header.stamp = self.get_clock().now().to_msg()
@@ -930,6 +1183,12 @@ def main():
         "--global-obstacle-threshold", type=float, default=1.0
     )
     parser.add_argument(
+        "--global-plan-robot-radius-m", type=float, default=0.12
+    )
+    parser.add_argument(
+        "--global-plan-margin-m", type=float, default=5.0
+    )
+    parser.add_argument(
         "--stable-translation-m", type=float, default=0.04
     )
     parser.add_argument("--stable-yaw-deg", type=float, default=1.5)
@@ -950,6 +1209,8 @@ def main():
         or args.global_render_interval <= 0.0
         or args.global_ground_threshold <= 0.0
         or args.global_obstacle_threshold <= 0.0
+        or args.global_plan_robot_radius_m <= 0.0
+        or args.global_plan_margin_m <= 0.0
     ):
         parser.error("BEV range, size, rate or stability is invalid")
     rclpy.init()

@@ -10,6 +10,7 @@ REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-1}
+STOP_SHARED_BRIDGE=${SCAN_STOP_SHARED_BRIDGE:-0}
 remote_stop_group() {
   local name=$1
   local pattern=$2
@@ -93,13 +94,16 @@ front_camera_stop
 printf '停止工作站语义分割...\n'
 "$SCRIPT_DIR/stop_semantic_scene.sh"
 
+printf '停止工作站 GPS 状态节点...\n'
+stop_local_pgids "GPS status" 'gps_status_node\.py'
+
 printf '停止工作站 BEV 俯视投影...\n'
 stop_local_pgids "BEV map" 'bev_map_node\.py'
 
 printf '停止工作站 VLM 节点...\n'
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
 stop_local_pgids "llama.cpp SSH tunnel" \
-  'ssh .* -L 8001:127\.0\.0\.1:8001 AnyaCoder@10\.126\.62\.90'
+  'ssh .* -L 8001:127\.0\.0\.1:8001 (AnyaCoder|YiweiShuang)@10\.126\.62\.90'
 
 if [[ "$KEEP_VISUAL_JEV" == "1" ]]; then
   printf '保留 A4000 Visual Jev 服务。\n'
@@ -118,8 +122,12 @@ remote_stop_group "YOLO detection server" 'detection_http\.py'
 remote_stop_group "YOLO detector" '[y]olo_trt'
 remote_stop_group "RViz (Go2)" \
   'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
-remote_stop_group "Wi-Fi TCP server" \
-  'scan_wifi_bridge\.py --server'
+if [[ "$STOP_SHARED_BRIDGE" == "1" ]]; then
+  remote_stop_group "Wi-Fi TCP server" \
+    'scan_wifi_bridge\.py --server'
+else
+  printf '保留 Go2 共享多客户端 Wi-Fi 桥，供其他工作站继续使用。\n'
+fi
 remote_stop_group "旧 Wi-Fi DDS relay" \
   'native_wifi_relay_cpp\.new --(source|wifi)'
 remote_stop_group "SCAN-Planner" \

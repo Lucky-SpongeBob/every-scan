@@ -74,6 +74,7 @@ UPLINK = [
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
+    Topic("/gnss", "std_msgs/msg/String", String, "sensor", 0.10),
     Topic(
         "/go2/battery_percent",
         "std_msgs/msg/Float32",
@@ -562,10 +563,10 @@ def run_server(args):
                 conn, peer = server.accept()
             except socket.timeout:
                 continue
-            if args.allow_client and peer[0] != args.allow_client:
+            if args.allow_client and peer[0] not in args.allow_client:
                 node.get_logger().warning(
-                    "Rejecting bridge client %s; allowed client is %s"
-                    % (peer[0], args.allow_client)
+                    "Rejecting bridge client %s; allowed clients are %s"
+                    % (peer[0], ", ".join(sorted(args.allow_client)))
                 )
                 conn.close()
                 continue
@@ -751,7 +752,7 @@ def main():
     parser.add_argument(
         "--allow-client",
         default=os.environ.get("SCAN_BRIDGE_ALLOW_CLIENT", ""),
-        help="only accept this client IP for --server",
+        help="comma-separated allowed client IPs for --server",
     )
     parser.add_argument(
         "--topics",
@@ -763,6 +764,9 @@ def main():
     )
     parser.add_argument("--compress", action="store_true")
     args = parser.parse_args()
+    args.allow_client = {
+        ip.strip() for ip in args.allow_client.split(",") if ip.strip()
+    }
     ENABLE_COMPRESSION = args.compress
     if args.server:
         run_server(args)

@@ -82,7 +82,9 @@ install(FILES launch/default.rviz launch/default_real.rviz launch/bev_view.rviz
   DESTINATION share/${PROJECT_NAME}/rviz OPTIONAL)
 install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
+  scripts/bev_astar.py
   scripts/bev_map_node.py
+  scripts/gps_status_node.py
   scripts/vlm_common.py
   scripts/vlm_pixel_shadow.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)

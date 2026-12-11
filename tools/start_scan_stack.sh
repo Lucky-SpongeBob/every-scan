@@ -34,6 +34,14 @@ REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds
 LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
+BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
+INDOOR_ANCHOR_FILE=${SCAN_INDOOR_ANCHOR_FILE:-$LOCAL_WS/maps/indoor_anchor.env}
+if [[ -f "$INDOOR_ANCHOR_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$INDOOR_ANCHOR_FILE"
+  set +a
+fi
 
 export ROS_DOMAIN_ID
 
@@ -213,6 +221,69 @@ EOF
   remote_run "$body"
 }
 
+wait_for_remote_port() {
+  local port=$1
+  local timeout_s=$2
+  local body
+  body=$(cat <<EOF
+deadline=\$((SECONDS + $timeout_s))
+while (( SECONDS < deadline )); do
+  if ss -ltnH 2>/dev/null | awk -v port=":$port" '\$4 ~ (port "\$") {found=1} END {exit !found}'; then
+    exit 0
+  fi
+  sleep 1
+done
+exit 1
+EOF
+)
+  remote_run "$body"
+}
+
+remote_wifi_bridge_pid() {
+  local body
+  body=$(cat <<EOF
+pgrep -f '[s]can_wifi_bridge[.]py --server .*--port $BRIDGE_PORT' | head -n 1 || true
+EOF
+)
+  remote_run "$body"
+}
+
+remote_wifi_bridge_matches_config() {
+  local pid=$1
+  local expected
+  local body
+  expected=$(printf '%q' "$BRIDGE_ALLOWED_CLIENTS")
+  body=$(cat <<EOF
+pid=$pid
+args_allow=\$(tr '\\0' '\\n' <"/proc/\$pid/cmdline" | awk 'take {print; exit} \$0 == "--allow-client" {take=1}')
+if [[ -z \$args_allow ]]; then
+  args_allow=\$(tr '\\0' '\\n' <"/proc/\$pid/environ" | sed -n 's/^SCAN_BRIDGE_ALLOW_CLIENT=//p')
+fi
+expected=$expected
+[[ \$args_allow == \$expected ]]
+EOF
+)
+  remote_run "$body" >/dev/null 2>&1
+}
+
+stop_remote_wifi_bridge() {
+  local pid=$1
+  local body
+  body=$(cat <<EOF
+pid=$pid
+if [[ -r "/proc/\$pid/cmdline" ]] && tr '\\0' ' ' <"/proc/\$pid/cmdline" | grep -q 'scan_wifi_bridge.py --server'; then
+  kill -TERM "\$pid"
+fi
+for _ in {1..10}; do
+  if ! kill -0 "\$pid" 2>/dev/null; then exit 0; fi
+  sleep 1
+done
+exit 1
+EOF
+)
+  remote_run "$body"
+}
+
 wait_for_local_log() {
   local log=$1
   local needle=$2
@@ -364,6 +435,8 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
+  SCAN_BRIDGE_ALLOW_CLIENT=...         可选客户端白名单，以逗号分隔；默认允许所有客户端
+  SCAN_INDOOR_ANCHOR_FILE=...          室内经纬度锚点文件，默认 maps/indoor_anchor.env
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
   GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.77.18
 EOF
@@ -435,14 +508,28 @@ wait_for_remote_node /cmd_vel_sport_bridge 25 || \
   { show_remote_log "$REMOTE_LOG_DIR/cmd_vel_sport.log"; die "cmd_vel_sport_bridge 未启动"; }
 
 printf '[6/8] 启动 Wi-Fi TCP 状态桥\n'
-BRIDGE_CLIENT_IP=$(
-  ip -4 route get "$GO2_WIFI_HOST" 2>/dev/null | \
-    awk '{for (i = 1; i <= NF; ++i) if ($i == "src") {print $(i + 1); exit}}'
-)
-start_remote wifi_bridge "$REMOTE_ROOT" \
-  "$REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT --allow-client $BRIDGE_CLIENT_IP"
-wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
-  { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
+bridge_pid=$(remote_wifi_bridge_pid)
+if [[ -n "$bridge_pid" ]] && remote_wifi_bridge_matches_config "$bridge_pid"; then
+  printf '复用 Go2 多客户端 TCP 桥（端口 %s，PID %s）\n' "$BRIDGE_PORT" "$bridge_pid"
+else
+  if [[ -n "$bridge_pid" ]]; then
+    stop_remote_wifi_bridge "$bridge_pid" || die "无法重配 Go2 TCP 桥 PID $bridge_pid"
+  fi
+  WIFI_BRIDGE_COMMAND="env -u SCAN_BRIDGE_ALLOW_CLIENT $REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT"
+  if [[ -n "$BRIDGE_ALLOWED_CLIENTS" ]]; then
+    WIFI_BRIDGE_COMMAND+=" --allow-client $(printf '%q' "$BRIDGE_ALLOWED_CLIENTS")"
+  fi
+  start_remote wifi_bridge "$REMOTE_ROOT" "$WIFI_BRIDGE_COMMAND"
+  wait_for_remote_port "$BRIDGE_PORT" 25 || \
+    { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未监听端口 $BRIDGE_PORT"; }
+  bridge_pid=$(remote_wifi_bridge_pid)
+  if [[ -z "$bridge_pid" ]] || ! remote_wifi_bridge_matches_config "$bridge_pid"; then
+    show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"
+    die "Go2 多客户端 TCP 桥未按配置启动"
+  fi
+  wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
+    { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
+fi
 start_local wifi_bridge \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi clock offset" 25 || \
@@ -450,6 +537,11 @@ wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi clock offset" 25 || \
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
 wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
+printf '启动 GPS 状态解析...\n'
+start_local gps_status \
+  "$LOCAL_PYTHON_EXECUTABLE $LOCAL_WS/install/scan_planner/lib/scan_planner/gps_status_node.py"
+wait_local_topic /go2/gps/status 8 || \
+  printf '警告: GPS 状态话题尚未出现，面板会继续等待 GNSS 数据。\n' >&2
 printf '启动 BEV 俯视投影...\n'
 start_local bev_map \
   "$LOCAL_PYTHON_EXECUTABLE $LOCAL_WS/install/scan_planner/lib/scan_planner/bev_map_node.py"
@@ -549,8 +641,20 @@ printf '关闭 RViz 不会停止 Go2 服务；停止全部服务: %s\n\n' "$STOP
 printf '仅重开 RViz: %s\n\n' "$SCRIPT_DIR/restart_rviz.sh"
 
 CLEANUP_ON_FAILURE=0
-cd "$LOCAL_WS"
 start_local bev_viewer \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/bev_viewer.py"
 sleep 1
-exec ros2 launch scan_planner rviz.launch.py rviz_config:=real
+RVIZ_LOG="$LOCAL_LOG_DIR/rviz.log"
+mkdir -p "$LOCAL_LOG_DIR"
+setsid -f bash -c \
+  "cd $(printf '%q' "$LOCAL_WS") && exec ros2 launch scan_planner rviz.launch.py rviz_config:=real" \
+  >"$RVIZ_LOG" 2>&1 </dev/null
+for _ in {1..20}; do
+  if pgrep -f '/opt/ros/foxy/lib/rviz2/rviz2 -d .*default_real\.rviz' >/dev/null 2>&1; then
+    printf 'RViz 已在独立会话启动，日志: %s\n' "$RVIZ_LOG"
+    exit 0
+  fi
+  sleep 0.5
+done
+tail -n 80 "$RVIZ_LOG" >&2 2>/dev/null || true
+die "RViz 未能保持运行"

@@ -25,7 +25,7 @@ from std_msgs.msg import String
 
 class RosBridge(QObject):
     local_image_ready = pyqtSignal(QImage)
-    global_image_ready = pyqtSignal(QImage)
+    global_image_ready = pyqtSignal(QImage, float)
     global_meta_ready = pyqtSignal(object)
 
     def __init__(self):
@@ -95,7 +95,11 @@ class RosBridge(QObject):
     def global_image_callback(self, message):
         image = self._to_qimage(message)
         if image is not None:
-            self.global_image_ready.emit(image)
+            stamp = (
+                float(message.header.stamp.sec)
+                + float(message.header.stamp.nanosec) * 1e-9
+            )
+            self.global_image_ready.emit(image, stamp)
 
     def global_meta_callback(self, message):
         try:
@@ -134,6 +138,8 @@ class BevView(QGraphicsView):
         self.local_image = None
         self.global_image = None
         self.global_meta = None
+        self.global_image_stamp = None
+        self.global_meta_by_stamp = {}
         self.press_position = None
         self.goal_marker = None
         self.show_global = True
@@ -151,13 +157,21 @@ class BevView(QGraphicsView):
         if not self.show_global or self.global_image is None:
             self.display_current()
 
-    def set_global_image(self, qimage):
+    def set_global_image(self, qimage, stamp):
         self.global_image = qimage
+        self.global_image_stamp = stamp
+        self.global_meta = self.global_meta_by_stamp.get(stamp)
         if self.show_global:
             self.display_current()
 
     def set_global_meta(self, meta):
-        self.global_meta = meta
+        stamp = float(meta.get("stamp", 0.0))
+        self.global_meta_by_stamp[stamp] = meta
+        if self.global_image_stamp == stamp:
+            self.global_meta = meta
+        if len(self.global_meta_by_stamp) > 30:
+            for key in sorted(self.global_meta_by_stamp)[:-20]:
+                self.global_meta_by_stamp.pop(key, None)
 
     def display_current(self):
         image = self.global_image if self.show_global else self.local_image

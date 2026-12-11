@@ -5,9 +5,11 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <QLabel>
 #include <QByteArray>
+#include <QCheckBox>
 #include <QLineEdit>
 #include <QComboBox>
 #include <QProgressBar>
@@ -19,6 +21,7 @@
 #include <QNetworkAccessManager>
 
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -66,12 +69,16 @@ private:
   void refreshCruiseStatus();
   void refreshBevClickStatus();
   void refreshBattery();
+  void refreshGpsStatus();
+  void refreshBevPlanStatus();
   void setTaskStatusLabel(
     const QString & text, const std::string & style_class);
   bool bevTaskDisplay(
     QString & text, std::string & style_class);
   void updateBevNavigationDistance(double world_x, double world_y);
   void approveBevClick();
+  void requestBevPlan();
+  void publishBevGoal(double world_x, double world_y);
   void publishBevGoalMarker(double world_x, double world_y);
   void clearBevGoalMarker();
   void setVisualJevStatus(const QString & text, bool ready = false);
@@ -93,6 +100,7 @@ private:
 
   QLabel * motion_label_{nullptr};
   QLabel * auto_label_{nullptr};
+  QLabel * gps_label_{nullptr};
   QProgressBar * battery_bar_{nullptr};
   QLabel * status_label_{nullptr};
   QPushButton * approve_button_{nullptr};
@@ -112,6 +120,7 @@ private:
   QPushButton * cruise_stop_button_{nullptr};
   QPushButton * cruise_clear_button_{nullptr};
   QLabel * bev_click_label_{nullptr};
+  QCheckBox * bev_waypoint_split_checkbox_{nullptr};
   QPushButton * bev_click_clear_button_{nullptr};
   QPushButton * visual_jev_toggle_button_{nullptr};
   QWidget * visual_jev_container_{nullptr};
@@ -136,6 +145,10 @@ private:
     bev_click_goal_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
     bev_click_marker_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr
+    bev_plan_request_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr
+    bev_plan_control_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr auto_status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
@@ -143,6 +156,13 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cruise_status_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr battery_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr gps_status_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
+    bev_plan_status_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr
+    bev_plan_path_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr
+    bev_waypoint_path_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr
     bev_click_sub_;
   std::mutex status_mutex_;
@@ -151,7 +171,10 @@ private:
   std::mutex instruction_tasks_mutex_;
   std::mutex cruise_status_mutex_;
   std::mutex bev_click_mutex_;
+  std::mutex bev_plan_mutex_;
+  std::mutex bev_path_mutex_;
   std::mutex battery_mutex_;
+  std::mutex gps_status_mutex_;
   std::mutex bev_nav_mutex_;
   std::string latest_status_;
   std::string latest_auto_status_;
@@ -161,11 +184,27 @@ private:
   bool has_pending_bev_click_{false};
   double pending_bev_x_{0.0};
   double pending_bev_y_{0.0};
+  bool bev_planning_active_{false};
+  bool bev_path_ready_{false};
+  int bev_plan_points_{0};
+  double bev_plan_length_m_{0.0};
+  int bev_plan_waypoints_{0};
+  std::string latest_bev_plan_status_;
+  std::string last_rendered_bev_plan_status_;
+  std::vector<std::pair<double, double>> latest_bev_path_points_;
+  std::vector<std::pair<double, double>> latest_bev_waypoints_;
   bool has_battery_{false};
   double battery_percent_{0.0};
   std::chrono::steady_clock::time_point last_battery_time_;
+  std::string latest_gps_status_;
+  std::chrono::steady_clock::time_point last_gps_status_time_;
   bool bev_navigation_active_{false};
   bool bev_navigation_completed_{false};
+  bool bev_waypoint_active_{false};
+  std::vector<std::pair<double, double>> bev_nav_waypoints_;
+  size_t bev_nav_waypoint_index_{0};
+  std::chrono::steady_clock::time_point bev_waypoint_within_since_;
+  std::chrono::steady_clock::time_point bev_last_waypoint_sent_;
   double bev_nav_goal_x_{0.0};
   double bev_nav_goal_y_{0.0};
   double bev_nav_distance_{0.0};
@@ -185,6 +224,7 @@ private:
   std::string motion_style_class_;
   std::string auto_style_class_;
   std::string battery_style_class_;
+  std::string gps_style_class_;
   bool approve_is_rotation_{false};
   bool approve_is_backup_{false};
 };

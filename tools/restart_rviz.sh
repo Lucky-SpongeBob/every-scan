@@ -114,10 +114,21 @@ if (( CAMERA_ENABLED == 1 )); then
 fi
 
 printf 'TCP 客户端已就绪，打开 RViz。\n'
-cd "$LOCAL_WS"
 mkdir -p "$LOCAL_LOG_DIR"
 setsid -f bash -c \
   "cd $(printf '%q' "$LOCAL_WS") && exec $(printf '%q' "$PYTHON_EXECUTABLE") $(printf '%q' "$SCRIPT_DIR/bev_viewer.py")" \
   >"$LOCAL_LOG_DIR/bev_viewer.log" 2>&1 </dev/null
 sleep 1
-exec ros2 launch scan_planner rviz.launch.py rviz_config:=real
+RVIZ_LOG="$LOCAL_LOG_DIR/rviz.log"
+setsid -f bash -c \
+  "cd $(printf '%q' "$LOCAL_WS") && exec ros2 launch scan_planner rviz.launch.py rviz_config:=real" \
+  >"$RVIZ_LOG" 2>&1 </dev/null
+for _ in {1..20}; do
+  if pgrep -f '/opt/ros/foxy/lib/rviz2/rviz2 -d .*default_real\.rviz' >/dev/null 2>&1; then
+    printf 'RViz 已在独立会话启动，日志: %s\n' "$RVIZ_LOG"
+    exit 0
+  fi
+  sleep 0.5
+done
+tail -n 80 "$RVIZ_LOG" >&2 2>/dev/null || true
+die "RViz 未能保持运行"
