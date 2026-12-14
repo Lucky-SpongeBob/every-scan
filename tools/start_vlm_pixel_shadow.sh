@@ -13,12 +13,18 @@ SCRIPT=${SCAN_VLM_PIXEL_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/vlm_pi
 INTERVAL=${SCAN_VLM_PIXEL_INTERVAL:-8}
 MAX_DISTANCE=${SCAN_VLM_PIXEL_MAX_DISTANCE:-5.5}
 DRIVE=${SCAN_VLM_DRIVE:-1}
+AUTO_SELECT=${SCAN_VLM_AUTO_SELECT:-0}
+DETECTION_URL=${SCAN_YOLO_URL:-http://$GO2_WIFI_HOST:${SCAN_YOLO_PORT:-8767}/latest_detections.json}
+SEMANTIC_MIN_CONFIDENCE=${SCAN_SEMANTIC_MIN_CONFIDENCE:-0.55}
+SEMANTIC_MAX_DISTANCE=${SCAN_SEMANTIC_MAX_DISTANCE:-5.0}
+DISPLAY_IMAGE_WIDTH=${SCAN_VLM_DISPLAY_WIDTH:-960}
+SEMANTIC_PROJECTION_INTERVAL=${SCAN_SEMANTIC_PROJECTION_INTERVAL:-1.0}
 API_BACKEND=${SCAN_VLM_API_BACKEND:-llama_cpp}
 API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
 LLAMA_SSH_HOST=${SCAN_LLAMA_SSH_HOST:-YiweiShuang@10.126.62.90}
 LLAMA_LOCAL_PORT=${SCAN_LLAMA_LOCAL_PORT:-8001}
-LLAMA_REMOTE_PORT=${SCAN_LLAMA_REMOTE_PORT:-8001}
+LLAMA_REMOTE_PORT=${SCAN_LLAMA_REMOTE_PORT:-8011}
 LLAMA_HEALTH_URL=${SCAN_LLAMA_HEALTH_URL:-http://127.0.0.1:$LLAMA_LOCAL_PORT/health}
 
 die() {
@@ -96,12 +102,20 @@ launcher=(
   --max-target-distance "$MAX_DISTANCE"
   --api-url "$API_URL"
   --model "$API_MODEL"
+  --detections-url "$DETECTION_URL"
+  --semantic-object-min-confidence "$SEMANTIC_MIN_CONFIDENCE"
+  --semantic-object-max-distance "$SEMANTIC_MAX_DISTANCE"
+  --display-image-width "$DISPLAY_IMAGE_WIDTH"
+  --semantic-projection-interval "$SEMANTIC_PROJECTION_INTERVAL"
 )
 if [[ "${SCAN_VLM_ENABLE_THINKING:-0}" == "1" ]]; then
   launcher+=(--enable-thinking)
 fi
 if [[ "$DRIVE" != "0" ]]; then
   launcher+=(--drive)
+fi
+if [[ "$AUTO_SELECT" == "1" ]]; then
+  launcher+=(--auto-select)
 fi
 launcher_command=$(printf '%q ' "${launcher[@]}")
 setsid -f bash -c \
@@ -120,6 +134,10 @@ else
   printf 'VLM 像素节点已启动（候选点必须经 RViz 面板批准）\n'
 fi
 printf '模型后端: %s (%s, %s)\n' "$API_BACKEND" "$API_MODEL" "$API_URL"
+printf '自动选点: %s\n' "$AUTO_SELECT"
 printf '地图标记: /vlm_pixel_shadow\n'
 printf '像素标注图: /go2/front_camera/vlm_point_overlay\n'
+printf '物体检测数据: %s\n' "$DETECTION_URL"
+printf 'BEV 语义置信度阈值: %s\n' "$SEMANTIC_MIN_CONFIDENCE"
+printf '相机显示宽度: %s px\n' "$DISPLAY_IMAGE_WIDTH"
 printf '日志: %s/vlm_pixel_shadow.log\n' "$LOCAL_LOG_DIR"

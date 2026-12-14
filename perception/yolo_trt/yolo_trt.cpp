@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
   int frames = 0;
   double interval = 0.2;
   float confidence = kDefaultConfidence;
+  bool write_annotated_image = true;
 
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -396,6 +397,8 @@ int main(int argc, char** argv) {
       interval = std::stod(argv[++index]);
     } else if (argument == "--confidence" && index + 1 < argc) {
       confidence = std::stof(argv[++index]);
+    } else if (argument == "--no-image") {
+      write_annotated_image = false;
     } else {
       std::cerr << "Unknown argument: " << argument << '\n';
       return 2;
@@ -443,9 +446,11 @@ int main(int argc, char** argv) {
       const double postprocess_ms = ElapsedMs(postprocess_start);
       const double total_ms = ElapsedMs(start);
 
-      cv::Mat annotated = image.clone();
-      DrawDetections(&annotated, detections, class_names);
-      cv::imwrite(image_path, annotated);
+      if (write_annotated_image) {
+        cv::Mat annotated = image.clone();
+        DrawDetections(&annotated, detections, class_names);
+        cv::imwrite(image_path, annotated);
+      }
       WriteJson(json_path, detections, class_names, total_ms);
 
       std::cout << "frame=" << frame_index

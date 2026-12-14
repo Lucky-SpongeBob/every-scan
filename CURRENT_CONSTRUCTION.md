@@ -1,6 +1,6 @@
 # 当前施工：相机选点、贴墙判定与原地转向
 
-更新日期：2026-11-23
+更新日期：2026-12-14
 
 ## 当前目标
 
@@ -31,8 +31,12 @@ Go2 通过原生 Unitree Sport 接口原地转向；转完立即清除旧目标�
 
 ## 当前流程
 
-1. `start_scan_stack.sh` 启动 LIO、双 LiDAR、SCAN、前置相机和 RViz。
-2. `start_vlm_pixel_shadow.sh` 启动滚动点云视图与 VLM 落点节点。
+1. `start_scan_stack.sh` 启动 LIO、双 LiDAR、SCAN、前置相机、YOLO-World
+   检测器和 RViz。
+2. `start_vlm_pixel_shadow.sh` 启动滚动点云视图与 VLM 落点节点；VLM
+   节点轮询检测 JSON，只在显示副本上绘制物体类别、置信度和 RGB 检测框。
+   启动后默认不选点，操作员点击 RViz 的 `VLM 选点 / 重选` 后才发起
+   一次候选点查询。
 3. 第一段只发送带归一化坐标网格的前置相机图。相机可见地面时返回
    `point: x y`；贴墙、玻璃或没有可见地面时返回 `topdown`。
 4. 收到相机点时，程序复用原有反投影：
@@ -70,6 +74,15 @@ Go2 通过原生 Unitree Sport 接口原地转向；转完立即清除旧目标�
 - 已审批世界点历史与对应轨迹、转角历史可视化。
 - USB Wi-Fi、热点模式和远程 VLM 启动链路。
 - 相机选点、贴墙后俯视转角的独立提示词和实际请求图像记录。
+- Go2 机载 YOLO-World TensorRT 室内 18 类检测；RViz 前置相机显示物体框，
+  原始相机图不写入检测标注，避免干扰 VLM 对地面目标的推理。
+- 高置信度检测框的底部中心通过鱼眼畸变校正、TF、地面平面和 LiDAR 地面
+  支撑投影到机器人中心局部 BEV，绘制编号、类别和置信度，并将同一语义
+  实例列表写入 VLM 提示词。
+- 语义投影在独立线程中默认限制为 1 Hz，RViz 相机显示默认缩放到 960 像素
+  宽；VLM 查询仍使用原始高分辨率图像，避免显示链路阻塞模型输入。
+- YOLO-World 默认以 2.5 Hz 更新且不再写未使用的标注 JPEG；相机与 RViz
+  显示仍为 5 Hz，以降低 Orin CPU 占用而不牺牲画面刷新率。
 - Unitree Sport 原生原地转向，支持 100–300 Hz 指令和完整 360° 连续角度。
 - 调试脚本集中在 `debug/tools/`，按需截图和标定输出分别写入
   `debug/pointcloud_views/`、`debug/calibration/`，正式的启动和控制入口仍
@@ -90,7 +103,7 @@ Go2 通过原生 Unitree Sport 接口原地转向；转完立即清除旧目标�
 | `/vlm_pixel_shadow` | `visualization_msgs/MarkerArray` | 世界坐标目标、轨迹和状态标记 |
 | `/go2/front_camera/vlm_point_overlay` | `sensor_msgs/Image` | 相机落点叠加图 |
 | `/move_base_simple/goal` | `geometry_msgs/PoseStamped` | 审批后发送给 SCAN 的地图目标 |
-| `/go2/vlm_approval` | `std_msgs/String` | `approve`、`reselect`、`clear_memory` |
+| `/go2/vlm_approval` | `std_msgs/String` | `approve`、`reselect`（启动或重选一次）、`clear_memory` |
 
 ## 回归要求
 

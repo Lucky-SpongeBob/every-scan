@@ -153,24 +153,47 @@ with `SCAN_CAMERA_FPS=15` if needed. Disable the camera with
 disabled by default and can be enabled explicitly with their `SCAN_*_ENABLE`
 environment variables.
 
-## YOLO overlay
+## YOLO object detection
 
-The detector runs on Go2 and writes a small JSON file. The workstation polls
-that JSON and draws the boxes while decoding the existing camera stream, so no
-second video stream is sent over Wi-Fi. The annotated frames replace the
-`image_transport republish` decoder and still use
-`/go2/front_camera/image_raw`, which means the existing RViz `Front Camera`
-display needs no change. The combined overlay keeps the calibrated
-`1280x720` camera resolution by default so image pixels stay in the same
-coordinate system as `CameraInfo`, SegFormer masks, and camera projections.
-Set `SCAN_OVERLAY_WIDTH` only when a smaller display is explicitly desired.
+The YOLO-World detector runs on Go2 and writes a small JSON file containing
+each object class, confidence, and RGB pixel bounding box. The workstation
+polls that JSON without sending a second video stream over Wi-Fi. In the full
+stack, the VLM node draws these boxes onto
+`/go2/front_camera/vlm_point_overlay` while keeping the raw image passed to the
+multimodal model free of annotations. This preserves the existing VLM floor
+selection behavior and shows both detected objects and the approved floor
+target in the RViz `Front Camera`.
+
+Detections above `SCAN_SEMANTIC_MIN_CONFIDENCE` (default `0.55`) are projected
+from the bottom-center of each RGB box through the calibrated fisheye camera,
+world TF, estimated ground plane, and nearby LiDAR floor support. Their world
+positions are transformed into the robot-centred local BEV and drawn as
+numbered, class-labelled instances. The same labelled BEV image and a textual
+instance list are sent to the VLM, allowing it to reason about semantic
+objects such as `chair`, `door`, `desk`, and `trash can` together with road
+geometry. Projected instances are also published on
+`/vlm_pixel_shadow/semantic_objects` as JSON for diagnostics.
+The LiDAR/camera semantic projection runs in a background thread at 1 Hz by
+default (`SCAN_SEMANTIC_PROJECTION_INTERVAL=1.0`) so it cannot block new camera
+frames. RViz receives a 960-pixel-wide camera overlay by default
+(`SCAN_VLM_DISPLAY_WIDTH=960`), while VLM model queries continue to use the
+full-resolution camera frame.
+
+Object detection starts by default with the full stack. Disable it with
+`SCAN_YOLO_ENABLE=0`. The detection JSON remains available on Go2 at
+`http://127.0.0.1:8767/latest_detections.json` for other perception modules.
 
 For pixel-to-world validation, start the VLM shadow node with
 `./tools/start_vlm_pixel_shadow.sh`. The VLM makes one low-reasoning request,
 returns a normalized floor pixel, and the node locks that point in the world.
+Selection is manual by default: startup does not call the VLM. Click
+`VLM 选点 / 重选` in the RViz approval panel to request one selection. Set
+`SCAN_VLM_AUTO_SELECT=1` only when the previous automatic query loop is
+explicitly desired.
 The launcher now defaults to the multimodal
 `unsloth/Qwen3.5-27B-GGUF` llama.cpp server behind an SSH tunnel to
-`YiweiShuang@10.126.62.90:127.0.0.1:8001`. Set
+`YiweiShuang@10.126.62.90:127.0.0.1:8011`. The tunnel exposes it locally on
+port `8001` for the VLM node. Set
 `SCAN_VLM_API_BACKEND=remote` and provide `SCAN_VLM_API_URL`,
 `SCAN_VLM_MODEL`, plus `VLM_API_KEY` in the Go2 `~/.env` to use another
 OpenAI-compatible multimodal endpoint.
@@ -207,10 +230,11 @@ Start or stop the overlay without restarting LIO or SCAN:
 ./tools/stop_yolo_overlay.sh
 ```
 
-To start it together with the full stack:
+To start or stop the robot-side detector without restarting the camera stack:
 
 ```bash
-SCAN_YOLO_ENABLE=1 ./tools/start_scan_stack.sh --restart
+SCAN_YOLO_LOCAL_OVERLAY=0 ./tools/start_yolo_overlay.sh
+./tools/stop_yolo_overlay.sh
 ```
 
 Go2 defaults are `perception/yolo_trt/build/yolo_trt` with the fixed-vocabulary
@@ -220,11 +244,13 @@ script syncs `perception/yolo_world/classes.txt` to Go2 and passes it through
 `--names`, so the labels match the exported vocabulary. Detection JSON is
 exposed on port `8767`;
 port `8766` is already used by `live_robot_state.py`. The detector runs at
-5 Hz (`SCAN_YOLO_INTERVAL=0.2`), while annotated camera frames stay at the
-normal camera rate. On the current workstation the C++ overlay uses about 50%
-of one CPU core with RViz subscribed; the plain `image_transport` decoder uses
-about 27%, so the overlay adds roughly 8 percentage points. Camera output is
-set to 5 Hz to match the detector.
+2.5 Hz (`SCAN_YOLO_INTERVAL=0.4`) to reduce Orin CPU load. Camera frames and
+the RViz overlay remain at 5 Hz; semantic labels held between detector updates.
+The robot-side detector runs at roughly 2.5 Hz with end-to-end inference around
+40 ms, while camera display latency is dominated by the local ROS/RViz path.
+The detector does not write annotated JPEG files by default
+(`SCAN_YOLO_WRITE_IMAGE=0`); the workstation draws boxes from JSON, avoiding an
+extra 1280x720 image encode on Orin.
 
 Useful overrides are `SCAN_YOLO_ENGINE`, `SCAN_YOLO_NAMES`,
 `SCAN_YOLO_CLASSES_SOURCE`, `SCAN_YOLO_CONFIDENCE`, `SCAN_YOLO_INTERVAL`,

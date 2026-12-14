@@ -202,7 +202,8 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addWidget(subtask_progress_label_);
 
   status_label_ = new QLabel(
-    "等待 VLM 候选点。候选生成后不会自动运动。", this);
+    "点击“VLM 选点 / 重选”按钮开始。候选生成后不会自动运动。",
+    this);
   status_label_->setWordWrap(true);
   status_label_->setMinimumHeight(64);
   layout->addWidget(status_label_);
@@ -213,7 +214,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     "font-weight: bold; padding: 5px; }");
   approve_button_->setEnabled(false);
 
-  reselect_button_ = new QPushButton("让 VLM 重选", this);
+  reselect_button_ = new QPushButton("VLM 选点 / 重选", this);
   reselect_button_->setStyleSheet(
     "QPushButton { background-color: #b35c00; color: white; "
     "font-weight: bold; padding: 5px; }");
@@ -1309,7 +1310,8 @@ void VlmApprovalPanel::approveGoal()
 void VlmApprovalPanel::requestReselect()
 {
   publishCommand("reselect");
-  status_label_->setText("已请求重选，正在等待新的 VLM 候选点。");
+  status_label_->setText(
+    "已请求 VLM 选点，正在等待新的候选点。");
 }
 
 void VlmApprovalPanel::backupDistance()
@@ -2246,7 +2248,7 @@ void VlmApprovalPanel::refreshStatus()
             << " m）。\n";
   } else if (root.isMember("backup_complete")) {
     display << (root["backup_complete"].asBool()
-      ? "后退完成，正在重新选点。\n"
+      ? "后退完成，等待下一次 VLM 选点。\n"
       : "后退未完成。\n");
   }
   if (approval_required) {
@@ -2321,6 +2323,8 @@ void VlmApprovalPanel::refreshStatus()
       }
       display << "]";
     }
+  } else if (root.get("selection_waiting", false).asBool()) {
+    display << "等待点击“VLM 选点 / 重选”按钮。";
   } else if (root.get("reselecting", false).asBool()) {
     display << "已解除锁定，VLM 正在重新选点。";
   } else if (root.get("rotation_started", false).asBool()) {
@@ -2328,7 +2332,7 @@ void VlmApprovalPanel::refreshStatus()
             << std::abs(root.get("rotate_deg", 0.0).asFloat())
             << "°。";
   } else if (root.get("action", "").asString() == "rotate_done") {
-    display << "旋转完成，正在重新调用 VLM 选点。";
+    display << "旋转完成，等待下一次 VLM 选点。";
   } else if (!root.get("ok", true).asBool()) {
     display << "VLM 查询失败: "
             << root.get("error", "unknown error").asString();

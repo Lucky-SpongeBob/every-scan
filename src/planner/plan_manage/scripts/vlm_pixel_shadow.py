@@ -8,6 +8,7 @@ import math
 import os
 import threading
 import time
+from urllib.request import urlopen
 
 import cv2
 import numpy as np
@@ -76,6 +77,242 @@ def bgr_to_image_message(image, header):
     message.step = message.width * 3
     message.data = np.ascontiguousarray(image).tobytes()
     return message
+
+
+def resize_display_image(image, max_width):
+    if max_width <= 0 or image.shape[1] <= max_width:
+        return image
+    scale = max_width / float(image.shape[1])
+    return cv2.resize(
+        image,
+        (
+            max_width,
+            max(1, int(round(image.shape[0] * scale))),
+        ),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def parse_object_detections(payload):
+    detections = []
+    objects = payload.get("objects", [])
+    if not isinstance(objects, list):
+        return detections
+    for item in objects:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("class", "")).strip()
+        box = item.get("bbox")
+        if not label or not isinstance(box, list) or len(box) != 4:
+            continue
+        try:
+            x, y, width, height = (int(round(float(value))) for value in box)
+            confidence = float(item.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        detections.append(
+            {
+                "label": label,
+                "confidence": max(0.0, min(1.0, confidence)),
+                "bbox": (x, y, width, height),
+            }
+        )
+    return detections
+
+
+def draw_object_detections(image, detections):
+    height, width = image.shape[:2]
+    for detection in detections:
+        x, y, box_width, box_height = detection["bbox"]
+        x1 = max(0, min(width - 1, x))
+        y1 = max(0, min(height - 1, y))
+        x2 = max(0, min(width - 1, x + box_width))
+        y2 = max(0, min(height - 1, y + box_height))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        label = detection["label"]
+        color_index = sum(
+            (index + 1) * ord(character)
+            for index, character in enumerate(label)
+        ) % 6
+        color = (
+            (0, 210, 0),
+            (0, 165, 255),
+            (255, 100, 80),
+            (80, 100, 255),
+            (255, 210, 0),
+            (220, 80, 220),
+        )[color_index]
+        cv2.rectangle(image, (x1, y1), (x2, y2), color, 3, cv2.LINE_AA)
+        text = "%s %.2f" % (label, detection["confidence"])
+        scale = 0.62
+        thickness = 2
+        (text_width, text_height), baseline = cv2.getTextSize(
+            text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness
+        )
+        label_height = text_height + baseline + 8
+        label_top = y1 - label_height if y1 >= label_height else y1
+        label_bottom = min(height - 1, label_top + label_height)
+        label_left = max(0, min(x1, width - text_width - 10))
+        label_right = min(width - 1, label_left + text_width + 8)
+        cv2.rectangle(
+            image,
+            (label_left, label_top),
+            (label_right, label_bottom),
+            color,
+            cv2.FILLED,
+        )
+        cv2.putText(
+            image,
+            text,
+            (label_left + 4, min(height - 4, label_top + text_height + 3)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            (0, 0, 0),
+            thickness,
+            cv2.LINE_AA,
+        )
+    return image
+
+
+def world_target_to_bev(target, robot_origin, robot_yaw, range_m):
+    dx = float(target[0]) - float(robot_origin[0])
+    dy = float(target[1]) - float(robot_origin[1])
+    cos_yaw = math.cos(float(robot_yaw))
+    sin_yaw = math.sin(float(robot_yaw))
+    forward = dx * cos_yaw + dy * sin_yaw
+    left = -dx * sin_yaw + dy * cos_yaw
+    bev_x = 0.5 - left / float(range_m)
+    bev_y = 0.5 - forward / float(range_m)
+    return bev_x, bev_y, forward, left
+
+
+def draw_semantic_objects_on_bev(image, semantic_objects):
+    if not semantic_objects:
+        return image
+    height, width = image.shape[:2]
+    label_rows = []
+    for index, item in enumerate(semantic_objects):
+        bev_x = min(1.0, max(0.0, float(item["bev_x"])))
+        bev_y = min(1.0, max(0.0, float(item["bev_y"])))
+        u = int(round(bev_x * (width - 1)))
+        v = int(round(bev_y * (height - 1)))
+        label = str(item["label"])
+        color_index = sum(
+            (position + 1) * ord(character)
+            for position, character in enumerate(label)
+        ) % 6
+        color = (
+            (0, 210, 0),
+            (0, 165, 255),
+            (255, 100, 80),
+            (80, 100, 255),
+            (255, 210, 0),
+            (220, 80, 220),
+        )[color_index]
+        radius = max(7, int(round(width * 0.012)))
+        cv2.circle(image, (u, v), radius + 5, (20, 20, 20), 4, cv2.LINE_AA)
+        cv2.circle(image, (u, v), radius + 5, color, 2, cv2.LINE_AA)
+        cv2.circle(image, (u, v), radius, color, -1, cv2.LINE_AA)
+        cv2.putText(
+            image,
+            str(index + 1),
+            (u - 5, v + 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 0, 0),
+            1,
+            cv2.LINE_AA,
+        )
+        text = "%d %s %.2f" % (
+            index + 1,
+            label,
+            float(item["confidence"]),
+        )
+        label_rows.append((text, color, u, v))
+
+    row_height = 24
+    max_text_width = max(
+        cv2.getTextSize(
+            text, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1
+        )[0][0]
+        for text, _, _, _ in label_rows
+    )
+    panel_width = min(width - 12, max_text_width + 20)
+    panel_height = row_height * len(label_rows) + 38
+    panel_left = max(6, width - panel_width - 6)
+    panel_top = max(6, height - panel_height - 6)
+    overlay = image.copy()
+    cv2.rectangle(
+        overlay,
+        (panel_left, panel_top),
+        (width - 6, height - 6),
+        (18, 18, 18),
+        cv2.FILLED,
+    )
+    cv2.addWeighted(overlay, 0.84, image, 0.16, 0.0, image)
+    cv2.putText(
+        image,
+        "SEMANTIC INSTANCES",
+        (panel_left + 8, panel_top + 17),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    for row, (text, color, _, _) in enumerate(label_rows):
+        cv2.putText(
+            image,
+            text,
+            (panel_left + 8, panel_top + 37 + row * row_height),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+    return image
+
+
+class ObjectDetectionPoller:
+    def __init__(self, url, interval=0.2, stale_after=0.8):
+        self.url = url
+        self.interval = interval
+        self.stale_after = stale_after
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.detections = []
+        self.updated_at = 0.0
+        self.thread = threading.Thread(
+            target=self._run, name="object-detection-poller", daemon=True
+        )
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            try:
+                with urlopen(self.url, timeout=0.8) as response:
+                    payload = json.load(response)
+                detections = parse_object_detections(payload)
+                with self.lock:
+                    self.detections = detections
+                    self.updated_at = time.monotonic()
+            except Exception:
+                pass
+            self.stop_event.wait(self.interval)
+
+    def snapshot(self):
+        with self.lock:
+            if time.monotonic() - self.updated_at > self.stale_after:
+                return []
+            return list(self.detections)
+
+    def stop(self):
+        self.stop_event.set()
+        self.thread.join(timeout=1.0)
 
 
 def quaternion_matrix(quaternion):
@@ -379,6 +616,19 @@ class VlmPixelShadow(Node):
         super().__init__("vlm_pixel_shadow")
         self.args = args
         self.lock = threading.Lock()
+        self.detection_poller = (
+            ObjectDetectionPoller(
+                args.detections_url,
+                interval=args.detection_poll_interval,
+                stale_after=args.detection_stale_after,
+            )
+            if args.detections_url
+            else None
+        )
+        self.semantic_objects = []
+        self.semantic_objects_updated_at = 0.0
+        self.semantic_projection_busy = False
+        self.last_semantic_projection_at = 0.0
         self.latest_image = None
         self.latest_image_header = None
         self.latest_bev_image = None
@@ -396,6 +646,7 @@ class VlmPixelShadow(Node):
         self.last_odom_monotonic = 0.0
         self.busy = False
         self.last_query_at = 0.0
+        self.selection_requested = False
         self.locked_result = None
         self.goal_published = False
         self.pending_rotation = None
@@ -493,6 +744,11 @@ class VlmPixelShadow(Node):
         self.image_pub = self.create_publisher(
             Image, args.image_output_topic, image_qos
         )
+        self.semantic_objects_pub = self.create_publisher(
+            String,
+            args.semantic_objects_topic,
+            status_qos,
+        )
         self.bev_target_image_pub = self.create_publisher(
             Image,
             "/vlm_pixel_shadow/bev_target_image",
@@ -533,6 +789,326 @@ class VlmPixelShadow(Node):
             "VLM pixel shadow ready; one-shot drive=%s"
             % args.drive
         )
+        if not args.auto_select:
+            self.publish_selection_waiting()
+        if self.detection_poller is not None:
+            self.get_logger().info(
+                "Object detections: %s (stale %.1fs)"
+                % (args.detections_url, args.detection_stale_after)
+            )
+
+    def publish_selection_waiting(self):
+        self.status_pub.publish(
+            String(
+                data=json.dumps(
+                    {
+                        "ok": True,
+                        "walkable": False,
+                        "goal_publishing": False,
+                        "selection_waiting": True,
+                        "approval_required": False,
+                        "message": "等待点击 VLM 选点 / 重选按钮",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        )
+
+    def destroy_node(self):
+        if self.detection_poller is not None:
+            self.detection_poller.stop()
+            self.detection_poller = None
+        return super().destroy_node()
+
+    def add_object_detections(self, image):
+        if self.detection_poller is None:
+            return image
+        detections = self.detection_poller.snapshot()
+        if detections:
+            draw_object_detections(image, detections)
+        return image
+
+    def semantic_prompt_block(self, semantic_objects):
+        if not semantic_objects:
+            return (
+                "\n当前没有超过置信度阈值的 BEV 语义实例；仍需以道路"
+                "结构、障碍和前方相机画面为准。\n"
+            )
+        lines = [
+            "- %s: confidence %.2f, BEV normalized (%.3f, %.3f), "
+            "forward %.2f m, left %.2f m"
+            % (
+                item["label"],
+                item["confidence"],
+                item["bev_x"],
+                item["bev_y"],
+                item["forward_m"],
+                item["left_m"],
+            )
+            for item in semantic_objects
+        ]
+        return (
+            "\n高置信度 BEV 语义实例（对应图中彩色编号圆点和文字）：\n%s\n"
+            "这些标签是检测实例的类别与估计位置，可用于理解门、桌椅、"
+            "垃圾桶、人员等对象；它们不是候选道路点。选路或判断任务"
+            "完成时应避开物体占据区域，并结合前方相机确认实例细节。\n"
+            % "\n".join(lines)
+        )
+
+    def project_detection_to_world(
+        self,
+        detection,
+        header,
+        camera_info,
+        image_shape,
+        ground_plane=None,
+    ):
+        image_height, image_width = image_shape[:2]
+        x, y, box_width, box_height = detection["bbox"]
+        u = min(image_width - 1, max(0, int(round(x + box_width * 0.5))))
+        inset = max(2, int(round(box_height * 0.04)))
+        v = min(
+            image_height - 1,
+            max(0, int(round(y + box_height - inset))),
+        )
+        camera_matrix = np.asarray(
+            camera_info.k, dtype=np.float64
+        ).reshape(3, 3)
+        distortion = np.asarray(
+            camera_info.d, dtype=np.float64
+        ).reshape(-1, 1)
+        normalized = cv2.fisheye.undistortPoints(
+            np.asarray([[[float(u), float(v)]]], dtype=np.float64),
+            camera_matrix,
+            distortion,
+        ).reshape(2)
+        ray_camera = np.array(
+            [normalized[0], normalized[1], 1.0], dtype=np.float64
+        )
+        ray_camera /= np.linalg.norm(ray_camera)
+        camera_frame = header.frame_id or camera_info.header.frame_id
+        query_time = Time.from_msg(header.stamp)
+        transform, _ = self.lookup_transform(camera_frame, query_time)
+        rotation = quaternion_matrix(transform.transform.rotation)
+        origin = np.array(
+            [
+                transform.transform.translation.x,
+                transform.transform.translation.y,
+                transform.transform.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        ray_world = rotation @ ray_camera
+        ray_world /= np.linalg.norm(ray_world)
+        if ground_plane is None:
+            ground_plane = self.ground_plane()
+        ground_normal, ground_offset, _ = ground_plane
+        denominator = float(np.dot(ground_normal, ray_world))
+        if denominator >= -1e-5:
+            raise RuntimeError("detection ray does not hit the ground")
+        ray_length = -(
+            float(np.dot(ground_normal, origin)) + ground_offset
+        ) / denominator
+        if (
+            ray_length < self.args.min_target_range
+            or ray_length > self.args.semantic_object_max_distance
+        ):
+            raise RuntimeError(
+                "detection ground intersection outside semantic range"
+            )
+        ground_intersection = origin + ray_length * ray_world
+        if self.args.semantic_object_lidar_support:
+            try:
+                target, target_debug = self.lidar_target_for_ray(
+                    origin,
+                    ray_world,
+                    ground_normal,
+                    ground_offset,
+                    ground_intersection,
+                    camera_frame,
+                    query_time,
+                    camera_info,
+                    np.asarray([u, v], dtype=np.float64),
+                )
+                target_source = target_debug["source"]
+            except Exception:
+                target = ground_intersection
+                target_source = "ground_plane"
+        else:
+            target = ground_intersection
+            target_source = "ground_plane"
+        distance_transform, _ = self.lookup_transform(
+            self.args.distance_frame, query_time
+        )
+        robot_origin = np.array(
+            [
+                distance_transform.transform.translation.x,
+                distance_transform.transform.translation.y,
+                distance_transform.transform.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        robot_yaw = yaw_from_quaternion(
+            distance_transform.transform.rotation
+        )
+        bev_x, bev_y, forward, left = world_target_to_bev(
+            target,
+            robot_origin,
+            robot_yaw,
+            self.args.bev_range_m,
+        )
+        distance = math.hypot(forward, left)
+        if distance > self.args.semantic_object_max_distance:
+            raise RuntimeError("semantic object is outside the local BEV")
+        if not (0.0 <= bev_x <= 1.0 and 0.0 <= bev_y <= 1.0):
+            raise RuntimeError("semantic object falls outside the BEV image")
+        return {
+            "label": detection["label"],
+            "confidence": round(float(detection["confidence"]), 3),
+            "bbox": [int(value) for value in detection["bbox"]],
+            "pixel": [u, v],
+            "target_xyz": [
+                round(float(value), 4) for value in target
+            ],
+            "bev_x": round(bev_x, 5),
+            "bev_y": round(bev_y, 5),
+            "forward_m": round(forward, 3),
+            "left_m": round(left, 3),
+            "distance_m": round(distance, 3),
+            "target_source": target_source,
+        }
+
+    def maybe_refresh_semantic_objects(
+        self, header, image_shape, camera_info
+    ):
+        if self.detection_poller is None or camera_info is None:
+            return
+        now = time.monotonic()
+        with self.lock:
+            if (
+                self.semantic_projection_busy
+                or now - self.last_semantic_projection_at
+                < self.args.semantic_projection_interval
+            ):
+                return
+            self.semantic_projection_busy = True
+            self.last_semantic_projection_at = now
+        threading.Thread(
+            target=self.semantic_projection_worker,
+            args=(header, image_shape, camera_info),
+            name="bev-semantic-projection",
+            daemon=True,
+        ).start()
+
+    def semantic_projection_worker(
+        self, header, image_shape, camera_info
+    ):
+        try:
+            self.refresh_semantic_objects(
+                header,
+                image_shape,
+                camera_info,
+            )
+        except Exception as exc:
+            self.get_logger().warning(
+                "BEV semantic projection failed: %s" % exc
+            )
+        finally:
+            with self.lock:
+                self.semantic_projection_busy = False
+
+    def refresh_semantic_objects(self, header, image_shape, camera_info):
+        detections = [
+            item
+            for item in self.detection_poller.snapshot()
+            if item["confidence"]
+            >= self.args.semantic_object_min_confidence
+        ]
+        detections.sort(
+            key=lambda item: float(item["confidence"]), reverse=True
+        )
+        try:
+            ground_plane = self.ground_plane()
+        except Exception:
+            ground_plane = None
+        candidates = []
+        for detection in detections:
+            try:
+                item = self.project_detection_to_world(
+                    detection,
+                    header,
+                    camera_info,
+                    image_shape,
+                    ground_plane,
+                )
+            except Exception:
+                continue
+            duplicate = False
+            for existing in candidates:
+                if (
+                    existing["label"] == item["label"]
+                    and math.hypot(
+                        existing["forward_m"] - item["forward_m"],
+                        existing["left_m"] - item["left_m"],
+                    )
+                    < self.args.semantic_object_merge_distance
+                ):
+                    duplicate = True
+                    break
+            if not duplicate:
+                candidates.append(item)
+            if len(candidates) >= self.args.semantic_object_max_instances:
+                break
+        now = time.monotonic()
+        signature = tuple(
+            (
+                item["label"],
+                item["confidence"],
+                item["bev_x"],
+                item["bev_y"],
+            )
+            for item in candidates
+        )
+        with self.lock:
+            previous = tuple(
+                (
+                    item["label"],
+                    item["confidence"],
+                    item["bev_x"],
+                    item["bev_y"],
+                )
+                for item in self.semantic_objects
+            )
+            if (
+                not candidates
+                and self.semantic_objects
+                and now - self.semantic_objects_updated_at
+                <= self.args.semantic_object_hold_after
+            ):
+                candidates = [
+                    dict(item) for item in self.semantic_objects
+                ]
+            else:
+                self.semantic_objects = candidates
+                if candidates or previous:
+                    self.semantic_objects_updated_at = now
+        if signature != previous:
+            self.semantic_objects_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            "stamp": format_stamp(header.stamp),
+                            "min_confidence": self.args.semantic_object_min_confidence,
+                            "objects": candidates,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            self.get_logger().info(
+                "High-confidence BEV semantics updated: %d object(s)"
+                % len(candidates)
+            )
 
     def image_callback(self, message):
         try:
@@ -545,6 +1121,11 @@ class VlmPixelShadow(Node):
             self.latest_image_header = message.header
             locked_result = self.locked_result
             camera_info = self.latest_camera_info
+        self.maybe_refresh_semantic_objects(
+            message.header,
+            image.shape,
+            camera_info,
+        )
         if locked_result is not None and camera_info is not None:
             try:
                 locked_result = self.reproject_locked_result(
@@ -563,7 +1144,15 @@ class VlmPixelShadow(Node):
                 locked_result, image, message.header, republish=True
             )
         else:
-            self.image_pub.publish(bgr_to_image_message(image, message.header))
+            self.image_pub.publish(
+                bgr_to_image_message(
+                    resize_display_image(
+                        self.add_object_detections(image),
+                        self.args.display_image_width,
+                    ),
+                    message.header,
+                )
+            )
 
     def camera_info_callback(self, message):
         with self.lock:
@@ -590,7 +1179,17 @@ class VlmPixelShadow(Node):
                 if self.bev_display_target is None
                 else dict(self.bev_display_target)
             )
-        annotated = annotate_bev_target(image, target)
+            semantic_objects = [
+                dict(item)
+                for item in self.semantic_objects
+                if time.monotonic() - self.semantic_objects_updated_at
+                <= self.args.semantic_object_hold_after
+            ]
+        annotated = draw_semantic_objects_on_bev(
+            image,
+            semantic_objects,
+        )
+        annotated = annotate_bev_target(annotated, target)
         self.bev_target_image_pub.publish(
             bgr_to_image_message(annotated, message.header)
         )
@@ -1466,6 +2065,7 @@ class VlmPixelShadow(Node):
                 )
             )
             self.last_query_at = 0.0
+            self.selection_requested = True
         self.publish_auto_status(force=True)
         self.get_logger().info(
             "Auto cycle %d: requesting a new VLM target "
@@ -1754,6 +2354,11 @@ class VlmPixelShadow(Node):
                 else self.latest_bev_image.copy()
             )
             bev_header = self.latest_bev_header
+            semantic_objects = [
+                dict(item) for item in self.semantic_objects
+                if time.monotonic() - self.semantic_objects_updated_at
+                <= self.args.semantic_object_hold_after
+            ]
             instruction = self.navigation_instruction
             subtask_start_pose = self.subtask_start_pose
             latest_odom = self.latest_odom
@@ -1814,6 +2419,10 @@ class VlmPixelShadow(Node):
             header.stamp,
             0.0,
         )
+        annotated_bev = draw_semantic_objects_on_bev(
+            bev_image,
+            semantic_objects,
+        )
         query_images = [
             {
                 "label": (
@@ -1830,7 +2439,8 @@ class VlmPixelShadow(Node):
                     "IMAGE 2 BEV timestamp=%s age=%.2fs "
                     "robot-centered top-down; teal=walkable road; "
                     "yellow=road boundary; dark red=obstacle; "
-                    "magenta=robot position and heading"
+                    "magenta=robot position and heading; colored "
+                    "numbered labels=high-confidence semantic instances"
                 )
                 % (
                     format_stamp(bev_header.stamp),
@@ -1844,7 +2454,7 @@ class VlmPixelShadow(Node):
                     ),
                 ),
                 "jpeg": self._encode_vlm_image(
-                    bev_image, self.args.bev_image_width
+                    annotated_bev, self.args.bev_image_width
                 ),
             },
         ]
@@ -1866,9 +2476,9 @@ class VlmPixelShadow(Node):
             "若 front_too_close=true，不应判定为安全停靠完成。"
             "判定分工：涉及路口、拐角、走廊尽头、分叉或道路转向时，"
             "必须主要依据 BEV 的青绿色道路结构和黄色边界几何形状判断；"
-            "涉及饮水机、门、桌椅、人员等具体物体时，必须依据 "
-            "CURRENT_FRONT，只有物体清晰可见且已经接近到合适位置才能"
-            "判定完成，不能仅凭 BEV 猜测物体存在。"
+            "涉及饮水机、门、桌椅、人员等具体物体时，主要依据 "
+            "CURRENT_FRONT；BEV 中彩色编号语义实例可作为类别和相对"
+            "位置的辅助证据，但只有物体已接近到合适位置才能判定完成。"
             "当完成条件包含“接近墙壁、走到尽头、在墙前停下”时，"
             "若 front_wall_near=true、front_too_close=false 且机器人已"
             "停稳，应判定为已完成，可结合 BEV 的断头或端点结构确认；"
@@ -1898,7 +2508,7 @@ class VlmPixelShadow(Node):
                 self.args.front_min_safe_distance,
                 self.args.front_wall_stop_distance,
             )
-        )
+        ) + self.semantic_prompt_block(semantic_objects)
         decision = query_json(
             self.args,
             prompt,
@@ -2105,6 +2715,11 @@ class VlmPixelShadow(Node):
                 else self.latest_bev_image.copy()
             )
             bev_header = self.latest_bev_header
+            semantic_objects = [
+                dict(item) for item in self.semantic_objects
+                if time.monotonic() - self.semantic_objects_updated_at
+                <= self.args.semantic_object_hold_after
+            ]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
         if bev_image is None or bev_header is None:
@@ -2134,6 +2749,10 @@ class VlmPixelShadow(Node):
             header.stamp,
             0.0,
         )
+        annotated_bev = draw_semantic_objects_on_bev(
+            bev_image,
+            semantic_objects,
+        )
         query_images = [
             {
                 "label": (
@@ -2150,7 +2769,8 @@ class VlmPixelShadow(Node):
                     "IMAGE 2 BEV timestamp=%s age=%.2fs "
                     "robot-centered top-down; teal=walkable road; "
                     "yellow=road boundary; dark red=obstacle; "
-                    "magenta=robot position and heading"
+                    "magenta=robot position and heading; colored "
+                    "numbered labels=high-confidence semantic instances"
                 )
                 % (
                     format_stamp(bev_header.stamp),
@@ -2164,7 +2784,7 @@ class VlmPixelShadow(Node):
                     ),
                 ),
                 "jpeg": self._encode_vlm_image(
-                    bev_image, self.args.bev_image_width
+                    annotated_bev, self.args.bev_image_width
                 ),
             },
         ]
@@ -2185,7 +2805,7 @@ class VlmPixelShadow(Node):
             '{"subtasks":[{"id":1,"task":"子任务描述",'
             '"success":"完成条件"}]}'
             % instruction[:240]
-        )
+        ) + self.semantic_prompt_block(semantic_objects)
         started = time.monotonic()
         decision = query_json(
             self.args,
@@ -2233,6 +2853,11 @@ class VlmPixelShadow(Node):
 
     def maybe_query(self):
         with self.lock:
+            if (
+                not self.args.auto_select
+                and not self.selection_requested
+            ):
+                return
             if self.decomposition_busy:
                 return
             if self.mission_completed and not self.auto_active:
@@ -2267,6 +2892,7 @@ class VlmPixelShadow(Node):
             camera_info = self.latest_camera_info
             self.busy = True
             self.last_query_at = now
+            self.selection_requested = False
         threading.Thread(
             target=self.query_worker,
             args=(image, header, camera_info),
@@ -2607,6 +3233,9 @@ class VlmPixelShadow(Node):
             return
         if command == "reselect":
             had_candidate = self.clear_selection_state()
+            with self.lock:
+                self.selection_requested = True
+                self.last_query_at = 0.0
             self.status_pub.publish(
                 String(
                     data=json.dumps(
@@ -2805,6 +3434,11 @@ class VlmPixelShadow(Node):
             last_subtask_result = self.last_subtask_result
             selection_mode = self.selection_mode
             latest_odom = self.latest_odom
+            semantic_objects = [
+                dict(item) for item in self.semantic_objects
+                if time.monotonic() - self.semantic_objects_updated_at
+                <= self.args.semantic_object_hold_after
+            ]
         if bev_image is not None and bev_header is not None:
             bev_age = max(
                 0.0,
@@ -2840,6 +3474,10 @@ class VlmPixelShadow(Node):
                     % len(bev_candidates)
                 )
             annotated_bev = annotate_bev_for_vlm(bev_image)
+            annotated_bev = draw_semantic_objects_on_bev(
+                annotated_bev,
+                semantic_objects,
+            )
             if bev_candidates:
                 annotated_bev = annotate_bev_candidates(
                     annotated_bev,
@@ -2862,7 +3500,9 @@ class VlmPixelShadow(Node):
                         "cyan numbered circles=valid candidate targets; "
                         "teal fill=walkable road; yellow outline=road "
                         "boundary; dark red=obstacle; magenta "
-                        "arrow+dot=robot position and heading"
+                        "arrow+dot=robot position and heading; colored "
+                        "numbered circles and text labels=high-confidence "
+                        "YOLO semantic object instances"
                     )
                     % (
                         format_stamp(bev_header.stamp),
@@ -2899,6 +3539,7 @@ class VlmPixelShadow(Node):
             if 0 <= subtask_index < len(instruction_tasks)
             else None
         )
+        semantic_block = self.semantic_prompt_block(semantic_objects)
         subtask_active = current_subtask is not None
         if subtask_active:
             instruction_block = (
@@ -2999,7 +3640,7 @@ class VlmPixelShadow(Node):
             "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
             "图2 BEV 是机械狗周围道路结构的俯视图。\n"
             % "\n".join(frame_lines)
-        ) + instruction_block + selection_rule + (
+        ) + instruction_block + semantic_block + selection_rule + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
             "如果没有任何可靠候选点，不要猜测坐标。若 BEV 显示青绿色道路在"
             "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
@@ -3029,7 +3670,9 @@ class VlmPixelShadow(Node):
             "\nBEV图含义：图像以机械狗为中心，上方为前进方向；青绿色填充"
             "区域是可通行道路，亮黄色粗线是道路边界，暗红色区域是障碍物或"
             "不可通行区域，洋红色圆点表示机械狗当前位置，洋红色箭头表示其"
-            "朝向。黄色边界以外、暗红色区域和深色背景都不是可通行道路。"
+            "朝向。彩色编号圆点及文字标签是已投影的高置信度语义物体实例，"
+            "应结合类别避开相应物体。黄色边界以外、暗红色区域和深色背景"
+            "都不是可通行道路。"
             + output_note
         )
         self.get_logger().info(
@@ -3959,7 +4602,7 @@ class VlmPixelShadow(Node):
         if not result.get("ok"):
             return
 
-        annotated = image.copy()
+        annotated = self.add_object_detections(image.copy())
         if result.get("pixel"):
             u, v = result["pixel"]
             orange = (0, 165, 255)
@@ -4100,7 +4743,15 @@ class VlmPixelShadow(Node):
                 2,
                 cv2.LINE_AA,
             )
-        self.image_pub.publish(bgr_to_image_message(annotated, header))
+        self.image_pub.publish(
+            bgr_to_image_message(
+                resize_display_image(
+                    annotated,
+                    self.args.display_image_width,
+                ),
+                header,
+            )
+        )
 
         markers = MarkerArray()
         clear = Marker()
@@ -4395,6 +5046,58 @@ def main():
         "--image-output-topic", default="/go2/front_camera/vlm_point_overlay"
     )
     parser.add_argument(
+        "--display-image-width",
+        type=int,
+        default=960,
+        help="maximum width of the RViz camera overlay; 0 keeps native size",
+    )
+    parser.add_argument(
+        "--detections-url",
+        default=os.environ.get("SCAN_YOLO_URL", ""),
+        help="optional YOLO detection JSON URL used only for display overlays",
+    )
+    parser.add_argument("--detection-poll-interval", type=float, default=0.2)
+    parser.add_argument("--detection-stale-after", type=float, default=0.8)
+    parser.add_argument(
+        "--semantic-objects-topic",
+        default="/vlm_pixel_shadow/semantic_objects",
+    )
+    parser.add_argument(
+        "--semantic-object-min-confidence",
+        type=float,
+        default=0.55,
+    )
+    parser.add_argument(
+        "--semantic-object-max-distance",
+        type=float,
+        default=5.0,
+    )
+    parser.add_argument(
+        "--semantic-object-max-instances",
+        type=int,
+        default=8,
+    )
+    parser.add_argument(
+        "--semantic-object-merge-distance",
+        type=float,
+        default=0.35,
+    )
+    parser.add_argument(
+        "--semantic-object-hold-after",
+        type=float,
+        default=1.5,
+    )
+    parser.add_argument(
+        "--semantic-projection-interval",
+        type=float,
+        default=0.5,
+    )
+    parser.add_argument(
+        "--semantic-object-lidar-support",
+        action="store_true",
+        help="refine each semantic footprint with nearby LiDAR points",
+    )
+    parser.add_argument(
         "--status-topic", default="/vlm_pixel_shadow/status"
     )
     parser.add_argument("--frame-id", default="world")
@@ -4441,6 +5144,11 @@ def main():
         "--drive",
         action="store_true",
         help="publish one goal only after RViz approval of the locked target",
+    )
+    parser.add_argument(
+        "--auto-select",
+        action="store_true",
+        help="query VLM automatically instead of waiting for the RViz button",
     )
     parser.add_argument(
         "--goal-topic", default="/move_base_simple/goal"
@@ -4490,6 +5198,15 @@ def main():
         or args.bev_range_m <= 0.1
         or args.vlm_jpeg_quality < 1
         or args.vlm_jpeg_quality > 100
+        or args.detection_poll_interval <= 0.0
+        or args.detection_stale_after <= 0.0
+        or args.display_image_width < 0
+        or not 0.0 <= args.semantic_object_min_confidence <= 1.0
+        or args.semantic_object_max_distance <= 0.0
+        or args.semantic_object_max_instances <= 0
+        or args.semantic_object_merge_distance < 0.0
+        or args.semantic_object_hold_after <= 0.0
+        or args.semantic_projection_interval <= 0.0
         or args.max_range <= 0.1
         or args.max_target_distance <= args.min_target_range
         or args.min_target_range < 0.1

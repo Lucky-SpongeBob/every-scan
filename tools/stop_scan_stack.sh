@@ -103,7 +103,7 @@ stop_local_pgids "BEV map" 'bev_map_node\.py'
 printf '停止工作站 VLM 节点...\n'
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
 stop_local_pgids "llama.cpp SSH tunnel" \
-  'ssh .* -L 8001:127\.0\.0\.1:8001 (AnyaCoder|YiweiShuang)@10\.126\.62\.90'
+  'ssh .* -L 8001:127\.0\.0\.1:[0-9]+ (AnyaCoder|YiweiShuang)@10\.126\.62\.90'
 
 if [[ "$KEEP_VISUAL_JEV" == "1" ]]; then
   printf '保留 A4000 Visual Jev 服务。\n'

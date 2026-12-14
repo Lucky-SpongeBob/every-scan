@@ -22,10 +22,12 @@ YOLO_CLASSES_SOURCE=${SCAN_YOLO_CLASSES_SOURCE:-$LOCAL_WS/perception/yolo_world/
 YOLO_BINARY=${SCAN_YOLO_BINARY:-$REMOTE_ROOT/perception/yolo_trt/build/yolo_trt}
 YOLO_IMAGE=${SCAN_YOLO_IMAGE:-$REMOTE_ROOT/perception/data/latest_detected.jpg}
 YOLO_JSON=${SCAN_YOLO_JSON:-$REMOTE_ROOT/perception/data/latest_detections.json}
-YOLO_INTERVAL=${SCAN_YOLO_INTERVAL:-0.2}
+YOLO_INTERVAL=${SCAN_YOLO_INTERVAL:-0.4}
 YOLO_CONFIDENCE=${SCAN_YOLO_CONFIDENCE:-0.25}
+YOLO_WRITE_IMAGE=${SCAN_YOLO_WRITE_IMAGE:-0}
 DETECTION_STALE=${SCAN_YOLO_STALE:-0.8}
 OVERLAY_WIDTH=${SCAN_OVERLAY_WIDTH:-0}
+LOCAL_OVERLAY_ENABLE=${SCAN_YOLO_LOCAL_OVERLAY:-1}
 
 die() {
   printf '错误: %s\n' "$*" >&2
@@ -33,6 +35,16 @@ die() {
 }
 
 front_camera_defaults || die "SCAN_CAMERA_ENABLE 只能是 1/0: $CAMERA_ENABLE"
+case "$LOCAL_OVERLAY_ENABLE" in
+  1|true|on) LOCAL_OVERLAY_ENABLED=1 ;;
+  0|false|off) LOCAL_OVERLAY_ENABLED=0 ;;
+  *) die "SCAN_YOLO_LOCAL_OVERLAY 只能是 1/0: $LOCAL_OVERLAY_ENABLE" ;;
+esac
+case "$YOLO_WRITE_IMAGE" in
+  1|true|on) YOLO_IMAGE_ARG="" ;;
+  0|false|off) YOLO_IMAGE_ARG="--no-image" ;;
+  *) die "SCAN_YOLO_WRITE_IMAGE 只能是 1/0: $YOLO_WRITE_IMAGE" ;;
+esac
 
 command -v ssh >/dev/null 2>&1 || die "找不到 ssh"
 ssh -o ConnectTimeout=5 "$GO2_HOST" true || die "无法 SSH 连接 $GO2_HOST"
@@ -66,7 +78,7 @@ unlink $(printf '%q' "$YOLO_JSON") 2>/dev/null || true
 pkill -TERM -f '[y]olo_trt' 2>/dev/null || true
 sleep 0.5
 pkill -KILL -f '[y]olo_trt' 2>/dev/null || true
-setsid -f bash -c $(printf '%q' "cd $(printf '%q' "$REMOTE_ROOT/perception/yolo_trt") && exec $(printf '%q' "$YOLO_BINARY") --engine $(printf '%q' "$YOLO_ENGINE") --names $(printf '%q' "$YOLO_NAMES") --url $(printf '%q' "http://127.0.0.1:8765/frame.jpg") --image $(printf '%q' "$YOLO_IMAGE") --json $(printf '%q' "$YOLO_JSON") --frames 0 --interval $(printf '%q' "$YOLO_INTERVAL") --confidence $(printf '%q' "$YOLO_CONFIDENCE")") \
+setsid -f bash -c $(printf '%q' "cd $(printf '%q' "$REMOTE_ROOT/perception/yolo_trt") && exec $(printf '%q' "$YOLO_BINARY") --engine $(printf '%q' "$YOLO_ENGINE") --names $(printf '%q' "$YOLO_NAMES") --url $(printf '%q' "http://127.0.0.1:8765/frame.jpg") --image $(printf '%q' "$YOLO_IMAGE") --json $(printf '%q' "$YOLO_JSON") --frames 0 --interval $(printf '%q' "$YOLO_INTERVAL") --confidence $(printf '%q' "$YOLO_CONFIDENCE") $YOLO_IMAGE_ARG") \
   >$(printf '%q' "$REMOTE_LOG_DIR/yolo.log") 2>&1 </dev/null
 printf 'started YOLO-World\n'
 
@@ -90,6 +102,13 @@ until curl -fsS --max-time 1 "$DETECTION_URL" 2>/dev/null | grep -Fq '"objects"'
   sleep 0.5
 done
 printf '检测 JSON 已就绪: %s\n' "$DETECTION_URL"
+
+if (( LOCAL_OVERLAY_ENABLED == 0 )); then
+  printf 'YOLO 检测服务已启动；物体框由 VLM 叠加到 %s\n' \
+    "/go2/front_camera/vlm_point_overlay"
+  printf '远端日志: %s/yolo.log\n' "$REMOTE_LOG_DIR"
+  exit 0
+fi
 
 stop_local_pgids "Camera decoder" 'image_transport republish|image_transport/republish' quiet
 stop_local_pgids "YOLO overlay" 'yolo_overlay_node( |$)' quiet

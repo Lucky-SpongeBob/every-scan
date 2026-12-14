@@ -21,7 +21,7 @@ CLICKED_WAYPOINTS_ENABLE=${SCAN_CLICKED_WAYPOINTS_ENABLE:-auto}
 CLICKED_WAYPOINTS_FILE=${SCAN_CLICKED_WAYPOINTS_FILE:-$LOCAL_WS/maps/clicked_waypoints.yaml}
 CLICKED_WAYPOINTS_Z=${SCAN_CLICKED_WAYPOINTS_Z:-0.4}
 CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
-YOLO_ENABLE=${SCAN_YOLO_ENABLE:-0}
+YOLO_ENABLE=${SCAN_YOLO_ENABLE:-1}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
 VISUAL_JEV_ENABLE=${SCAN_VISUAL_JEV_ENABLE:-1}
@@ -427,7 +427,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_CAMERA_ENABLE=1                 1/0，默认把 Go2 前置相机接入 RViz
   SCAN_CAMERA_URL=...                  默认 http://$GO2_WIFI_HOST:8765/frame.jpg
   SCAN_CAMERA_FPS=5                    相机显示帧率，约 94 KB/帧
-  SCAN_YOLO_ENABLE=0                   1/0，是否叠加 Go2 YOLO 检测框
+  SCAN_YOLO_ENABLE=1                   1/0，是否叠加 Go2 YOLO 检测框
   SCAN_OVERLAY_WIDTH=0                 组合画面输出宽度；0 表示保持 1280x720
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
@@ -566,7 +566,7 @@ if (( CAMERA_ENABLED == 1 )); then
 fi
 if (( YOLO_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
-    "$SCRIPT_DIR/start_yolo_overlay.sh"
+    SCAN_YOLO_LOCAL_OVERLAY=0 "$SCRIPT_DIR/start_yolo_overlay.sh"
   else
     printf '警告: SCAN_YOLO_ENABLE=1 但 SCAN_CAMERA_ENABLE=0，跳过 YOLO\n' >&2
   fi
