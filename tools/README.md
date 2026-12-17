@@ -149,6 +149,16 @@ A*/B-spline trajectory for each intermediate waypoint.
 The RViz panel option `按前沿航点拆分执行` is enabled by default. Clear it to
 send only the final BEV goal directly to SCAN-Planner.
 
+An HSGM-style global semantic-geometric BEV is generated from
+`/bev_map/global_image` and `/bev_map/global_meta`. It is published on
+`/bev_map/hsgm_image` with JSON metadata on `/bev_map/hsgm_meta`. The map uses
+light gray for traversable space, black for obstacles, hatched white for
+unknown space, colored numbered diamonds for accumulated semantic objects,
+numbered cyan circles for reachable candidate waypoints, and a blue arrow for
+the robot pose. The VLM uses this view as its primary BEV input when available.
+The BEV Viewer opens in this mode by default; press `M` to cycle through
+HSGM, global, and local views.
+
 The workstation pulls the Go2 front camera directly from
 `http://192.168.77.18:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
 the robot or passing camera frames through the state bridge. A separate

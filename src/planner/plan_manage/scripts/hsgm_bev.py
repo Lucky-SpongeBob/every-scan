@@ -1,0 +1,738 @@
+"""HSGM-style semantic-geometric global BEV rendering for the VLM."""
+
+import math
+
+import cv2
+import numpy as np
+
+
+HSGM_BACKGROUND_BGR = (247, 247, 245)
+HSGM_UNKNOWN_BGR = (236, 236, 232)
+HSGM_WALKABLE_BGR = (194, 198, 202)
+HSGM_OBSTACLE_BGR = (26, 26, 30)
+HSGM_GRID_BGR = (208, 208, 204)
+HSGM_CANDIDATE_BGR = (255, 225, 30)
+HSGM_ROBOT_BGR = (255, 120, 0)
+HSGM_TARGET_BGR = (0, 220, 255)
+HSGM_SEMANTIC_COLORS_BGR = (
+    (30, 120, 255),
+    (220, 70, 200),
+    (40, 200, 80),
+    (255, 150, 40),
+    (30, 220, 220),
+    (200, 80, 255),
+    (180, 220, 40),
+    (80, 80, 240),
+)
+
+
+def hsgm_layout(output_size):
+    output_size = max(512, int(output_size))
+    side_margin = int(round(output_size * 0.11))
+    top_margin = int(round(output_size * 0.052))
+    map_size = output_size - 2 * side_margin
+    map_left = side_margin
+    map_top = top_margin
+    legend_top = map_top + map_size + int(round(output_size * 0.014))
+    return {
+        "canvas_size": output_size,
+        "map_rect": [map_left, map_top, map_size, map_size],
+        "legend_top": legend_top,
+    }
+
+
+def _extract_masks(global_image):
+    if global_image.ndim == 2:
+        image = cv2.cvtColor(global_image, cv2.COLOR_GRAY2BGR)
+    else:
+        image = global_image[:, :, :3]
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    bgr = image.astype(np.int16)
+
+    walkable = (
+        (hue >= 52)
+        & (hue <= 84)
+        & (saturation >= 35)
+        & (value >= 70)
+        & (bgr[:, :, 1] > bgr[:, :, 0] + 8)
+        & (bgr[:, :, 1] > bgr[:, :, 2] + 8)
+    )
+    obstacle = (
+        ((hue <= 8) | (hue >= 172))
+        & (saturation >= 70)
+        & (value >= 32)
+    ) | (
+        (bgr[:, :, 2] > bgr[:, :, 1] + 22)
+        & (bgr[:, :, 2] > bgr[:, :, 0] + 22)
+    )
+    boundary = (
+        (hue >= 15)
+        & (hue <= 40)
+        & (saturation >= 105)
+        & (value >= 125)
+    )
+    blocked = obstacle | boundary
+    walkable &= ~blocked
+    unknown = ~(walkable | blocked)
+    return walkable, blocked, unknown
+
+
+def world_to_hsgm_pixel(world_x, world_y, layout):
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    center_x = float(layout["center_x"])
+    center_y = float(layout["center_y"])
+    view_range = float(layout["view_range_m"])
+    if view_range <= 1e-6:
+        return None
+    norm_x = 0.5 + (float(world_x) - center_x) / view_range
+    norm_y = 0.5 - (float(world_y) - center_y) / view_range
+    u = map_left + norm_x * (map_size - 1)
+    v = map_top + norm_y * (map_size - 1)
+    return u, v
+
+
+def hsgm_pixel_to_world(pixel_u, pixel_v, layout):
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    norm_x = (float(pixel_u) - map_left) / max(1.0, map_size - 1)
+    norm_y = (float(pixel_v) - map_top) / max(1.0, map_size - 1)
+    if not (0.0 <= norm_x <= 1.0 and 0.0 <= norm_y <= 1.0):
+        return None
+    view_range = float(layout["view_range_m"])
+    world_x = float(layout["center_x"]) + (norm_x - 0.5) * view_range
+    world_y = float(layout["center_y"]) + (0.5 - norm_y) * view_range
+    return world_x, world_y
+
+
+def render_hsgm_base(global_image, global_meta, output_size=768):
+    if global_image is None or global_meta is None:
+        return None, None, None
+    layout = hsgm_layout(output_size)
+    layout.update(
+        {
+            "center_x": float(global_meta["center_x"]),
+            "center_y": float(global_meta["center_y"]),
+            "view_range_m": float(global_meta["view_range_m"]),
+            "robot_x": float(global_meta.get("robot_x", 0.0)),
+            "robot_y": float(global_meta.get("robot_y", 0.0)),
+            "robot_yaw": float(global_meta.get("robot_yaw", 0.0)),
+            "robot_z": float(global_meta.get("robot_z", 0.0)),
+            "source_size": int(global_meta.get("size", global_image.shape[0])),
+        }
+    )
+    canvas_size = layout["canvas_size"]
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    walkable_src, blocked_src, unknown_src = _extract_masks(global_image)
+    interpolation = cv2.INTER_NEAREST
+    walkable = cv2.resize(
+        walkable_src.astype(np.uint8) * 255,
+        (map_size, map_size),
+        interpolation=interpolation,
+    )
+    walkable = cv2.morphologyEx(
+        walkable,
+        cv2.MORPH_CLOSE,
+        np.ones((3, 3), np.uint8),
+    )
+    blocked = cv2.resize(
+        blocked_src.astype(np.uint8) * 255,
+        (map_size, map_size),
+        interpolation=interpolation,
+    )
+    unknown = cv2.resize(
+        unknown_src.astype(np.uint8) * 255,
+        (map_size, map_size),
+        interpolation=interpolation,
+    )
+    walkable[blocked > 0] = 0
+    unknown[walkable > 0] = 0
+    unknown[blocked > 0] = 0
+
+    canvas = np.full(
+        (canvas_size, canvas_size, 3),
+        HSGM_BACKGROUND_BGR,
+        dtype=np.uint8,
+    )
+    roi = canvas[map_top:map_top + map_size, map_left:map_left + map_size]
+    roi[:] = HSGM_UNKNOWN_BGR
+    hatch = roi.copy()
+    for offset in range(-map_size, map_size * 2, 22):
+        cv2.line(
+            hatch,
+            (offset, map_size - 1),
+            (offset + map_size - 1, 0),
+            (224, 224, 220),
+            1,
+            cv2.LINE_AA,
+        )
+    unknown_mask = unknown > 0
+    roi[unknown_mask] = hatch[unknown_mask]
+    roi[walkable > 0] = HSGM_WALKABLE_BGR
+    roi[blocked > 0] = HSGM_OBSTACLE_BGR
+
+    grid = roi.copy()
+    for fraction in (0.25, 0.5, 0.75):
+        position = int(round(fraction * (map_size - 1)))
+        cv2.line(
+            grid,
+            (position, 0),
+            (position, map_size - 1),
+            HSGM_GRID_BGR,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            grid,
+            (0, position),
+            (map_size - 1, position),
+            HSGM_GRID_BGR,
+            1,
+            cv2.LINE_AA,
+        )
+    roi = cv2.addWeighted(roi, 0.88, grid, 0.12, 0.0)
+    canvas[map_top:map_top + map_size, map_left:map_left + map_size] = roi
+    cv2.rectangle(
+        canvas,
+        (map_left, map_top),
+        (map_left + map_size - 1, map_top + map_size - 1),
+        (45, 45, 48),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        canvas,
+        "HSGM GLOBAL BEV",
+        (map_left, max(24, map_top - 14)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.72,
+        (25, 25, 28),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        canvas,
+        "LIGHT GRAY: WALKABLE   BLACK: OBSTACLE   WHITE HATCH: UNKNOWN",
+        (map_left, max(42, map_top - 2)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.36,
+        (65, 65, 68),
+        1,
+        cv2.LINE_AA,
+    )
+    masks = {
+        "walkable": walkable,
+        "obstacle": blocked,
+        "unknown": unknown,
+    }
+    return canvas, layout, masks
+
+
+def _semantic_world_xyz(item):
+    value = item.get("world_xyz")
+    if value is None:
+        value = item.get("target_xyz")
+    if value is None or len(value) < 2:
+        return None
+    z = float(value[2]) if len(value) > 2 else 0.0
+    return float(value[0]), float(value[1]), z
+
+
+def _semantic_color(label):
+    index = sum(
+        (position + 1) * ord(character)
+        for position, character in enumerate(str(label))
+    ) % len(HSGM_SEMANTIC_COLORS_BGR)
+    return HSGM_SEMANTIC_COLORS_BGR[index]
+
+
+def _relative_position(world_xyz, layout):
+    dx = float(world_xyz[0]) - float(layout["robot_x"])
+    dy = float(world_xyz[1]) - float(layout["robot_y"])
+    yaw = float(layout["robot_yaw"])
+    cosine = math.cos(yaw)
+    sine = math.sin(yaw)
+    forward = dx * cosine + dy * sine
+    left = -dx * sine + dy * cosine
+    return forward, left, math.hypot(forward, left)
+
+
+def build_hsgm_candidates(
+    masks,
+    layout,
+    semantic_objects,
+    min_range_m=1.2,
+    max_range_m=4.5,
+    max_candidates=12,
+    semantic_clearance_m=0.5,
+    candidate_spacing_m=0.85,
+):
+    if masks is None or layout is None:
+        return []
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    raw_walkable = masks["walkable"] > 0
+    if not np.any(raw_walkable):
+        return []
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        raw_walkable.astype(np.uint8),
+        8,
+    )
+    if count <= 1:
+        return []
+    robot_u, robot_v = world_to_hsgm_pixel(
+        layout["robot_x"],
+        layout["robot_y"],
+        layout,
+    )
+    robot_x = int(round(robot_u - map_left))
+    robot_y = int(round(robot_v - map_top))
+    robot_x = max(0, min(map_size - 1, robot_x))
+    robot_y = max(0, min(map_size - 1, robot_y))
+    robot_label = int(labels[robot_y, robot_x])
+    if robot_label <= 0:
+        nearby = labels[
+            max(0, robot_y - 8):min(map_size, robot_y + 9),
+            max(0, robot_x - 8):min(map_size, robot_x + 9),
+        ]
+        nearby_values = nearby[nearby > 0]
+        if nearby_values.size:
+            robot_label = int(np.bincount(nearby_values).argmax())
+        else:
+            robot_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    reachable = (labels == robot_label).astype(np.uint8) * 255
+    clearance = cv2.distanceTransform(reachable, cv2.DIST_L2, 5)
+    pixels_per_m = float(map_size - 1) / max(
+        float(layout["view_range_m"]),
+        1e-6,
+    )
+    min_clearance_px = max(2.0, 0.28 * pixels_per_m)
+    ys, xs = np.nonzero(
+        (reachable > 0) & (clearance >= min_clearance_px)
+    )
+    if ys.size == 0:
+        return []
+
+    object_positions = []
+    for item in semantic_objects or []:
+        world_xyz = _semantic_world_xyz(item)
+        if world_xyz is not None:
+            object_positions.append(world_xyz)
+
+    sector_best = {}
+    for x, y in zip(xs.tolist(), ys.tolist()):
+        world_x = float(layout["center_x"]) + (
+            float(x) / max(1.0, map_size - 1) - 0.5
+        ) * float(layout["view_range_m"])
+        world_y = float(layout["center_y"]) + (
+            0.5 - float(y) / max(1.0, map_size - 1)
+        ) * float(layout["view_range_m"])
+        forward, left, radius_m = _relative_position(
+            (world_x, world_y, 0.0),
+            layout,
+        )
+        if radius_m < min_range_m or radius_m > max_range_m:
+            continue
+        if object_positions:
+            semantic_distance = min(
+                math.hypot(world_x - item[0], world_y - item[1])
+                for item in object_positions
+            )
+            if semantic_distance < semantic_clearance_m:
+                continue
+        clearance_m = float(clearance[y, x]) / pixels_per_m
+        angle = math.atan2(left, forward)
+        sector = int(
+            math.floor((angle + math.pi) / (2.0 * math.pi) * 12)
+        ) % 12
+        score = (
+            clearance_m
+            - 0.12 * abs(radius_m - 2.8)
+            + 0.03 * max(0.0, radius_m - 2.0)
+        )
+        current = sector_best.get(sector)
+        if current is None or score > current["score"]:
+            sector_best[sector] = {
+                "score": score,
+                "canvas_u": int(map_left + x),
+                "canvas_v": int(map_top + y),
+                "bev_x": round(float(x) / max(1.0, map_size - 1), 6),
+                "bev_y": round(float(y) / max(1.0, map_size - 1), 6),
+                "world_x": round(world_x, 4),
+                "world_y": round(world_y, 4),
+                "world_z": round(float(layout.get("robot_z", 0.0)), 4),
+                "forward_m": round(forward, 3),
+                "left_m": round(left, 3),
+                "radius_m": round(radius_m, 3),
+                "clearance_m": round(clearance_m, 3),
+                "sector": sector,
+            }
+    selected = []
+    for item in sorted(
+        sector_best.values(),
+        key=lambda candidate: candidate["score"],
+        reverse=True,
+    ):
+        if any(
+            math.hypot(
+                item["world_x"] - existing["world_x"],
+                item["world_y"] - existing["world_y"],
+            )
+            < candidate_spacing_m
+            for existing in selected
+        ):
+            continue
+        selected.append(item)
+        if len(selected) >= max_candidates:
+            break
+    ordered = sorted(selected, key=lambda item: item["sector"])
+    candidates = []
+    for index, item in enumerate(ordered, start=1):
+        item = dict(item)
+        item["id"] = index
+        item.pop("score", None)
+        item.pop("sector", None)
+        candidates.append(item)
+    return candidates
+
+
+def _draw_text_box(image, text, origin, color, scale=0.38):
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = 1
+    size, baseline = cv2.getTextSize(text, font, scale, thickness)
+    x, y = origin
+    right = min(image.shape[1] - 2, x + size[0] + 8)
+    bottom = min(image.shape[0] - 2, y + size[1] + baseline + 6)
+    top = max(0, y - 2)
+    left = max(0, x - 3)
+    cv2.rectangle(image, (left, top), (right, bottom), (20, 20, 24), -1)
+    cv2.rectangle(image, (left, top), (right, bottom), color, 1, cv2.LINE_AA)
+    cv2.putText(
+        image,
+        text,
+        (x + 1, y + size[1] + 1),
+        font,
+        scale,
+        (250, 250, 250),
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
+def annotate_hsgm(
+    image,
+    layout,
+    semantic_objects,
+    candidates,
+    target_world=None,
+):
+    annotated = image.copy()
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    object_rows = []
+    for fallback_index, item in enumerate(semantic_objects or [], start=1):
+        world_xyz = _semantic_world_xyz(item)
+        if world_xyz is None:
+            continue
+        pixel = world_to_hsgm_pixel(world_xyz[0], world_xyz[1], layout)
+        if pixel is None:
+            continue
+        u, v = pixel
+        if not (
+            map_left <= u < map_left + map_size
+            and map_top <= v < map_top + map_size
+        ):
+            continue
+        color = _semantic_color(item.get("label", "object"))
+        center = (int(round(u)), int(round(v)))
+        radius = 9
+        diamond = np.array(
+            [
+                [center[0], center[1] - radius],
+                [center[0] + radius, center[1]],
+                [center[0], center[1] + radius],
+                [center[0] - radius, center[1]],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(annotated, diamond, color, cv2.LINE_AA)
+        cv2.polylines(
+            annotated,
+            [diamond],
+            True,
+            (250, 250, 250),
+            2,
+            cv2.LINE_AA,
+        )
+        object_id = int(item.get("global_id", fallback_index))
+        label = str(item.get("label", "object"))[:18]
+        text = "S%d %s" % (object_id, label)
+        _draw_text_box(
+            annotated,
+            text,
+            (center[0] + 13, max(map_top + 12, center[1] - 12)),
+            color,
+        )
+        forward, left, distance = _relative_position(world_xyz, layout)
+        object_rows.append(
+            (
+                object_id,
+                label,
+                color,
+                forward,
+                left,
+                distance,
+            )
+        )
+
+    for candidate in candidates or []:
+        u = int(candidate["canvas_u"])
+        v = int(candidate["canvas_v"])
+        cv2.circle(annotated, (u, v), 15, (18, 20, 24), -1, cv2.LINE_AA)
+        cv2.circle(
+            annotated,
+            (u, v),
+            15,
+            HSGM_CANDIDATE_BGR,
+            3,
+            cv2.LINE_AA,
+        )
+        text = str(candidate["id"])
+        size = cv2.getTextSize(
+            text, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2
+        )[0]
+        cv2.putText(
+            annotated,
+            text,
+            (u - size[0] // 2, v + size[1] // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (250, 250, 250),
+            2,
+            cv2.LINE_AA,
+        )
+
+    robot_pixel = world_to_hsgm_pixel(
+        layout["robot_x"],
+        layout["robot_y"],
+        layout,
+    )
+    if robot_pixel is not None:
+        robot_u, robot_v = robot_pixel
+        yaw = float(layout["robot_yaw"])
+        tip = (
+            int(round(robot_u + math.cos(yaw) * 34)),
+            int(round(robot_v - math.sin(yaw) * 34)),
+        )
+        center = (int(round(robot_u)), int(round(robot_v)))
+        cv2.arrowedLine(
+            annotated,
+            center,
+            tip,
+            (250, 250, 250),
+            8,
+            cv2.LINE_AA,
+            tipLength=0.32,
+        )
+        cv2.arrowedLine(
+            annotated,
+            center,
+            tip,
+            HSGM_ROBOT_BGR,
+            4,
+            cv2.LINE_AA,
+            tipLength=0.32,
+        )
+        cv2.circle(annotated, center, 7, (250, 250, 250), -1, cv2.LINE_AA)
+        cv2.circle(annotated, center, 4, HSGM_ROBOT_BGR, -1, cv2.LINE_AA)
+
+    if target_world is not None:
+        target_pixel = world_to_hsgm_pixel(
+            target_world[0],
+            target_world[1],
+            layout,
+        )
+        if target_pixel is not None:
+            target_u = int(round(target_pixel[0]))
+            target_v = int(round(target_pixel[1]))
+            cv2.drawMarker(
+                annotated,
+                (target_u, target_v),
+                HSGM_TARGET_BGR,
+                cv2.MARKER_CROSS,
+                26,
+                3,
+                cv2.LINE_AA,
+            )
+            cv2.circle(
+                annotated,
+                (target_u, target_v),
+                18,
+                HSGM_TARGET_BGR,
+                2,
+                cv2.LINE_AA,
+            )
+            _draw_text_box(
+                annotated,
+                "TARGET",
+                (target_u + 15, max(map_top + 14, target_v - 14)),
+                HSGM_TARGET_BGR,
+            )
+
+    legend_top = int(layout["legend_top"])
+    cv2.line(
+        annotated,
+        (map_left, legend_top - 4),
+        (map_left + map_size, legend_top - 4),
+        (70, 70, 72),
+        1,
+        cv2.LINE_AA,
+    )
+    legend_y = legend_top + 16
+    legend_x = map_left
+    entries = [
+        ("WALKABLE", HSGM_WALKABLE_BGR, "box"),
+        ("OBSTACLE", HSGM_OBSTACLE_BGR, "box"),
+        ("UNKNOWN", HSGM_UNKNOWN_BGR, "outline"),
+        ("ROBOT", HSGM_ROBOT_BGR, "box"),
+        ("CANDIDATE", HSGM_CANDIDATE_BGR, "circle"),
+        ("SEMANTIC", HSGM_SEMANTIC_COLORS_BGR[0], "box"),
+    ]
+    x = legend_x
+    for title, color, style in entries:
+        if style == "circle":
+            cv2.circle(annotated, (x + 8, legend_y - 4), 6, color, -1, cv2.LINE_AA)
+        else:
+            cv2.rectangle(
+                annotated,
+                (x, legend_y - 11),
+                (x + 15, legend_y + 3),
+                color,
+                -1 if style == "box" else 2,
+            )
+        cv2.putText(
+            annotated,
+            title,
+            (x + 20, legend_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.32,
+            (40, 40, 44),
+            1,
+            cv2.LINE_AA,
+        )
+        x += 27 + cv2.getTextSize(
+            title,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.32,
+            1,
+        )[0][0]
+    for index, row in enumerate(object_rows[:8]):
+        object_id, label, color, forward, left, distance = row
+        column = index % 2
+        line = index // 2
+        x = map_left + column * (map_size // 2)
+        y = legend_y + 22 + line * 18
+        text = "S%d %s  F%+.1fm L%+.1fm D%.1fm" % (
+            object_id,
+            label,
+            forward,
+            left,
+            distance,
+        )
+        cv2.rectangle(
+            annotated,
+            (x, y - 9),
+            (x + 10, y + 1),
+            color,
+            -1,
+        )
+        cv2.putText(
+            annotated,
+            text[:42],
+            (x + 15, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.31,
+            (40, 40, 44),
+            1,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
+def render_hsgm_bev(
+    global_image,
+    global_meta,
+    semantic_objects,
+    output_size=768,
+    candidates=None,
+    target_world=None,
+    build_candidates=True,
+):
+    base, layout, masks = render_hsgm_base(
+        global_image,
+        global_meta,
+        output_size=output_size,
+    )
+    if base is None:
+        return None, None, None
+    if candidates is None and build_candidates:
+        candidates = build_hsgm_candidates(
+            masks,
+            layout,
+            semantic_objects,
+        )
+    candidates = list(candidates or [])
+    image = annotate_hsgm(
+        base,
+        layout,
+        semantic_objects,
+        candidates,
+        target_world=target_world,
+    )
+    meta = {
+        "size": int(layout["canvas_size"]),
+        "map_rect": [int(value) for value in layout["map_rect"]],
+        "center_x": float(layout["center_x"]),
+        "center_y": float(layout["center_y"]),
+        "view_range_m": float(layout["view_range_m"]),
+        "robot_x": float(layout["robot_x"]),
+        "robot_y": float(layout["robot_y"]),
+        "robot_z": float(layout.get("robot_z", 0.0)),
+        "robot_yaw": float(layout["robot_yaw"]),
+        "candidates": candidates,
+        "semantic_objects": [
+            {
+                "global_id": int(item.get("global_id", index)),
+                "label": str(item.get("label", "object")),
+                "confidence": float(item.get("confidence", 0.0)),
+                "world_xyz": list(_semantic_world_xyz(item) or ()),
+                "forward_m": round(
+                    _relative_position(_semantic_world_xyz(item), layout)[0],
+                    3,
+                )
+                if _semantic_world_xyz(item) is not None
+                else None,
+                "left_m": round(
+                    _relative_position(_semantic_world_xyz(item), layout)[1],
+                    3,
+                )
+                if _semantic_world_xyz(item) is not None
+                else None,
+            }
+            for index, item in enumerate(semantic_objects or [], start=1)
+            if _semantic_world_xyz(item) is not None
+        ],
+    }
+    return image, meta, masks
+
+
+def hsgm_road_support(image, bev_x, bev_y):
+    height, width = image.shape[:2]
+    u = int(round(min(1.0, max(0.0, float(bev_x))) * (width - 1)))
+    v = int(round(min(1.0, max(0.0, float(bev_y))) * (height - 1)))
+    patch = image[max(0, v - 5):min(height, v + 6), max(0, u - 5):min(width, u + 6)]
+    if patch.size == 0:
+        return 0.0, (u, v)
+    target = np.array(HSGM_WALKABLE_BGR, dtype=np.float32)
+    distance = np.linalg.norm(patch.astype(np.float32) - target, axis=2)
+    fraction = float(np.count_nonzero(distance < 70.0)) / float(distance.size)
+    return fraction, (u, v)

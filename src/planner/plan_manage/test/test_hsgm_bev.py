@@ -1,0 +1,99 @@
+from pathlib import Path
+import sys
+
+import numpy as np
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from hsgm_bev import (  # noqa: E402
+    HSGM_OBSTACLE_BGR,
+    HSGM_WALKABLE_BGR,
+    build_hsgm_candidates,
+    hsgm_pixel_to_world,
+    render_hsgm_base,
+    render_hsgm_bev,
+    world_to_hsgm_pixel,
+)
+
+
+def _synthetic_global_bev():
+    image = np.full((200, 200, 3), (24, 24, 26), dtype=np.uint8)
+    image[30:170, 40:160] = (120, 170, 105)
+    image[70:130, 85:115] = (48, 48, 92)
+    image[69:131, 84] = (0, 225, 255)
+    image[69:131, 115] = (0, 225, 255)
+    meta = {
+        "size": 200,
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 20.0,
+        "robot_x": -5.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+    }
+    return image, meta
+
+
+def test_hsgm_renderer_separates_geometry_and_unknown():
+    image, meta = _synthetic_global_bev()
+    canvas, layout, masks = render_hsgm_base(
+        image,
+        meta,
+        output_size=768,
+    )
+    assert canvas is not None
+    assert canvas.shape == (768, 768, 3)
+    assert layout["map_rect"] == [84, 40, 600, 600]
+    assert np.any(masks["walkable"] > 0)
+    assert np.any(masks["obstacle"] > 0)
+    assert np.any(masks["unknown"] > 0)
+    assert np.any(
+        np.all(canvas == np.asarray(HSGM_WALKABLE_BGR), axis=2)
+    )
+    assert np.any(
+        np.all(canvas == np.asarray(HSGM_OBSTACLE_BGR), axis=2)
+    )
+
+
+def test_hsgm_world_roundtrip_and_semantic_candidates():
+    image, meta = _synthetic_global_bev()
+    canvas, layout, masks = render_hsgm_base(image, meta)
+    semantic_objects = [
+        {
+            "global_id": 1,
+            "label": "chair",
+            "confidence": 0.9,
+            "world_xyz": [-2.5, 1.0, 0.0],
+        }
+    ]
+    candidates = build_hsgm_candidates(
+        masks,
+        layout,
+        semantic_objects,
+    )
+    assert candidates
+    for candidate in candidates:
+        assert (
+            np.hypot(
+                candidate["world_x"] + 2.5,
+                candidate["world_y"] - 1.0,
+            )
+            >= 0.5
+        )
+    pixel = world_to_hsgm_pixel(-2.5, 1.0, layout)
+    world = hsgm_pixel_to_world(pixel[0], pixel[1], layout)
+    assert np.allclose(world, [-2.5, 1.0], atol=0.05)
+
+    rendered, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        semantic_objects,
+        candidates=candidates,
+        build_candidates=False,
+    )
+    assert rendered.shape == (768, 768, 3)
+    assert output_meta["candidates"] == candidates
+    assert output_meta["semantic_objects"][0]["label"] == "chair"
+    assert output_meta["semantic_objects"][0]["forward_m"] is not None

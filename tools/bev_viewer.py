@@ -27,6 +27,8 @@ class RosBridge(QObject):
     local_image_ready = pyqtSignal(QImage)
     global_image_ready = pyqtSignal(QImage, float)
     global_meta_ready = pyqtSignal(object)
+    hsgm_image_ready = pyqtSignal(QImage, float)
+    hsgm_meta_ready = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -49,6 +51,18 @@ class RosBridge(QObject):
             String,
             "/bev_map/global_meta",
             self.global_meta_callback,
+            10,
+        )
+        self.node.create_subscription(
+            Image,
+            "/bev_map/hsgm_image",
+            self.hsgm_image_callback,
+            qos,
+        )
+        self.node.create_subscription(
+            String,
+            "/bev_map/hsgm_meta",
+            self.hsgm_meta_callback,
             10,
         )
         self.global_goal_pub = self.node.create_publisher(
@@ -108,6 +122,22 @@ class RosBridge(QObject):
             return
         self.global_meta_ready.emit(meta)
 
+    def hsgm_image_callback(self, message):
+        image = self._to_qimage(message)
+        if image is not None:
+            stamp = (
+                float(message.header.stamp.sec)
+                + float(message.header.stamp.nanosec) * 1e-9
+            )
+            self.hsgm_image_ready.emit(image, stamp)
+
+    def hsgm_meta_callback(self, message):
+        try:
+            meta = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        self.hsgm_meta_ready.emit(meta)
+
     def publish_global_goal(self, world_x, world_y):
         message = PoseStamped()
         message.header.frame_id = "world"
@@ -140,28 +170,37 @@ class BevView(QGraphicsView):
         self.global_meta = None
         self.global_image_stamp = None
         self.global_meta_by_stamp = {}
+        self.hsgm_image = None
+        self.hsgm_meta = None
+        self.hsgm_image_stamp = None
+        self.hsgm_meta_by_stamp = {}
         self.press_position = None
         self.goal_marker = None
-        self.show_global = True
+        self.view_mode = "hsgm"
+        self.modes = ("hsgm", "global", "local")
         self.first_frame = True
         self.update_title()
 
     def update_title(self):
-        mode = "Global" if self.show_global else "Local"
+        mode = {
+            "hsgm": "HSGM",
+            "global": "Global",
+            "local": "Local",
+        }[self.view_mode]
         self.setWindowTitle(
             "BEV %s Map - click target / M toggle / wheel zoom" % mode
         )
 
     def set_local_image(self, qimage):
         self.local_image = qimage
-        if not self.show_global or self.global_image is None:
+        if self.view_mode == "local":
             self.display_current()
 
     def set_global_image(self, qimage, stamp):
         self.global_image = qimage
         self.global_image_stamp = stamp
         self.global_meta = self.global_meta_by_stamp.get(stamp)
-        if self.show_global:
+        if self.view_mode == "global":
             self.display_current()
 
     def set_global_meta(self, meta):
@@ -173,10 +212,35 @@ class BevView(QGraphicsView):
             for key in sorted(self.global_meta_by_stamp)[:-20]:
                 self.global_meta_by_stamp.pop(key, None)
 
+    def set_hsgm_image(self, qimage, stamp):
+        self.hsgm_image = qimage
+        self.hsgm_image_stamp = stamp
+        self.hsgm_meta = self.hsgm_meta_by_stamp.get(stamp)
+        if self.view_mode == "hsgm":
+            self.display_current()
+
+    def set_hsgm_meta(self, meta):
+        stamp = float(meta.get("stamp", 0.0))
+        self.hsgm_meta_by_stamp[stamp] = meta
+        if self.hsgm_image_stamp == stamp:
+            self.hsgm_meta = meta
+        if len(self.hsgm_meta_by_stamp) > 30:
+            for key in sorted(self.hsgm_meta_by_stamp)[:-20]:
+                self.hsgm_meta_by_stamp.pop(key, None)
+
     def display_current(self):
-        image = self.global_image if self.show_global else self.local_image
+        images = {
+            "hsgm": self.hsgm_image,
+            "global": self.global_image,
+            "local": self.local_image,
+        }
+        image = images.get(self.view_mode)
         if image is None:
-            image = self.local_image or self.global_image
+            image = (
+                self.hsgm_image
+                or self.global_image
+                or self.local_image
+            )
         if image is None:
             return
         self.pixmap_item.setPixmap(QPixmap.fromImage(image))
@@ -200,35 +264,73 @@ class BevView(QGraphicsView):
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
         if (
-            self.show_global
+            self.view_mode in ("hsgm", "global")
             and self.press_position is not None
             and (event.pos() - self.press_position).manhattanLength() <= 4
         ):
             self.select_global_goal(event.pos())
 
     def select_global_goal(self, view_position):
-        if self.global_meta is None or self.pixmap_item.pixmap().isNull():
+        using_hsgm = self.view_mode == "hsgm"
+        meta = self.hsgm_meta if using_hsgm else self.global_meta
+        image = self.hsgm_image if using_hsgm else self.global_image
+        if meta is None or self.pixmap_item.pixmap().isNull():
             return
         scene_point = self.mapToScene(view_position)
         if not self.pixmap_item.sceneBoundingRect().contains(scene_point):
             return
-        if self.global_image is not None:
-            color = self.global_image.pixelColor(
-                int(scene_point.x()),
-                int(scene_point.y()),
-            )
-            if color.red() + color.green() + color.blue() < 90:
-                return
-        size = int(self.global_meta.get("size", 0))
-        view_range = float(self.global_meta.get("view_range_m", 0.0))
+        size = int(meta.get("size", 0))
+        view_range = float(meta.get("view_range_m", 0.0))
         if size <= 0 or view_range <= 0.0:
             return
-        center_x = float(self.global_meta.get("center_x", 0.0))
-        center_y = float(self.global_meta.get("center_y", 0.0))
-        center_px = size // 2
-        pixels_per_m = size / view_range
-        world_x = center_x + (scene_point.x() - center_px) / pixels_per_m
-        world_y = center_y - (scene_point.y() - center_px) / pixels_per_m
+        center_x = float(meta.get("center_x", 0.0))
+        center_y = float(meta.get("center_y", 0.0))
+        if using_hsgm:
+            map_left, map_top, map_size, _ = meta.get(
+                "map_rect",
+                [0, 0, size, size],
+            )
+            local_x = float(scene_point.x()) - float(map_left)
+            local_y = float(scene_point.y()) - float(map_top)
+            if not (
+                0.0 <= local_x < float(map_size)
+                and 0.0 <= local_y < float(map_size)
+            ):
+                return
+            if image is not None:
+                color = image.pixelColor(
+                    int(scene_point.x()),
+                    int(scene_point.y()),
+                )
+                # HSGM walkable fill is RGB(202, 198, 194).
+                if (
+                    abs(color.red() - 202) > 62
+                    or abs(color.green() - 198) > 62
+                    or abs(color.blue() - 194) > 62
+                ):
+                    return
+            norm_x = local_x / max(1.0, float(map_size) - 1.0)
+            norm_y = local_y / max(1.0, float(map_size) - 1.0)
+            world_x = center_x + (norm_x - 0.5) * view_range
+            world_y = center_y + (0.5 - norm_y) * view_range
+        else:
+            if image is not None:
+                color = image.pixelColor(
+                    int(scene_point.x()),
+                    int(scene_point.y()),
+                )
+                if color.red() + color.green() + color.blue() < 90:
+                    return
+            center_px = size // 2
+            pixels_per_m = size / view_range
+            world_x = (
+                center_x
+                + (scene_point.x() - center_px) / pixels_per_m
+            )
+            world_y = (
+                center_y
+                - (scene_point.y() - center_px) / pixels_per_m
+            )
         if self.goal_marker is not None:
             self.scene.removeItem(self.goal_marker)
         pen = QPen(QColor(40, 255, 80))
@@ -239,17 +341,24 @@ class BevView(QGraphicsView):
         self.scene.addItem(self.goal_marker)
         self.clicked_global_goal.emit(world_x, world_y)
         self.setWindowTitle(
-            "BEV Global Target [%.2f, %.2f]  M toggle" %
-            (world_x, world_y)
+            "BEV %s Target [%.2f, %.2f]  M toggle"
+            % (
+                "HSGM" if using_hsgm else "Global",
+                world_x,
+                world_y,
+            )
         )
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_M:
-            self.show_global = not self.show_global
+            index = self.modes.index(self.view_mode)
+            self.view_mode = self.modes[
+                (index + 1) % len(self.modes)
+            ]
             self.update_title()
             self.display_current()
             if self.goal_marker is not None:
-                self.goal_marker.setVisible(self.show_global)
+                self.goal_marker.setVisible(self.view_mode != "local")
             return
         if event.key() == Qt.Key_F:
             self.fitInView(
@@ -267,6 +376,8 @@ def main():
     bridge.local_image_ready.connect(view.set_local_image)
     bridge.global_image_ready.connect(view.set_global_image)
     bridge.global_meta_ready.connect(view.set_global_meta)
+    bridge.hsgm_image_ready.connect(view.set_hsgm_image)
+    bridge.hsgm_meta_ready.connect(view.set_hsgm_meta)
     view.clicked_global_goal.connect(bridge.publish_global_goal)
     view.setGeometry(1280, 0, 1280, 1400)
     view.show()

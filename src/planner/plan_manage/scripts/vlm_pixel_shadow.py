@@ -30,6 +30,13 @@ from std_msgs.msg import Bool, Float32, String
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
+from hsgm_bev import (
+    build_hsgm_candidates,
+    hsgm_pixel_to_world,
+    render_hsgm_base,
+    render_hsgm_bev,
+    world_to_hsgm_pixel,
+)
 from vlm_common import load_dotenv, query_json
 
 
@@ -633,6 +640,16 @@ class VlmPixelShadow(Node):
         self.latest_image_header = None
         self.latest_bev_image = None
         self.latest_bev_header = None
+        self.latest_global_bev_image = None
+        self.latest_global_bev_header = None
+        self.latest_global_bev_meta = None
+        self.latest_hsgm_image = None
+        self.latest_hsgm_header = None
+        self.latest_hsgm_meta = None
+        self.latest_hsgm_candidates = []
+        self.global_semantic_objects = []
+        self.hsgm_display_target = None
+        self.hsgm_render_lock = threading.Lock()
         self.latest_camera_info = None
         self.latest_cloud = None
         self.latest_cloud_header = None
@@ -715,6 +732,18 @@ class VlmPixelShadow(Node):
             image_qos,
         )
         self.create_subscription(
+            Image,
+            args.global_bev_image_topic,
+            self.global_bev_image_callback,
+            image_qos,
+        )
+        self.create_subscription(
+            String,
+            args.global_bev_meta_topic,
+            self.global_bev_meta_callback,
+            10,
+        )
+        self.create_subscription(
             CameraInfo,
             args.camera_info_topic,
             self.camera_info_callback,
@@ -753,6 +782,16 @@ class VlmPixelShadow(Node):
             Image,
             "/vlm_pixel_shadow/bev_target_image",
             image_qos,
+        )
+        self.hsgm_image_pub = self.create_publisher(
+            Image,
+            args.hsgm_image_topic,
+            image_qos,
+        )
+        self.hsgm_meta_pub = self.create_publisher(
+            String,
+            args.hsgm_meta_topic,
+            status_qos,
         )
         self.status_pub = self.create_publisher(
             String, args.status_topic, status_qos
@@ -853,6 +892,102 @@ class VlmPixelShadow(Node):
             "垃圾桶、人员等对象；它们不是候选道路点。选路或判断任务"
             "完成时应避开物体占据区域，并结合前方相机确认实例细节。\n"
             % "\n".join(lines)
+        )
+
+    def hsgm_semantic_prompt_block(self, semantic_objects):
+        if not semantic_objects:
+            return (
+                "\n当前 HSGM 全局 BEV 中没有高置信度语义物体。"
+                "请依据浅灰色可通行区域、黑色障碍和未知区域规划。\n"
+            )
+        lines = []
+        for index, item in enumerate(semantic_objects, start=1):
+            object_id = int(item.get("global_id", index))
+            position = item.get("world_xyz") or []
+            world_text = (
+                "world=(%.2f, %.2f)"
+                % (float(position[0]), float(position[1]))
+                if len(position) >= 2
+                else "world=unknown"
+            )
+            forward = item.get("forward_m")
+            left = item.get("left_m")
+            relative_text = (
+                "robot-relative forward=%.2f m, left=%.2f m"
+                % (float(forward), float(left))
+                if forward is not None and left is not None
+                else "robot-relative unavailable"
+            )
+            lines.append(
+                "- S%d %s: confidence %.2f, %s, %s"
+                % (
+                    object_id,
+                    item.get("label", "object"),
+                    float(item.get("confidence", 0.0)),
+                    world_text,
+                    relative_text,
+                )
+            )
+        return (
+            "\nHSGM 全局语义物体（对应图中彩色菱形 S 编号）：\n%s\n"
+            "这些是已经跨帧累积的物体类别与全局估计位置。选择候选航点时"
+            "应避开这些语义物体及其附近区域，但不要把语义标签误认为"
+            "候选航点。\n" % "\n".join(lines)
+        )
+
+    def snapshot_vlm_bev(self):
+        with self.lock:
+            if (
+                self.latest_hsgm_image is not None
+                and self.latest_hsgm_meta is not None
+                and self.latest_hsgm_header is not None
+            ):
+                meta = dict(self.latest_hsgm_meta)
+                return {
+                    "image": self.latest_hsgm_image.copy(),
+                    "header": self.latest_hsgm_header,
+                    "meta": meta,
+                    "candidates": [
+                        dict(item) for item in self.latest_hsgm_candidates
+                    ],
+                    "semantic_objects": [
+                        dict(item)
+                        for item in meta.get("semantic_objects", [])
+                    ],
+                    "using_hsgm": True,
+                }
+            return {
+                "image": (
+                    None
+                    if self.latest_bev_image is None
+                    else self.latest_bev_image.copy()
+                ),
+                "header": self.latest_bev_header,
+                "meta": None,
+                "candidates": [],
+                "semantic_objects": [
+                    dict(item) for item in self.semantic_objects
+                    if time.monotonic() - self.semantic_objects_updated_at
+                    <= self.args.semantic_object_hold_after
+                ],
+                "using_hsgm": False,
+            }
+
+    def hsgm_normalized_to_world(self, bev_x, bev_y, meta):
+        map_left, map_top, map_size, _ = meta["map_rect"]
+        pixel_u = float(map_left) + min(
+            1.0, max(0.0, float(bev_x))
+        ) * (float(map_size) - 1.0)
+        pixel_v = float(map_top) + min(
+            1.0, max(0.0, float(bev_y))
+        ) * (float(map_size) - 1.0)
+        world = hsgm_pixel_to_world(pixel_u, pixel_v, meta)
+        if world is None:
+            raise RuntimeError("HSGM point is outside the global BEV map")
+        return (
+            float(world[0]),
+            float(world[1]),
+            float(meta.get("robot_z", 0.0)),
         )
 
     def project_detection_to_world(
@@ -1093,6 +1228,7 @@ class VlmPixelShadow(Node):
                 if candidates or previous:
                     self.semantic_objects_updated_at = now
         if signature != previous:
+            self.merge_global_semantic_objects(candidates)
             self.semantic_objects_pub.publish(
                 String(
                     data=json.dumps(
@@ -1109,6 +1245,7 @@ class VlmPixelShadow(Node):
                 "High-confidence BEV semantics updated: %d object(s)"
                 % len(candidates)
             )
+            self.render_hsgm_view()
 
     def image_callback(self, message):
         try:
@@ -1162,6 +1299,236 @@ class VlmPixelShadow(Node):
         with self.lock:
             self.latest_cloud = message
             self.latest_cloud_header = message.header
+
+    def global_bev_image_callback(self, message):
+        try:
+            image = image_message_to_bgr(message)
+        except Exception as exc:
+            self.get_logger().warning(
+                "Global BEV image rejected: %s" % exc
+            )
+            return
+        with self.lock:
+            self.latest_global_bev_image = image
+            self.latest_global_bev_header = message.header
+        self.render_hsgm_view()
+
+    def global_bev_meta_callback(self, message):
+        try:
+            meta = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(meta, dict):
+            return
+        with self.lock:
+            self.latest_global_bev_meta = meta
+        self.render_hsgm_view()
+
+    def merge_global_semantic_objects(self, objects):
+        now = time.monotonic()
+        with self.lock:
+            global_objects = [
+                dict(item) for item in self.global_semantic_objects
+            ]
+            next_id = 1 + max(
+                (int(item.get("global_id", 0)) for item in global_objects),
+                default=0,
+            )
+            for item in objects:
+                position = item.get("target_xyz")
+                if position is None or len(position) < 2:
+                    continue
+                label = str(item.get("label", "object")).strip()
+                if not label:
+                    continue
+                confidence = float(item.get("confidence", 0.0))
+                if confidence < self.args.semantic_object_min_confidence:
+                    continue
+                matched = None
+                matched_distance = self.args.hsgm_semantic_merge_distance
+                for existing in global_objects:
+                    existing_position = existing.get("world_xyz")
+                    if existing_position is None:
+                        continue
+                    if (
+                        str(existing.get("label", "")).strip().lower()
+                        != label.lower()
+                    ):
+                        continue
+                    distance = math.hypot(
+                        float(existing_position[0]) - float(position[0]),
+                        float(existing_position[1]) - float(position[1]),
+                    )
+                    if distance <= matched_distance:
+                        matched = existing
+                        matched_distance = distance
+                if matched is None:
+                    global_objects.append(
+                        {
+                            "global_id": next_id,
+                            "label": label,
+                            "confidence": confidence,
+                            "world_xyz": [
+                                float(position[0]),
+                                float(position[1]),
+                                float(position[2])
+                                if len(position) > 2
+                                else 0.0,
+                            ],
+                            "observations": 1,
+                            "last_seen": now,
+                        }
+                    )
+                    next_id += 1
+                    continue
+                observations = min(
+                    8,
+                    int(matched.get("observations", 1)),
+                )
+                old_position = matched["world_xyz"]
+                weight = float(observations)
+                matched["world_xyz"] = [
+                    (
+                        float(old_position[0]) * weight
+                        + float(position[0])
+                    )
+                    / (weight + 1.0),
+                    (
+                        float(old_position[1]) * weight
+                        + float(position[1])
+                    )
+                    / (weight + 1.0),
+                    (
+                        float(old_position[2]) * weight
+                        + (
+                            float(position[2])
+                            if len(position) > 2
+                            else float(old_position[2])
+                        )
+                    )
+                    / (weight + 1.0),
+                ]
+                matched["confidence"] = max(
+                    float(matched.get("confidence", 0.0)),
+                    confidence,
+                )
+                matched["observations"] = observations + 1
+                matched["last_seen"] = now
+
+            global_objects = [
+                item
+                for item in global_objects
+                if now - float(item.get("last_seen", now))
+                <= self.args.hsgm_semantic_hold_seconds
+            ]
+            if len(global_objects) > self.args.hsgm_semantic_max_objects:
+                global_objects.sort(
+                    key=lambda item: float(item.get("last_seen", 0.0)),
+                    reverse=True,
+                )
+                global_objects = global_objects[
+                    :self.args.hsgm_semantic_max_objects
+                ]
+            self.global_semantic_objects = global_objects
+
+    def render_hsgm_view(self):
+        if not self.hsgm_render_lock.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                global_image = (
+                    None
+                    if self.latest_global_bev_image is None
+                    else self.latest_global_bev_image.copy()
+                )
+                global_meta = (
+                    None
+                    if self.latest_global_bev_meta is None
+                    else dict(self.latest_global_bev_meta)
+                )
+                global_header = self.latest_global_bev_header
+                semantic_objects = [
+                    dict(item) for item in self.global_semantic_objects
+                ]
+                target_world = (
+                    None
+                    if self.hsgm_display_target is None
+                    else list(self.hsgm_display_target)
+                )
+                odom = self.latest_odom
+            if global_image is None or global_meta is None:
+                return
+            if global_meta.get("robot_x") is None and odom is not None:
+                position = odom.pose.pose.position
+                global_meta["robot_x"] = float(position.x)
+                global_meta["robot_y"] = float(position.y)
+                global_meta["robot_yaw"] = yaw_from_quaternion(
+                    odom.pose.pose.orientation
+                )
+            if odom is not None:
+                global_meta["robot_z"] = float(
+                    odom.pose.pose.position.z
+                )
+            else:
+                global_meta["robot_z"] = 0.0
+            base, layout, masks = render_hsgm_base(
+                global_image,
+                global_meta,
+                output_size=self.args.hsgm_output_size,
+            )
+            if base is None:
+                return
+            candidates = build_hsgm_candidates(
+                masks,
+                layout,
+                semantic_objects,
+                min_range_m=self.args.hsgm_candidate_min_range_m,
+                max_range_m=self.args.hsgm_candidate_max_range_m,
+                max_candidates=self.args.hsgm_max_candidates,
+                semantic_clearance_m=self.args.hsgm_semantic_clearance_m,
+            )
+            image, meta, _ = render_hsgm_bev(
+                global_image,
+                global_meta,
+                semantic_objects,
+                output_size=self.args.hsgm_output_size,
+                candidates=candidates,
+                target_world=target_world,
+                build_candidates=False,
+            )
+            if image is None or meta is None:
+                return
+            stamp = (
+                global_header.stamp
+                if global_header is not None
+                else self.get_clock().now().to_msg()
+            )
+            meta["stamp"] = float(stamp.sec) + float(
+                stamp.nanosec
+            ) * 1e-9
+            meta["coordinate_space"] = "world_aligned_global_bev"
+            image_header = (
+                global_header
+                if global_header is not None
+                else self.get_clock().now().to_msg()
+            )
+            with self.lock:
+                self.latest_hsgm_image = image.copy()
+                self.latest_hsgm_meta = dict(meta)
+                self.latest_hsgm_candidates = [
+                    dict(item) for item in candidates
+                ]
+                self.latest_hsgm_header = image_header
+            self.hsgm_image_pub.publish(
+                bgr_to_image_message(image, image_header)
+            )
+            self.hsgm_meta_pub.publish(
+                String(
+                    data=json.dumps(meta, ensure_ascii=False)
+                )
+            )
+        finally:
+            self.hsgm_render_lock.release()
 
     def bev_image_callback(self, message):
         try:
@@ -1935,6 +2302,7 @@ class VlmPixelShadow(Node):
             self.backup_active = False
             self.mission_completed = False
             self.bev_display_target = None
+            self.hsgm_display_target = None
         self.publish_rotation_command(0.0)
         self.publish_backup_command(0.0)
         self.publish_execution_pause(False)
@@ -2341,6 +2709,7 @@ class VlmPixelShadow(Node):
         )
 
     def verify_subtask_completion(self, index, subtask):
+        bev_snapshot = self.snapshot_vlm_bev()
         with self.lock:
             image = (
                 None
@@ -2348,20 +2717,13 @@ class VlmPixelShadow(Node):
                 else self.latest_image.copy()
             )
             header = self.latest_image_header
-            bev_image = (
-                None
-                if self.latest_bev_image is None
-                else self.latest_bev_image.copy()
-            )
-            bev_header = self.latest_bev_header
-            semantic_objects = [
-                dict(item) for item in self.semantic_objects
-                if time.monotonic() - self.semantic_objects_updated_at
-                <= self.args.semantic_object_hold_after
-            ]
             instruction = self.navigation_instruction
             subtask_start_pose = self.subtask_start_pose
             latest_odom = self.latest_odom
+        bev_image = bev_snapshot["image"]
+        bev_header = bev_snapshot["header"]
+        semantic_objects = bev_snapshot["semantic_objects"]
+        using_hsgm = bev_snapshot["using_hsgm"]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
         if bev_image is None or bev_header is None:
@@ -2419,10 +2781,50 @@ class VlmPixelShadow(Node):
             header.stamp,
             0.0,
         )
-        annotated_bev = draw_semantic_objects_on_bev(
-            bev_image,
-            semantic_objects,
+        annotated_bev = (
+            bev_image
+            if using_hsgm
+            else draw_semantic_objects_on_bev(
+                bev_image,
+                semantic_objects,
+            )
         )
+        if using_hsgm:
+            bev_label = (
+                "IMAGE 2 HSGM GLOBAL BEV timestamp=%s age=%.2fs; "
+                "world-aligned top-down map; light gray=walkable; "
+                "black=obstacle; white hatch=unknown; colored "
+                "diamond labels S#=semantic object class and position; "
+                "cyan numbered circles=candidate waypoints; blue "
+                "arrow=robot position and heading"
+            )
+            bev_rule = (
+                "判定分工：涉及路口、拐角、走廊尽头、分叉时，必须依据 "
+                "HSGM 全局 BEV 的浅灰色可通行区域、黑色障碍和地图连通"
+                "结构判断；涉及饮水机、门、桌椅、人员等具体物体时，"
+                "结合 CURRENT_FRONT 和 BEV 中的彩色 S 编号语义实例；"
+                "S 编号的位置表示物体全局位置，蓝色箭头表示机器人位置"
+                "和朝向。白色斜纹是未知区域，不能当作可通行道路。"
+            )
+            semantic_block = self.hsgm_semantic_prompt_block(
+                semantic_objects
+            )
+        else:
+            bev_label = (
+                "IMAGE 2 BEV timestamp=%s age=%.2fs "
+                "robot-centered top-down; teal=walkable road; "
+                "yellow=road boundary; dark red=obstacle; "
+                "magenta=robot position and heading; colored "
+                "numbered labels=high-confidence semantic instances"
+            )
+            bev_rule = (
+                "判定分工：涉及路口、拐角、走廊尽头、分叉或道路转向时，"
+                "必须主要依据 BEV 的青绿色道路结构和黄色边界几何形状判断；"
+                "涉及饮水机、门、桌椅、人员等具体物体时，主要依据 "
+                "CURRENT_FRONT；BEV 中彩色编号语义实例可作为类别和相对"
+                "位置的辅助证据，但只有物体已接近到合适位置才能判定完成。"
+            )
+            semantic_block = self.semantic_prompt_block(semantic_objects)
         query_images = [
             {
                 "label": (
@@ -2436,11 +2838,7 @@ class VlmPixelShadow(Node):
             },
             {
                 "label": (
-                    "IMAGE 2 BEV timestamp=%s age=%.2fs "
-                    "robot-centered top-down; teal=walkable road; "
-                    "yellow=road boundary; dark red=obstacle; "
-                    "magenta=robot position and heading; colored "
-                    "numbered labels=high-confidence semantic instances"
+                    bev_label
                 )
                 % (
                     format_stamp(bev_header.stamp),
@@ -2454,7 +2852,10 @@ class VlmPixelShadow(Node):
                     ),
                 ),
                 "jpeg": self._encode_vlm_image(
-                    annotated_bev, self.args.bev_image_width
+                    annotated_bev,
+                    self.args.hsgm_vlm_image_width
+                    if using_hsgm
+                    else self.args.bev_image_width,
                 ),
             },
         ]
@@ -2474,11 +2875,7 @@ class VlmPixelShadow(Node):
             "正向证据，不是失败原因。距离在%.2f到%.2f米之间表示已经靠近"
             "但仍保持安全距离。只有 front_too_close=true 才表示过近危险；"
             "若 front_too_close=true，不应判定为安全停靠完成。"
-            "判定分工：涉及路口、拐角、走廊尽头、分叉或道路转向时，"
-            "必须主要依据 BEV 的青绿色道路结构和黄色边界几何形状判断；"
-            "涉及饮水机、门、桌椅、人员等具体物体时，主要依据 "
-            "CURRENT_FRONT；BEV 中彩色编号语义实例可作为类别和相对"
-            "位置的辅助证据，但只有物体已接近到合适位置才能判定完成。"
+            "%s"
             "当完成条件包含“接近墙壁、走到尽头、在墙前停下”时，"
             "若 front_wall_near=true、front_too_close=false 且机器人已"
             "停稳，应判定为已完成，可结合 BEV 的断头或端点结构确认；"
@@ -2493,6 +2890,7 @@ class VlmPixelShadow(Node):
             '"confidence":0.8,'
             '"reason":"20字内中文原因"}'
             % (
+                bev_rule,
                 instruction[:240],
                 index + 1,
                 count,
@@ -2508,7 +2906,7 @@ class VlmPixelShadow(Node):
                 self.args.front_min_safe_distance,
                 self.args.front_wall_stop_distance,
             )
-        ) + self.semantic_prompt_block(semantic_objects)
+        ) + semantic_block
         decision = query_json(
             self.args,
             prompt,
@@ -2702,6 +3100,7 @@ class VlmPixelShadow(Node):
                 self.busy = False
 
     def decompose_instruction(self, instruction):
+        bev_snapshot = self.snapshot_vlm_bev()
         with self.lock:
             image = (
                 None
@@ -2709,17 +3108,10 @@ class VlmPixelShadow(Node):
                 else self.latest_image.copy()
             )
             header = self.latest_image_header
-            bev_image = (
-                None
-                if self.latest_bev_image is None
-                else self.latest_bev_image.copy()
-            )
-            bev_header = self.latest_bev_header
-            semantic_objects = [
-                dict(item) for item in self.semantic_objects
-                if time.monotonic() - self.semantic_objects_updated_at
-                <= self.args.semantic_object_hold_after
-            ]
+        bev_image = bev_snapshot["image"]
+        bev_header = bev_snapshot["header"]
+        semantic_objects = bev_snapshot["semantic_objects"]
+        using_hsgm = bev_snapshot["using_hsgm"]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
         if bev_image is None or bev_header is None:
@@ -2749,10 +3141,46 @@ class VlmPixelShadow(Node):
             header.stamp,
             0.0,
         )
-        annotated_bev = draw_semantic_objects_on_bev(
-            bev_image,
-            semantic_objects,
+        annotated_bev = (
+            bev_image
+            if using_hsgm
+            else draw_semantic_objects_on_bev(
+                bev_image,
+                semantic_objects,
+            )
         )
+        if using_hsgm:
+            bev_label = (
+                "IMAGE 2 HSGM GLOBAL BEV timestamp=%s age=%.2fs; "
+                "world-aligned top-down; light gray=walkable; "
+                "black=obstacle; white hatch=unknown; colored S# "
+                "diamonds=semantic objects; cyan numbered circles="
+                "candidate waypoints; blue arrow=robot pose"
+            )
+            bev_scene_text = (
+                "BEV 是 HSGM 全局俯视图：浅灰为可通行区域，黑色为障碍，"
+                "白色斜纹为未知区域，彩色 S 编号菱形表示物体类别和位置，"
+                "蓝色箭头表示机器人位置和朝向。"
+            )
+            semantic_block = self.hsgm_semantic_prompt_block(
+                semantic_objects
+            )
+        else:
+            bev_label = (
+                "IMAGE 2 BEV timestamp=%s age=%.2fs "
+                "robot-centered top-down; teal=walkable road; "
+                "yellow=road boundary; dark red=obstacle; "
+                "magenta=robot position and heading; colored "
+                "numbered labels=high-confidence semantic instances"
+            )
+            bev_scene_text = (
+                "BEV 是机械狗周围道路结构俯视图；BEV 中青绿色是可通行"
+                "道路，亮黄色是道路边界，暗红色是障碍物，洋红色圆点和"
+                "箭头表示机械狗当前位置和朝向。"
+            )
+            semantic_block = self.semantic_prompt_block(
+                semantic_objects
+            )
         query_images = [
             {
                 "label": (
@@ -2766,11 +3194,7 @@ class VlmPixelShadow(Node):
             },
             {
                 "label": (
-                    "IMAGE 2 BEV timestamp=%s age=%.2fs "
-                    "robot-centered top-down; teal=walkable road; "
-                    "yellow=road boundary; dark red=obstacle; "
-                    "magenta=robot position and heading; colored "
-                    "numbered labels=high-confidence semantic instances"
+                    bev_label
                 )
                 % (
                     format_stamp(bev_header.stamp),
@@ -2784,15 +3208,16 @@ class VlmPixelShadow(Node):
                     ),
                 ),
                 "jpeg": self._encode_vlm_image(
-                    annotated_bev, self.args.bev_image_width
+                    annotated_bev,
+                    self.args.hsgm_vlm_image_width
+                    if using_hsgm
+                    else self.args.bev_image_width,
                 ),
             },
         ]
         prompt = (
             "下面附上两张图：CURRENT_FRONT 是机械狗当前前置相机画面，"
-            "BEV 是机械狗周围道路结构俯视图；BEV 中青绿色是可通行道路，"
-            "亮黄色是道路边界，暗红色是障碍物，洋红色圆点和箭头表示"
-            "机械狗当前位置和朝向。\n"
+            "%s\n"
             "用户的长指令是：%s\n"
             "请只做任务分解，不要选择运动目标，不要执行导航。"
             "结合当前前视画面和 BEV 道路结构，把用户指令分解为按执行顺序"
@@ -2804,8 +3229,8 @@ class VlmPixelShadow(Node):
             "严格只输出JSON："
             '{"subtasks":[{"id":1,"task":"子任务描述",'
             '"success":"完成条件"}]}'
-            % instruction[:240]
-        ) + self.semantic_prompt_block(semantic_objects)
+            % (bev_scene_text, instruction[:240])
+        ) + semantic_block
         started = time.monotonic()
         decision = query_json(
             self.args,
@@ -2882,7 +3307,10 @@ class VlmPixelShadow(Node):
             if (
                 self.busy
                 or self.latest_image is None
-                or self.latest_bev_image is None
+                or (
+                    self.latest_bev_image is None
+                    and self.latest_hsgm_image is None
+                )
                 or self.latest_camera_info is None
                 or self.latest_cloud is None
             ):
@@ -3137,6 +3565,7 @@ class VlmPixelShadow(Node):
             with self.lock:
                 self.selection_mode = mode
                 self.bev_display_target = None
+                self.hsgm_display_target = None
             self.clear_selection_state()
             self.publish_auto_status(force=True)
             self.status_pub.publish(
@@ -3418,13 +3847,13 @@ class VlmPixelShadow(Node):
             "CURRENT_FRONT: %s" % format_stamp(header.stamp)
         )
 
+        bev_snapshot = self.snapshot_vlm_bev()
+        bev_image = bev_snapshot["image"]
+        bev_header = bev_snapshot["header"]
+        bev_meta = bev_snapshot["meta"]
+        hsgm_candidates = bev_snapshot["candidates"]
+        using_hsgm = bev_snapshot["using_hsgm"]
         with self.lock:
-            bev_image = (
-                None
-                if self.latest_bev_image is None
-                else self.latest_bev_image.copy()
-            )
-            bev_header = self.latest_bev_header
             navigation_instruction = self.navigation_instruction.strip()
             mission_start_pose = self.mission_start_pose
             instruction_tasks = [
@@ -3434,54 +3863,96 @@ class VlmPixelShadow(Node):
             last_subtask_result = self.last_subtask_result
             selection_mode = self.selection_mode
             latest_odom = self.latest_odom
-            semantic_objects = [
-                dict(item) for item in self.semantic_objects
-                if time.monotonic() - self.semantic_objects_updated_at
-                <= self.args.semantic_object_hold_after
-            ]
+            semantic_objects = bev_snapshot["semantic_objects"]
         if bev_image is not None and bev_header is not None:
             bev_age = max(
                 0.0,
                 (current_ns - stamp_ns(bev_header.stamp)) / 1e9,
             )
-            if (
-                self.args.bev_image_width > 0
-                and bev_image.shape[1] > self.args.bev_image_width
-            ):
-                scale = self.args.bev_image_width / bev_image.shape[1]
-                bev_image = cv2.resize(
-                    bev_image,
+            if using_hsgm:
+                bev_candidates = list(hsgm_candidates)
+                annotated_bev = bev_image
+                annotated_bev = cv2.resize(
+                    annotated_bev,
                     (
-                        self.args.bev_image_width,
+                        self.args.hsgm_vlm_image_width,
                         max(
                             1,
-                            int(round(bev_image.shape[0] * scale)),
+                            int(
+                                round(
+                                    annotated_bev.shape[0]
+                                    * self.args.hsgm_vlm_image_width
+                                    / annotated_bev.shape[1]
+                                )
+                            ),
                         ),
                     ),
                     interpolation=cv2.INTER_AREA,
                 )
-            bev_candidates = (
-                build_bev_candidates(
-                    bev_image,
-                    self.args.bev_range_m,
+                bev_label = (
+                    "IMAGE 2 HSGM GLOBAL BEV timestamp=%s age=%.2fs; "
+                    "world-aligned global top-down map; light gray="
+                    "walkable; black=obstacle; white hatch=unknown; "
+                    "cyan numbered circles=valid candidate waypoints; "
+                    "blue arrow+dot=robot position and heading; "
+                    "colored diamonds with S# and class text="
+                    "cross-frame global semantic objects"
                 )
-                if selection_mode == "bev"
-                else []
-            )
+            else:
+                if (
+                    self.args.bev_image_width > 0
+                    and bev_image.shape[1] > self.args.bev_image_width
+                ):
+                    scale = (
+                        self.args.bev_image_width / bev_image.shape[1]
+                    )
+                    bev_image = cv2.resize(
+                        bev_image,
+                        (
+                            self.args.bev_image_width,
+                            max(
+                                1,
+                                int(round(bev_image.shape[0] * scale)),
+                            ),
+                        ),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                bev_candidates = (
+                    build_bev_candidates(
+                        bev_image,
+                        self.args.bev_range_m,
+                    )
+                    if selection_mode == "bev"
+                    else []
+                )
+                annotated_bev = annotate_bev_for_vlm(bev_image)
+                annotated_bev = draw_semantic_objects_on_bev(
+                    annotated_bev,
+                    semantic_objects,
+                )
+                if bev_candidates:
+                    annotated_bev = annotate_bev_candidates(
+                        annotated_bev,
+                        bev_candidates,
+                    )
+                bev_label = (
+                    "IMAGE 2 BEV timestamp=%s age=%.2fs "
+                    "robot-centered top-down; forward=up; "
+                    "light grid=normalized coordinates; "
+                    "cyan numbered circles=valid candidate targets; "
+                    "teal fill=walkable road; yellow outline=road "
+                    "boundary; dark red=obstacle; magenta "
+                    "arrow+dot=robot position and heading; colored "
+                    "numbered circles and text labels=high-confidence "
+                    "YOLO semantic object instances"
+                )
             if selection_mode == "bev":
                 self.get_logger().info(
-                    "BEV road candidates generated: %d"
-                    % len(bev_candidates)
-                )
-            annotated_bev = annotate_bev_for_vlm(bev_image)
-            annotated_bev = draw_semantic_objects_on_bev(
-                annotated_bev,
-                semantic_objects,
-            )
-            if bev_candidates:
-                annotated_bev = annotate_bev_candidates(
-                    annotated_bev,
-                    bev_candidates,
+                    "%s candidates generated: %d"
+                    % (
+                        "HSGM BEV" if using_hsgm else "Local BEV",
+                        len(bev_candidates),
+                    )
                 )
             encoded_bev = cv2.imencode(
                 ".jpg",
@@ -3493,17 +3964,7 @@ class VlmPixelShadow(Node):
             )[1].tobytes()
             query_images.append(
                 {
-                    "label": (
-                        "IMAGE 2 BEV timestamp=%s age=%.2fs "
-                        "robot-centered top-down; forward=up; "
-                        "light grid=normalized coordinates; "
-                        "cyan numbered circles=valid candidate targets; "
-                        "teal fill=walkable road; yellow outline=road "
-                        "boundary; dark red=obstacle; magenta "
-                        "arrow+dot=robot position and heading; colored "
-                        "numbered circles and text labels=high-confidence "
-                        "YOLO semantic object instances"
-                    )
+                    "label": bev_label
                     % (
                         format_stamp(bev_header.stamp),
                         bev_age,
@@ -3512,8 +3973,12 @@ class VlmPixelShadow(Node):
                 }
             )
             frame_lines.append(
-                "BEV: %s (%.2fs before current)"
-                % (format_stamp(bev_header.stamp), bev_age)
+                "%s: %s (%.2fs before current)"
+                % (
+                    "HSGM GLOBAL BEV" if using_hsgm else "BEV",
+                    format_stamp(bev_header.stamp),
+                    bev_age,
+                )
             )
         if len(query_images) != 2:
             raise RuntimeError(
@@ -3539,7 +4004,11 @@ class VlmPixelShadow(Node):
             if 0 <= subtask_index < len(instruction_tasks)
             else None
         )
-        semantic_block = self.semantic_prompt_block(semantic_objects)
+        semantic_block = (
+            self.hsgm_semantic_prompt_block(semantic_objects)
+            if using_hsgm
+            else self.semantic_prompt_block(semantic_objects)
+        )
         subtask_active = current_subtask is not None
         if subtask_active:
             instruction_block = (
@@ -3581,23 +4050,42 @@ class VlmPixelShadow(Node):
                 "mission_complete 必须返回 false。\n"
             )
         if selection_mode == "bev":
-            selection_rule = (
-                "任务：结合 CURRENT_FRONT 和 BEV，在 BEV 上为机械狗选择"
-                "下一步要到达的道路位置点。BEV 是选点主视图，用于判断"
-                "道路连通性、边界和整体方向；CURRENT_FRONT 仅用于辅助"
-                "理解近景障碍和场景语义。候选点必须满足：1) 位于 BEV "
-                "青绿色可通行道路内，并与机械狗洋红色位置连通；2) 远离"
-                "黄色道路边界和暗红色障碍区域；3) 尽量靠近通道中心。"
-                "BEV 使用归一化坐标：左上角(0,0)，右下角(1,1)，"
-                "x向右增大，y向下增大；机械狗在(0.5,0.5)，上方为前进"
-                "方向。x<0.5为左侧，x>0.5为右侧，y<0.5为前方，"
-                "y>0.5为后方。图中浅灰色网格对应0.25、0.50、0.75。"
-                "图中带编号的青色圆点是程序生成的安全候选点，位于青绿色"
-                "道路内部。必须从这些编号中选择一个，并返回 candidate_id。"
-                "不得选择未编号位置、黑色背景、黄色边界或暗红色障碍区域。"
-                "如果没有看到任何编号候选点，不要猜测坐标，应返回旋转或"
-                "后退指令。candidate_id=3 只是JSON格式示例，不得默认照抄。"
-            )
+            if using_hsgm:
+                selection_rule = (
+                    "任务：把 IMAGE 2 的 HSGM 全局 BEV 作为选点主视图，"
+                    "结合 CURRENT_FRONT 为机械狗选择下一步要到达的位置。"
+                    "HSGM BEV 是固定世界方向俯视图，不是以机械狗为中心"
+                    "旋转的图；蓝色箭头表示机械狗当前位置和朝向。"
+                    "浅灰色是可通行区域，黑色是障碍物，白色斜纹区域是"
+                    "未知、不可作为目标。彩色菱形和 S 编号表示物体类别"
+                    "与全局位置，选路时应避开这些物体。"
+                    "青色带编号圆点是程序从全局可通行区域采样、经过连通性"
+                    "和障碍净空检查的安全候选航点。必须从图中实际存在的"
+                    "编号中选择一个，并返回 candidate_id；候选点已经在"
+                    "地图和避障约束内，不要因为颜色风格或朝向变化而拒绝"
+                    "所有候选。不得选择未编号位置、黑色障碍或白色斜纹未知"
+                    "区域。如果没有看到任何青色编号候选点，不要猜测，应"
+                    "返回原地旋转或后退。candidate_id=3 只是JSON格式示例，"
+                    "不得默认照抄。"
+                )
+            else:
+                selection_rule = (
+                    "任务：结合 CURRENT_FRONT 和 BEV，在 BEV 上为机械狗选择"
+                    "下一步要到达的道路位置点。BEV 是选点主视图，用于判断"
+                    "道路连通性、边界和整体方向；CURRENT_FRONT 仅用于辅助"
+                    "理解近景障碍和场景语义。候选点必须满足：1) 位于 BEV "
+                    "青绿色可通行道路内，并与机械狗洋红色位置连通；2) 远离"
+                    "黄色道路边界和暗红色障碍区域；3) 尽量靠近通道中心。"
+                    "BEV 使用归一化坐标：左上角(0,0)，右下角(1,1)，"
+                    "x向右增大，y向下增大；机械狗在(0.5,0.5)，上方为前进"
+                    "方向。x<0.5为左侧，x>0.5为右侧，y<0.5为前方，"
+                    "y>0.5为后方。图中浅灰色网格对应0.25、0.50、0.75。"
+                    "图中带编号的青色圆点是程序生成的安全候选点，位于青绿色"
+                    "道路内部。必须从这些编号中选择一个，并返回 candidate_id。"
+                    "不得选择未编号位置、黑色背景、黄色边界或暗红色障碍区域。"
+                    "如果没有看到任何编号候选点，不要猜测坐标，应返回旋转或"
+                    "后退指令。candidate_id=3 只是JSON格式示例，不得默认照抄。"
+                )
             candidate_json = (
                 '{"walkable":true,"candidate_id":3,'
                 '"action":"none","backup_required":false,'
@@ -3635,11 +4123,35 @@ class VlmPixelShadow(Node):
             query_image,
             [cv2.IMWRITE_JPEG_QUALITY, 90],
         )
+        if using_hsgm:
+            bev_intro = (
+                "图2 HSGM GLOBAL BEV 是固定世界方向的全局分层俯视图；"
+                "浅灰色为可通行区域，黑色为障碍，白色斜纹为未知区域，"
+                "彩色菱形 S 编号为语义物体类别与位置，青色编号圆点为"
+                "安全候选航点，蓝色箭头为机械狗位置和朝向。"
+            )
+            bev_scene_explanation = (
+                "HSGM 全局 BEV 含义：浅灰色区域可通行；黑色区域是障碍；"
+                "白色斜纹是未观测或未知区域，不能进入；蓝色箭头为机器人"
+                "当前位置与朝向；彩色菱形及 S 编号文字是跨帧维护的语义"
+                "物体类别和位置；青色编号圆点是经过全局地图连通性和障碍"
+                "净空验证的候选航点；黄色 TARGET 是已选择目标。"
+            )
+        else:
+            bev_intro = "图2 BEV 是机械狗周围道路结构的俯视图。"
+            bev_scene_explanation = (
+                "\nBEV图含义：图像以机械狗为中心，上方为前进方向；青绿色填充"
+                "区域是可通行道路，亮黄色粗线是道路边界，暗红色区域是障碍物或"
+                "不可通行区域，洋红色圆点表示机械狗当前位置，洋红色箭头表示其"
+                "朝向。彩色编号圆点及文字标签是已投影的高置信度语义物体实例，"
+                "应结合类别避开相应物体。黄色边界以外、暗红色区域和深色背景"
+                "都不是可通行道路。"
+            )
         prompt = (
             "下面按顺序附上两张图：\n%s\n"
             "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
-            "图2 BEV 是机械狗周围道路结构的俯视图。\n"
-            % "\n".join(frame_lines)
+            "%s\n"
+            % ("\n".join(frame_lines), bev_intro)
         ) + instruction_block + semantic_block + selection_rule + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
             "如果没有任何可靠候选点，不要猜测坐标。若 BEV 显示青绿色道路在"
@@ -3667,12 +4179,7 @@ class VlmPixelShadow(Node):
             '{"walkable":false,"action":"stop","backup_required":false,'
             '"mission_complete":true,"confidence":0.9,'
             '"reason":"已到达指令目标"}'
-            "\nBEV图含义：图像以机械狗为中心，上方为前进方向；青绿色填充"
-            "区域是可通行道路，亮黄色粗线是道路边界，暗红色区域是障碍物或"
-            "不可通行区域，洋红色圆点表示机械狗当前位置，洋红色箭头表示其"
-            "朝向。彩色编号圆点及文字标签是已投影的高置信度语义物体实例，"
-            "应结合类别避开相应物体。黄色边界以外、暗红色区域和深色背景"
-            "都不是可通行道路。"
+            + bev_scene_explanation
             + output_note
         )
         self.get_logger().info(
@@ -3706,6 +4213,8 @@ class VlmPixelShadow(Node):
                             "candidate_id=%s 不存在" % candidate_id
                         )
                 elif (
+                    not using_hsgm
+                    and
                     "bev_x" in decision
                     and "bev_y" in decision
                     and bev_image is not None
@@ -3736,9 +4245,9 @@ class VlmPixelShadow(Node):
                 )
                 correction_prompt = prompt + (
                     "\n上一次返回的 BEV 选点无效：%s。请重新观察 "
-                    "IMAGE 2 BEV 中带编号的青色圆点，必须选择一个实际"
+                    "IMAGE 2 中带编号的青色候选圆点，必须选择一个实际"
                     "存在的 candidate_id，不要照抄示例编号，也不要返回"
-                    "未编号位置、黑色背景、黄色边界或暗红色障碍区域。"
+                    "未编号位置、黑色障碍、黄色边界或白色未知区域。"
                     "如果没有编号候选点，返回旋转或后退。严格按原 JSON "
                     "格式输出。\n" % retry_reason
                 )
@@ -3806,6 +4315,7 @@ class VlmPixelShadow(Node):
         if action in ("backup", "reverse", "back") or backup_required:
             with self.lock:
                 self.bev_display_target = None
+                self.hsgm_display_target = None
             requested = decision.get(
                 "backup_distance_m",
                 decision.get("distance_m", self.args.backup_distance),
@@ -3839,6 +4349,7 @@ class VlmPixelShadow(Node):
         if action == "rotate" or not walkable:
             with self.lock:
                 self.bev_display_target = None
+                self.hsgm_display_target = None
             angle = decision.get(
                 "rotate_deg",
                 decision.get("rotation_deg", 30.0),
@@ -3875,6 +4386,147 @@ class VlmPixelShadow(Node):
 
         if selection_mode == "bev":
             candidate_id = decision.get("candidate_id")
+            if using_hsgm:
+                if candidate_id is None:
+                    raise RuntimeError(
+                        "HSGM selection requires candidate_id"
+                    )
+                try:
+                    candidate_id = int(candidate_id)
+                except (TypeError, ValueError):
+                    candidate_id = -1
+                selected_candidate = next(
+                    (
+                        item
+                        for item in bev_candidates
+                        if int(item["id"]) == candidate_id
+                    ),
+                    None,
+                )
+                if selected_candidate is None:
+                    raise RuntimeError(
+                        "VLM selected nonexistent HSGM candidate_id=%s"
+                        % candidate_id
+                    )
+                target = np.array(
+                    [
+                        float(selected_candidate["world_x"]),
+                        float(selected_candidate["world_y"]),
+                        float(selected_candidate.get("world_z", 0.0)),
+                    ],
+                    dtype=np.float64,
+                )
+                try:
+                    normal, offset, _ = self.ground_plane()
+                    if abs(float(normal[2])) > 1e-4:
+                        target[2] = -(
+                            offset
+                            + normal[0] * target[0]
+                            + normal[1] * target[1]
+                        ) / normal[2]
+                except Exception:
+                    pass
+                if latest_odom is not None:
+                    position = latest_odom.pose.pose.position
+                    robot_origin = np.array(
+                        [
+                            float(position.x),
+                            float(position.y),
+                            float(position.z),
+                        ],
+                        dtype=np.float64,
+                    )
+                else:
+                    robot_origin = np.array(
+                        [
+                            float(bev_meta.get("robot_x", 0.0)),
+                            float(bev_meta.get("robot_y", 0.0)),
+                            float(bev_meta.get("robot_z", 0.0)),
+                        ],
+                        dtype=np.float64,
+                    )
+                target_distance = math.hypot(
+                    float(target[0] - robot_origin[0]),
+                    float(target[1] - robot_origin[1]),
+                )
+                if target_distance < max(self.args.min_target_range, 0.2):
+                    raise RuntimeError(
+                        "selected HSGM point is too close: %.3f m"
+                        % target_distance
+                    )
+                if target_distance > self.args.max_target_distance:
+                    raise RuntimeError(
+                        "selected HSGM point is too far: %.3f m > %.3f m"
+                        % (
+                            target_distance,
+                            self.args.max_target_distance,
+                        )
+                    )
+                map_left, map_top, map_size, _ = bev_meta["map_rect"]
+                scale = (
+                    float(bev_image.shape[1])
+                    / float(max(1, int(bev_meta.get("size", 1))))
+                )
+                hsgm_u = (
+                    float(map_left)
+                    + float(selected_candidate["bev_x"])
+                    * (float(map_size) - 1.0)
+                ) * scale
+                hsgm_v = (
+                    float(map_top)
+                    + float(selected_candidate["bev_y"])
+                    * (float(map_size) - 1.0)
+                ) * scale
+                with self.lock:
+                    self.bev_display_target = None
+                    self.hsgm_display_target = (
+                        float(target[0]),
+                        float(target[1]),
+                    )
+                return {
+                    "ok": True,
+                    "walkable": True,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "bev_pixel": [
+                        int(round(hsgm_u)),
+                        int(round(hsgm_v)),
+                    ],
+                    "bev_pixel_normalized": [
+                        round(float(selected_candidate["bev_x"]), 5),
+                        round(float(selected_candidate["bev_y"]), 5),
+                    ],
+                    "candidate_id": candidate_id,
+                    "coordinate_space": "hsgm_global_world_aligned",
+                    "target_xyz": [
+                        round(float(value), 4) for value in target
+                    ],
+                    "robot_origin": [
+                        round(float(value), 4)
+                        for value in robot_origin
+                    ],
+                    "range_origin": self.args.distance_frame,
+                    "target_source": "hsgm_waypoint",
+                    "target_distance_m": round(target_distance, 3),
+                    "target_slant_range_m": round(target_distance, 3),
+                    "bev_forward_m": selected_candidate.get(
+                        "forward_m",
+                    ),
+                    "bev_left_m": selected_candidate.get("left_m"),
+                    "bev_road_support": 1.0,
+                    "tf_latest": False,
+                    "confidence": max(
+                        0.0,
+                        min(
+                            1.0,
+                            float(decision.get("confidence", 0.0)),
+                        ),
+                    ),
+                    "reason": str(
+                        decision.get("reason", "")
+                    )[:80],
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
             if candidate_id is not None:
                 try:
                     candidate_id = int(candidate_id)
@@ -3983,6 +4635,7 @@ class VlmPixelShadow(Node):
             )
         with self.lock:
             self.bev_display_target = None
+            self.hsgm_display_target = None
         x_norm = float(decision["x"])
         y_norm = float(decision["y"])
         if x_norm > 1.0 or y_norm > 1.0:
@@ -5135,6 +5788,69 @@ def main():
         help="total BEV width in metres, matching bev_map_node",
     )
     parser.add_argument(
+        "--global-bev-image-topic",
+        default="/bev_map/global_image",
+    )
+    parser.add_argument(
+        "--global-bev-meta-topic",
+        default="/bev_map/global_meta",
+    )
+    parser.add_argument(
+        "--hsgm-image-topic",
+        default="/bev_map/hsgm_image",
+    )
+    parser.add_argument(
+        "--hsgm-meta-topic",
+        default="/bev_map/hsgm_meta",
+    )
+    parser.add_argument(
+        "--hsgm-output-size",
+        type=int,
+        default=768,
+        help="size of the published HSGM-style VLM BEV map",
+    )
+    parser.add_argument(
+        "--hsgm-vlm-image-width",
+        type=int,
+        default=512,
+        help="maximum HSGM image width sent to the VLM",
+    )
+    parser.add_argument(
+        "--hsgm-candidate-min-range-m",
+        type=float,
+        default=1.2,
+    )
+    parser.add_argument(
+        "--hsgm-candidate-max-range-m",
+        type=float,
+        default=4.5,
+    )
+    parser.add_argument(
+        "--hsgm-max-candidates",
+        type=int,
+        default=12,
+    )
+    parser.add_argument(
+        "--hsgm-semantic-merge-distance",
+        type=float,
+        default=0.75,
+    )
+    parser.add_argument(
+        "--hsgm-semantic-hold-seconds",
+        type=float,
+        default=180.0,
+    )
+    parser.add_argument(
+        "--hsgm-semantic-max-objects",
+        type=int,
+        default=24,
+    )
+    parser.add_argument(
+        "--hsgm-semantic-clearance-m",
+        type=float,
+        default=0.5,
+    )
+    parser.add_argument(
         "--vlm-jpeg-quality",
         type=int,
         default=60,
@@ -5196,6 +5912,22 @@ def main():
         or args.vlm_image_width <= 0
         or args.bev_image_width <= 0
         or args.bev_range_m <= 0.1
+        or args.hsgm_output_size < 512
+        or args.hsgm_vlm_image_width <= 0
+        or args.hsgm_candidate_min_range_m <= 0.0
+        or (
+            args.hsgm_candidate_max_range_m
+            <= args.hsgm_candidate_min_range_m
+        )
+        or (
+            args.hsgm_candidate_max_range_m
+            > args.max_target_distance
+        )
+        or args.hsgm_max_candidates <= 0
+        or args.hsgm_semantic_merge_distance <= 0.0
+        or args.hsgm_semantic_hold_seconds <= 0.0
+        or args.hsgm_semantic_max_objects <= 0
+        or args.hsgm_semantic_clearance_m < 0.0
         or args.vlm_jpeg_quality < 1
         or args.vlm_jpeg_quality > 100
         or args.detection_poll_interval <= 0.0
