@@ -78,8 +78,6 @@ The default server accepts clients without an IP filter. Set
 IP separated by commas so each operator can connect to the same server.
 Stopping one workstation's SCAN stack leaves this shared Go2 bridge available
 for other connected workstations; each station stops only its local client.
-Set `SCAN_STOP_SHARED_BRIDGE=1` only when deliberately shutting down the shared
-Go2 bridge for every workstation.
 
 Each client can limit the uplink topics it receives:
 
@@ -119,6 +117,21 @@ absolute uncertainty. The node then converts LiDAR odometry from that desktop
 anchor into estimated indoor latitude/longitude and shows the distance from the
 fixed anchor. Moving the desktop later does not change this saved anchor.
 Override the file path with `SCAN_INDOOR_ANCHOR_FILE`.
+
+The local and global BEV maps use Cartographer-style log-odds occupancy grids.
+Each fused LiDAR scan supplies hit updates for elevated obstacles and miss
+updates along free-space rays plus observed ground returns. Probabilities are
+clamped, allowing later free rays to clear temporary obstacles. The local BEV
+maintains a 24 m, 5 cm rolling active submap and copies the overlap when the
+robot nears an edge. The rolled-out submap is retained as immutable history;
+the global BEV composites all finished submaps with the current active submap.
+Overlapping cells use confidence-aware fusion: unknown or weak evidence never
+erases history, matching signs keep the stronger confidence, confirmed obstacles
+override historical free space, and historical obstacles require confirmed free
+observations before they are cleared. `cartographer_bev_map.py` contains this
+ROS-free mapping logic and `test_cartographer_bev_map.py` covers ray insertion,
+overlap preservation, completed-submap history, confidence-gated updates and
+stale-obstacle clearing.
 
 The global BEV viewer supports two-stage target navigation. Clicking a green
 road cell publishes `/bev_map/clicked_goal`; the panel then offers

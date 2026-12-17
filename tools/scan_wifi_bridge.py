@@ -21,7 +21,7 @@ import zlib
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
@@ -378,6 +378,17 @@ def synchronize_clock(conn):
     return offset_s, subscriptions
 
 
+class BatteryStateNode(Node):
+    def __init__(self, on_low_state):
+        super().__init__("scan_wifi_battery_state")
+        self.create_subscription(
+            LowState,
+            "/lowstate",
+            on_low_state,
+            make_qos("sensor"),
+        )
+
+
 class ServerNode(Node):
     def __init__(self):
         super().__init__("scan_wifi_state_server")
@@ -385,31 +396,21 @@ class ServerNode(Node):
         self.last_emit = {}
         self.last_battery_publish = 0.0
         self.battery_logged = False
+        self.battery_spec = next(
+            topic for topic in UPLINK if topic.name == "/go2/battery_percent"
+        )
         self._downlink_lock = threading.Lock()
         self.downlink = {topic.name: topic for topic in DOWNLINK}
         self.downlink_publishers = {
             topic.name: self.create_publisher(topic.message_cls, topic.name, make_qos("reliable"))
             for topic in DOWNLINK
         }
-        self.battery_pub = self.create_publisher(
-            Float32,
-            "/go2/battery_percent",
-            make_qos("reliable"),
-        )
-        if LowState is not None:
-            self.create_subscription(
-                LowState,
-                "/lowstate",
-                self.on_low_state,
-                make_qos("sensor"),
-                callback_group=ReentrantCallbackGroup(),
-            )
-        else:
-            self.get_logger().warning(
-                "unitree_go LowState is unavailable; battery display disabled"
-            )
-
         for topic in UPLINK:
+            # Battery state is forwarded directly from LowState. Creating a
+            # second subscription to our own generated topic does not loop
+            # messages back on all CycloneDDS configurations.
+            if topic.name == "/go2/battery_percent":
+                continue
             group = ReentrantCallbackGroup()
             self.create_subscription(
                 topic.message_cls,
@@ -427,7 +428,7 @@ class ServerNode(Node):
         self.last_battery_publish = now
         battery = Float32()
         battery.data = float(max(0, min(100, msg.bms_state.soc)))
-        self.battery_pub.publish(battery)
+        self.on_uplink(self.battery_spec, battery)
         if not self.battery_logged:
             self.battery_logged = True
             self.get_logger().info(
@@ -546,6 +547,23 @@ def run_server(args):
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
+    battery_node = None
+    battery_executor = None
+    battery_thread = None
+    if LowState is not None:
+        battery_node = BatteryStateNode(node.on_low_state)
+        battery_executor = SingleThreadedExecutor()
+        battery_executor.add_node(battery_node)
+        battery_thread = threading.Thread(
+            target=battery_executor.spin,
+            name="bridge-battery",
+            daemon=True,
+        )
+        battery_thread.start()
+    else:
+        node.get_logger().warning(
+            "unitree_go LowState is unavailable; battery display disabled"
+        )
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -585,6 +603,12 @@ def run_server(args):
         server.close()
         for thread in client_threads:
             thread.join(timeout=1.0)
+        if battery_executor is not None:
+            battery_executor.shutdown()
+        if battery_thread is not None:
+            battery_thread.join(timeout=2.0)
+        if battery_node is not None:
+            battery_node.destroy_node()
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():

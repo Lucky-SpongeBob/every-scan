@@ -3,13 +3,13 @@ closed_loop_controller:
     use_sim_time: false
     time_forward: 0.8
     heading_error_threshold: 0.8
-    kp_pos: 0.8
-    kp_yaw: 1.5
-    max_vx: 0.75
-    max_vy: 0.35
-    max_vyaw: 1.0
+    kp_pos: 0.6
+    kp_yaw: 1.2
+    max_vx: 0.40
+    max_vy: 0.18
+    max_vyaw: 0.65
     finish_dist: 0.15
-    recovery_speed: 0.15
+    recovery_speed: 0.12
     recovery_max_distance: 0.6
 
 open_loop_controller:
@@ -32,9 +32,9 @@ go2_kinematic_sim:
     init_y: 1.0
     init_z: 0.3
     init_yaw: 0.0
-    max_vx: 0.75
-    max_vy: 0.35
-    max_vyaw: 1.0
+    max_vx: 0.40
+    max_vy: 0.18
+    max_vyaw: 0.65
     cmd_timeout: 0.3
     sim_rate: 100.0
     publish_tf: true
@@ -45,9 +45,9 @@ go2_gait_publisher:
   ros__parameters:
     use_sim_time: false
     rate: 60.0
-    gait_frequency: 2.2
+    gait_frequency: 1.8
     min_walk_speed: 0.05
-    max_walk_speed: 1.0
+    max_walk_speed: 0.55
     always_trot: false
     hip_swing: 0.08
     thigh_swing: 0.32

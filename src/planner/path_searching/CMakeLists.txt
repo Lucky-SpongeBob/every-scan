@@ -23,4 +23,12 @@ install(TARGETS path_searching EXPORT export_path_searching
 install(DIRECTORY include/ DESTINATION include)
 ament_export_targets(export_path_searching HAS_LIBRARY_TARGET)
 ament_export_dependencies(Eigen3 plan_env rclcpp)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_dyn_a_star test/test_dyn_a_star.cpp)
+  target_link_libraries(test_dyn_a_star path_searching)
+  ament_target_dependencies(test_dyn_a_star rclcpp plan_env)
+endif()
+
 ament_package()

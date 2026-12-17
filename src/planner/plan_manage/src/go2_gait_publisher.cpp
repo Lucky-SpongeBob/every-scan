@@ -17,7 +17,7 @@ public:
     const double rate = declare_parameter<double>("rate", 60.0);
     gait_frequency_ = declare_parameter<double>("gait_frequency", 2.2);
     min_walk_speed_ = declare_parameter<double>("min_walk_speed", 0.05);
-    max_walk_speed_ = declare_parameter<double>("max_walk_speed", 1.0);
+    max_walk_speed_ = declare_parameter<double>("max_walk_speed", 0.55);
     always_trot_ = declare_parameter<bool>("always_trot", false);
     hip_swing_ = declare_parameter<double>("hip_swing", 0.08);
     thigh_swing_ = declare_parameter<double>("thigh_swing", 0.32);
@@ -130,7 +130,7 @@ private:
   sensor_msgs::msg::JointState joint_msg_;
   rclcpp::Time last_odom_time_{0, 0, RCL_ROS_TIME};
   double horizontal_speed_{0.0}, last_odom_x_{0.0}, last_odom_y_{0.0};
-  double gait_frequency_{2.2}, min_walk_speed_{0.05}, max_walk_speed_{1.0};
+  double gait_frequency_{1.8}, min_walk_speed_{0.05}, max_walk_speed_{0.55};
   double hip_swing_{0.08}, thigh_swing_{0.32}, calf_swing_{0.42};
   bool always_trot_{false}, has_odom_{false}, has_prev_pose_{false};
 };

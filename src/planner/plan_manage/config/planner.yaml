@@ -15,7 +15,7 @@ scan_planner_node:
     fsm.recovery_max_attempts: 2
     fsm.recovery_backup_distance: 0.35
     fsm.recovery_min_distance: 0.12
-    fsm.recovery_speed: 0.15
+    fsm.recovery_speed: 0.12
     fsm.recovery_timeout: 5.0
 
     grid_map.resolution: 0.05
@@ -61,9 +61,14 @@ scan_planner_node:
     grid_map.vis_height: 0.3
     grid_map.show_occ_time: false
 
-    manager.max_vel: 0.75
-    manager.max_acc: 0.5
-    manager.max_jerk: 4.0
+    path_searching.preferred_clearance_m: 0.85
+    path_searching.clearance_weight: 4.0
+    path_searching.turn_weight: 0.65
+    path_searching.max_clearance_m: 1.5
+
+    manager.max_vel: 0.40
+    manager.max_acc: 0.25
+    manager.max_jerk: 2.0
     manager.control_points_distance: 0.2
     manager.feasibility_tolerance: 0.5
     manager.planning_horizon: 5.0
@@ -73,8 +78,8 @@ scan_planner_node:
     optimization.lambda_feasibility: 0.1
     optimization.lambda_fitness: 1.0
     optimization.dist0: 0.2
-    optimization.max_vel: 0.75
-    optimization.max_acc: 0.5
+    optimization.max_vel: 0.40
+    optimization.max_acc: 0.25
     optimization.vel_tolerance: 1.0
     optimization.acc_tolerance: 2.0
     optimization.order: 3

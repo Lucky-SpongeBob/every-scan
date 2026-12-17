@@ -1,0 +1,214 @@
+from pathlib import Path
+import sys
+
+import numpy as np
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from cartographer_bev_map import (  # noqa: E402
+    CartographerBEVMapper,
+    project_scan_to_local_view,
+)
+
+
+def test_ray_insertion_marks_road_and_obstacle():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=10.0,
+        global_resolution=0.1,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    points = np.zeros((40, 3), dtype=np.float64)
+    points[:20, 0] = 1.0
+    points[:20, 2] = -0.1
+    points[20:, 0] = 2.0
+    points[20:, 1] = 0.05
+    points[20:, 2] = 0.5
+    assert mapper.insert_scan(points, (0.0, 0.0, 0.1, 0.0))
+
+    road, obstacle = mapper.local_masks(
+        (0.0, 0.0, 0.1, 0.0),
+        range_m=6.0,
+        size=120,
+    )
+    center = 60
+    pixels_per_m = 120 / 6.0
+    assert road[int(round(center - 0.5 * pixels_per_m)), center] == 255
+    assert obstacle[
+        int(round(center - 2.0 * pixels_per_m)),
+        center,
+    ] == 255
+
+
+def test_local_pointcloud_projection_keeps_obstacles_behind_robot():
+    points = np.zeros((60, 3), dtype=np.float64)
+    points[:30, 0] = -1.0
+    points[:30, 1] = np.linspace(-0.5, 0.5, 30)
+    points[:30, 2] = 0.0
+    points[30:, 0] = -2.0
+    points[30:, 1] = 0.0
+    points[30:, 2] = 0.5
+
+    layers = project_scan_to_local_view(
+        points,
+        sensor_pose=(0.0, 0.0, 0.1, 0.0),
+        robot_pose=(0.0, 0.0, 0.0, 0.0),
+        image_size=120,
+        view_range_m=6.0,
+    )
+    assert layers is not None
+    ground, obstacle = layers
+    center = 60
+    pixels_per_m = 120 / 6.0
+    behind_obstacle_row = int(round(center + 2.0 * pixels_per_m))
+    assert obstacle[behind_obstacle_row, center] == 255
+    assert ground[center, center] == 0
+
+
+def test_recenter_preserves_overlapping_submap_cells():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=6.0,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    mapper._ensure_maps((0.0, 0.0, 0.0, 0.0))
+    old = mapper.local_grid
+    old.values[30, 45] = 2.5
+    mapper._maybe_recenter_local(4.0, 0.0)
+    new = mapper.local_grid
+    world_x = old.origin_x + 45.5 * old.resolution
+    world_y = old.origin_y + 30.5 * old.resolution
+    scores, inside = new.sample_world(
+        np.asarray([world_x]),
+        np.asarray([world_y]),
+    )
+    assert inside[0]
+    assert scores[0] == 2.5
+
+
+def test_miss_updates_can_clear_stale_obstacle():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=10.0,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    mapper._ensure_maps((0.0, 0.0, 0.0, 0.0))
+    grid = mapper.local_grid
+    grid.values[40, 60] = 1.0
+    world_x = grid.origin_x + 60.5 * grid.resolution
+    world_y = grid.origin_y + 40.5 * grid.resolution
+    grid.update_world(
+        np.asarray([world_x]),
+        np.asarray([world_y]),
+        mapper.miss_delta,
+    )
+    assert grid.values[40, 60] < 1.0
+
+
+def test_global_probability_map_clears_removed_obstacle_with_free_ray():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=10.0,
+        global_resolution=0.1,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    obstacle_scan = np.zeros((40, 3), dtype=np.float64)
+    obstacle_scan[:20, 0] = 3.0
+    obstacle_scan[:20, 2] = 0.0
+    obstacle_scan[20:, 0] = 2.0
+    obstacle_scan[20:, 2] = 0.5
+    assert mapper.insert_scan(obstacle_scan, (0.0, 0.0, 0.1, 0.0))
+
+    clear_scan = np.zeros((40, 3), dtype=np.float64)
+    clear_scan[:, 0] = 3.0
+    clear_scan[:, 2] = 0.0
+    assert mapper.insert_scan(clear_scan, (0.0, 0.0, 0.1, 0.0))
+    scores, inside = mapper.sample_global(
+        np.asarray([2.05, 3.05]),
+        np.asarray([0.05, 0.05]),
+    )
+    assert inside.all()
+    assert scores[0] < mapper.occupied_threshold
+    assert scores[1] <= mapper.free_threshold
+
+
+def test_global_composite_preserves_history_and_new_submap_updates_overlap():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=6.0,
+        global_resolution=0.1,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    obstacle_scan = np.zeros((40, 3), dtype=np.float64)
+    obstacle_scan[:20, 0] = 3.0
+    obstacle_scan[:20, 2] = 0.0
+    obstacle_scan[20:, 0] = 2.0
+    obstacle_scan[20:, 2] = 0.5
+    assert mapper.insert_scan(obstacle_scan, (0.0, 0.0, 0.1, 0.0))
+    before, inside = mapper.sample_global(
+        np.asarray([2.05]),
+        np.asarray([0.05]),
+    )
+    assert inside[0]
+    assert before[0] >= mapper.occupied_threshold
+
+    mapper._maybe_recenter_local(4.0, 0.0)
+    assert len(mapper.finished_submaps) == 1
+    retained, inside = mapper.sample_global(
+        np.asarray([2.05]),
+        np.asarray([0.05]),
+    )
+    assert inside[0]
+    assert retained[0] == before[0]
+
+    clear_scan = np.zeros((40, 3), dtype=np.float64)
+    clear_scan[:, 0] = -2.0
+    clear_scan[:, 2] = 0.0
+    assert mapper.insert_scan(clear_scan, (4.0, 0.0, 0.1, 0.0))
+    weak_update, inside = mapper.sample_global(
+        np.asarray([2.05]),
+        np.asarray([0.05]),
+    )
+    assert inside[0]
+    assert weak_update[0] == retained[0]
+
+    for _ in range(3):
+        assert mapper.insert_scan(clear_scan, (4.0, 0.0, 0.1, 0.0))
+    confirmed_update, inside = mapper.sample_global(
+        np.asarray([2.05]),
+        np.asarray([0.05]),
+    )
+    assert inside[0]
+    assert confirmed_update[0] <= mapper.free_threshold
+
+
+def test_confirmed_new_obstacle_overrides_historical_free_space():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=6.0,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    mapper._ensure_maps((0.0, 0.0, 0.0, 0.0))
+    old = mapper.local_grid
+    old_ix = int((2.05 - old.origin_x) / old.resolution)
+    old_iy = int((0.05 - old.origin_y) / old.resolution)
+    old.values[old_iy, old_ix] = -2.0
+    mapper._maybe_recenter_local(4.0, 0.0)
+    new = mapper.local_grid
+    new_ix = int((2.05 - new.origin_x) / new.resolution)
+    new_iy = int((0.05 - new.origin_y) / new.resolution)
+    new.values[new_iy, new_ix] = mapper.hit_delta
+    scores, inside = mapper.sample_global(
+        np.asarray([2.05]),
+        np.asarray([0.05]),
+    )
+    assert inside[0]
+    assert scores[0] >= mapper.occupied_threshold

@@ -1,5 +1,6 @@
 // #include <fstream>
 #include <plan_manage/planner_manager.h>
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -37,6 +38,61 @@ namespace scan_planner
       points.front()(2) = start_z;
       points.back()(2) = target_z;
     }
+
+    std::vector<Eigen::Vector3d> resampleGuidePath(
+        const std::vector<Eigen::Vector3d> &path,
+        const double spacing,
+        const size_t max_points)
+    {
+      if (path.size() < 2 || spacing <= 1e-6 || max_points < 2)
+        return {};
+
+      std::vector<double> cumulative(path.size(), 0.0);
+      for (size_t i = 1; i < path.size(); ++i)
+      {
+        cumulative[i] =
+            cumulative[i - 1] + (path[i] - path[i - 1]).norm();
+      }
+      const double total_length = cumulative.back();
+      if (total_length <= 1e-4)
+        return {};
+
+      const size_t segment_count = std::min(
+          max_points - 1,
+          static_cast<size_t>(
+              std::max(1.0, std::ceil(total_length / spacing))));
+      std::vector<Eigen::Vector3d> sampled;
+      sampled.reserve(segment_count + 1);
+      size_t path_index = 1;
+      for (size_t sample_index = 0;
+           sample_index <= segment_count;
+           ++sample_index)
+      {
+        const double distance =
+            total_length * static_cast<double>(sample_index) /
+            static_cast<double>(segment_count);
+        while (path_index + 1 < path.size() &&
+               cumulative[path_index] < distance)
+        {
+          ++path_index;
+        }
+        const double segment_length =
+            cumulative[path_index] - cumulative[path_index - 1];
+        const double ratio = segment_length > 1e-8
+            ? std::clamp(
+                  (distance - cumulative[path_index - 1]) /
+                      segment_length,
+                  0.0,
+                  1.0)
+            : 0.0;
+        sampled.push_back(
+            (1.0 - ratio) * path[path_index - 1] +
+            ratio * path[path_index]);
+      }
+      sampled.front() = path.front();
+      sampled.back() = path.back();
+      return sampled;
+    }
   } // namespace
 
   // SECTION interfaces for setup and query
@@ -71,6 +127,11 @@ namespace scan_planner
     bspline_optimizer_rebound_->setEnvironment(grid_map_);
     bspline_optimizer_rebound_->a_star_.reset(new AStar);
     bspline_optimizer_rebound_->a_star_->initGridMap(grid_map_, Eigen::Vector3i(200, 200, 100));
+    bspline_optimizer_rebound_->a_star_->setGuidanceParameters(
+        get_double("path_searching.preferred_clearance_m", 0.85),
+        get_double("path_searching.clearance_weight", 4.0),
+        get_double("path_searching.turn_weight", 0.65),
+        get_double("path_searching.max_clearance_m", 1.5));
 
     visualization_ = vis;
   }
@@ -248,7 +309,30 @@ namespace scan_planner
       }
     } while (flag_regenerate);
 
+    // A* is also used as the full local guide, not only as a collision repair.
+    // Its clearance and turn penalties keep the guide near the corridor center;
+    // the B-spline optimizer then smooths this guide while preserving safety.
+    const auto a_star_ret =
+        bspline_optimizer_rebound_->a_star_->AstarSearch(
+            grid_map_->getResolution(),
+            start_pt,
+            local_target_pt);
+    if (a_star_ret == ASTAR_RET::SUCCESS)
+    {
+      auto guide_points = resampleGuidePath(
+          bspline_optimizer_rebound_->a_star_->getPath(),
+          std::max(pp_.ctrl_pt_dist, grid_map_->getResolution()),
+          80);
+      if (guide_points.size() >= 7)
+      {
+        guide_points.front() = start_pt;
+        guide_points.back() = local_target_pt;
+        point_set = std::move(guide_points);
+      }
+    }
+
     applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
+    bspline_optimizer_rebound_->ref_pts_ = point_set;
 
     Eigen::MatrixXd ctrl_pts;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);

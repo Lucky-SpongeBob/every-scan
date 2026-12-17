@@ -1,5 +1,7 @@
 #include "plan_env/grid_map.h"
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -510,10 +512,14 @@ void GridMap::projectDepthImage()
   // md_.proj_points_.clear();
   md_.proj_points_cnt = 0;
 
-  uint16_t *row_ptr;
-  // int cols = current_img_.cols, rows = current_img_.rows;
-  int cols = md_.depth_image_.cols;
-  int rows = md_.depth_image_.rows;
+  const int cols = md_.depth_width_;
+  const int rows = md_.depth_height_;
+  if (cols <= 0 || rows <= 0 ||
+      md_.depth_image_.size() <
+          static_cast<size_t>(cols) * static_cast<size_t>(rows))
+  {
+    return;
+  }
 
   double depth;
 
@@ -533,7 +539,10 @@ void GridMap::projectDepthImage()
 
   for (int v = mp_.depth_filter_margin_; v < rows - mp_.depth_filter_margin_; v += mp_.skip_pixel_)
   {
-    row_ptr = md_.depth_image_.ptr<uint16_t>(v) + mp_.depth_filter_margin_;
+    const uint16_t *row_ptr =
+        md_.depth_image_.data() +
+        static_cast<size_t>(v) * static_cast<size_t>(md_.depth_stride_) +
+        mp_.depth_filter_margin_;
 
     for (int u = mp_.depth_filter_margin_; u < cols - mp_.depth_filter_margin_; u += mp_.skip_pixel_)
     {
@@ -852,16 +861,71 @@ void GridMap::depthPoseCallback(sensor_msgs::msg::Image::ConstSharedPtr img,
     return;
 
   /* get depth image */
-  cv_bridge::CvImagePtr cv_ptr;
-  cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
-
-  if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1)
+  const int width = static_cast<int>(img->width);
+  const int height = static_cast<int>(img->height);
+  const bool is_float =
+      img->encoding == sensor_msgs::image_encodings::TYPE_32FC1;
+  const bool is_u16 =
+      img->encoding == sensor_msgs::image_encodings::TYPE_16UC1 ||
+      img->encoding == "mono16";
+  const size_t bytes_per_pixel = is_float ? sizeof(float) : sizeof(uint16_t);
+  if (width <= 0 || height <= 0 || (!is_float && !is_u16) ||
+      img->step < static_cast<uint32_t>(width * bytes_per_pixel) ||
+      img->data.size() <
+          static_cast<size_t>(height - 1) * img->step +
+              static_cast<size_t>(width) * bytes_per_pixel)
   {
-    (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, mp_.k_depth_scaling_factor_);
+    RCLCPP_WARN_THROTTLE(
+        node_->get_logger(), *node_->get_clock(), 1000,
+        "[GridMap] unsupported or truncated depth image encoding=%s size=%dx%d",
+        img->encoding.c_str(), width, height);
+    return;
   }
-  cv_ptr->image.copyTo(md_.depth_image_);
 
-  // std::cout << "depth: " << md_.depth_image_.cols << ", " << md_.depth_image_.rows << std::endl;
+  std::vector<uint16_t> depth_image(
+      static_cast<size_t>(width) * static_cast<size_t>(height),
+      0);
+  const uint16_t endian_probe = 1;
+  const bool host_big_endian =
+      *reinterpret_cast<const uint8_t *>(&endian_probe) == 0;
+  const bool swap_bytes = bool(img->is_bigendian) != host_big_endian;
+  for (int v = 0; v < height; ++v)
+  {
+    const uint8_t *row =
+        img->data.data() + static_cast<size_t>(v) * img->step;
+    for (int u = 0; u < width; ++u)
+    {
+      const uint8_t *pixel = row + static_cast<size_t>(u) * bytes_per_pixel;
+      if (is_float)
+      {
+        uint32_t bits = 0;
+        std::memcpy(&bits, pixel, sizeof(bits));
+        if (swap_bytes)
+          bits = __builtin_bswap32(bits);
+        float depth_m = 0.0f;
+        std::memcpy(&depth_m, &bits, sizeof(depth_m));
+        const double scaled =
+            static_cast<double>(depth_m) * mp_.k_depth_scaling_factor_;
+        depth_image[static_cast<size_t>(v) * width + u] =
+            std::isfinite(scaled) && scaled > 0.0
+                ? static_cast<uint16_t>(
+                      std::max(0.0, std::min(65535.0, std::round(scaled))))
+                : 0;
+      }
+      else
+      {
+        uint16_t depth_raw = 0;
+        std::memcpy(&depth_raw, pixel, sizeof(depth_raw));
+        if (swap_bytes)
+          depth_raw = __builtin_bswap16(depth_raw);
+        depth_image[static_cast<size_t>(v) * width + u] = depth_raw;
+      }
+    }
+  }
+  md_.depth_width_ = width;
+  md_.depth_height_ = height;
+  md_.depth_stride_ = width;
+  md_.depth_image_.swap(depth_image);
 
   /* get pose */
   const geometry_msgs::msg::Pose &sensor_pose = pose->pose.pose;

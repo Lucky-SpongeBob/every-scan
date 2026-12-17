@@ -34,13 +34,13 @@ public:
   {
     time_forward_ = declare_parameter<double>("time_forward", 0.8);
     heading_error_threshold_ = declare_parameter<double>("heading_error_threshold", 0.8);
-    kp_pos_ = declare_parameter<double>("kp_pos", 0.8);
-    kp_yaw_ = declare_parameter<double>("kp_yaw", 1.5);
-    max_vx_ = declare_parameter<double>("max_vx", 0.75);
-    max_vy_ = declare_parameter<double>("max_vy", 0.35);
-    max_vyaw_ = std::min(declare_parameter<double>("max_vyaw", 1.0), kMaxVYawLimit);
+    kp_pos_ = declare_parameter<double>("kp_pos", 0.6);
+    kp_yaw_ = declare_parameter<double>("kp_yaw", 1.2);
+    max_vx_ = declare_parameter<double>("max_vx", 0.40);
+    max_vy_ = declare_parameter<double>("max_vy", 0.18);
+    max_vyaw_ = std::min(declare_parameter<double>("max_vyaw", 0.65), kMaxVYawLimit);
     finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
-    recovery_speed_ = declare_parameter<double>("recovery_speed", 0.15);
+    recovery_speed_ = declare_parameter<double>("recovery_speed", 0.12);
     recovery_max_distance_ = declare_parameter<double>("recovery_max_distance", 0.6);
     if (recovery_speed_ <= 0.0 || recovery_max_distance_ <= 0.0)
       throw std::invalid_argument("recovery speed and distance must be positive");

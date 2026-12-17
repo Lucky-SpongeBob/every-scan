@@ -45,24 +45,26 @@ case "$API_BACKEND" in
     API_URL=${SCAN_VLM_API_URL:-http://127.0.0.1:8001/v1/chat/completions}
     API_MODEL=${SCAN_VLM_MODEL:-unsloth/Qwen3.5-27B-GGUF}
     if ! llama_health; then
-      ssh -o ConnectTimeout=5 -o BatchMode=yes "$LLAMA_SSH_HOST" true || \
-        die "无法 SSH 连接 llama.cpp 主机 $LLAMA_SSH_HOST"
-      stop_local_pgids "llama.cpp SSH tunnel" \
-        "ssh .* -L $LLAMA_LOCAL_PORT:127\\.0\\.0\\.1:$LLAMA_REMOTE_PORT $LLAMA_SSH_HOST" \
-        quiet
-      setsid -f ssh \
-        -o BatchMode=yes \
-        -o ExitOnForwardFailure=yes \
-        -o ServerAliveInterval=20 \
-        -o ServerAliveCountMax=3 \
-        -N -L "$LLAMA_LOCAL_PORT:127.0.0.1:$LLAMA_REMOTE_PORT" \
-        "$LLAMA_SSH_HOST" \
-        >"$LOCAL_LOG_DIR/llama_cpp_tunnel.log" 2>&1 </dev/null
-      for _ in 1 2 3 4 5; do
-        llama_health && break
-        sleep 1
-      done
-      llama_health || die "llama.cpp SSH 隧道未就绪"
+      if ssh -o ConnectTimeout=5 -o BatchMode=yes "$LLAMA_SSH_HOST" true; then
+        stop_local_pgids "llama.cpp SSH tunnel" \
+          "ssh .* -L $LLAMA_LOCAL_PORT:127\\.0\\.0\\.1:$LLAMA_REMOTE_PORT $LLAMA_SSH_HOST" \
+          quiet
+        setsid -f ssh \
+          -o BatchMode=yes \
+          -o ExitOnForwardFailure=yes \
+          -o ServerAliveInterval=20 \
+          -o ServerAliveCountMax=3 \
+          -N -L "$LLAMA_LOCAL_PORT:127.0.0.1:$LLAMA_REMOTE_PORT" \
+          "$LLAMA_SSH_HOST" \
+          >"$LOCAL_LOG_DIR/llama_cpp_tunnel.log" 2>&1 </dev/null
+        for _ in 1 2 3 4 5; do
+          llama_health && break
+          sleep 1
+        done
+      fi
+      if ! llama_health; then
+        printf '警告: llama.cpp 当前不可用；仍启动 VLM/相机叠加节点，前置相机正常显示，VLM 选点会在模型恢复后可用。\n' >&2
+      fi
     fi
     export VLM_API_KEY=local-llama-cpp
     ;;

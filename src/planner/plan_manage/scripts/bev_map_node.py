@@ -43,7 +43,6 @@ class BevMapNode(Node):
         self.lock = threading.Lock()
         self.latest_cloud = None
         self.latest_inflated = None
-        self.latest_scan = None
         self.latest_odom = None
         self.range_m = args.range_m
         self.stable_image = None
@@ -71,12 +70,6 @@ class BevMapNode(Node):
             PointCloud2,
             args.inflate_topic,
             self.inflate_callback,
-            qos_profile_sensor_data,
-        )
-        self.create_subscription(
-            PointCloud2,
-            args.scan_topic,
-            self.scan_callback,
             qos_profile_sensor_data,
         )
         self.create_subscription(
@@ -153,10 +146,6 @@ class BevMapNode(Node):
     def inflate_callback(self, message):
         with self.lock:
             self.latest_inflated = message
-
-    def scan_callback(self, message):
-        with self.lock:
-            self.latest_scan = message
 
     def odom_callback(self, message):
         with self.lock:
@@ -269,6 +258,11 @@ class BevMapNode(Node):
             robot_radius_m=self.args.global_plan_robot_radius_m,
             search_margin_m=self.args.global_plan_margin_m,
             unknown=unknown_grid,
+            preferred_clearance_m=(
+                self.args.global_plan_preferred_clearance_m
+            ),
+            clearance_weight=self.args.global_plan_clearance_weight,
+            turn_weight=self.args.global_plan_turn_weight,
         )
         if points is None:
             with self.lock:
@@ -370,6 +364,92 @@ class BevMapNode(Node):
         bins = np.round(low_z / 0.05) * 0.05
         values, counts = np.unique(bins, return_counts=True)
         return float(values[int(np.argmax(counts))])
+
+    @staticmethod
+    def _apply_local_masks(free_mask, obstacle_mask, center):
+        size = free_mask.shape[0]
+        yy, xx = np.ogrid[:size, :size]
+        circle = (
+            (xx - center) ** 2 + (yy - center) ** 2
+            <= (center - 2) ** 2
+        )
+        ground_mask = cv2.dilate(
+            (free_mask > 0).astype(np.uint8) * 255,
+            np.ones((7, 7), np.uint8),
+        )
+        ground_mask = cv2.morphologyEx(
+            ground_mask,
+            cv2.MORPH_CLOSE,
+            np.ones((21, 21), np.uint8),
+        )
+        ground_mask = cv2.morphologyEx(
+            ground_mask,
+            cv2.MORPH_OPEN,
+            np.ones((9, 9), np.uint8),
+        )
+        ground_mask[~circle] = 0
+        obstacle_result = cv2.dilate(
+            (obstacle_mask > 0).astype(np.uint8) * 255,
+            np.ones((7, 7), np.uint8),
+        )
+        obstacle_result = cv2.morphologyEx(
+            obstacle_result,
+            cv2.MORPH_CLOSE,
+            np.ones((9, 9), np.uint8),
+        )
+        obstacle_result = cv2.morphologyEx(
+            obstacle_result,
+            cv2.MORPH_OPEN,
+            np.ones((5, 5), np.uint8),
+        )
+        obstacle_result[~circle] = 0
+        return ground_mask, obstacle_result
+
+    def _local_layers(self, cloud, odom, size, range_m):
+        if cloud is None:
+            return None
+        points = self._read_xyz(cloud)
+        if points is None or points.shape[0] == 0:
+            return None
+        px_per_m = size / range_m
+        center = size // 2
+        position = odom.pose.pose.position
+        yaw = yaw_from_quaternion(odom.pose.pose.orientation)
+        cos_yaw = math.cos(yaw)
+        sin_yaw = math.sin(yaw)
+        half = range_m / 2.0
+        dx = points[:, 0] - float(position.x)
+        dy = points[:, 1] - float(position.y)
+        forward = dx * cos_yaw + dy * sin_yaw
+        left = -dx * sin_yaw + dy * cos_yaw
+        valid = (
+            (np.abs(forward) <= half)
+            & (np.abs(left) <= half)
+        )
+        u = np.rint(center - left * px_per_m).astype(np.int32)
+        v = np.rint(center - forward * px_per_m).astype(np.int32)
+        valid &= (u >= 0) & (u < size) & (v >= 0) & (v < size)
+        if not np.any(valid):
+            return None
+        u = u[valid]
+        v = v[valid]
+        points_z = points[valid, 2]
+        ground_z = self._estimate_ground_z(points_z)
+        if ground_z is None:
+            return None
+        ground_mask = np.zeros((size, size), dtype=np.uint8)
+        ground_points = np.abs(points_z - ground_z) <= 0.14
+        if np.any(ground_points):
+            ground_mask[v[ground_points], u[ground_points]] = 255
+        obstacle_mask = np.zeros((size, size), dtype=np.uint8)
+        obstacle_points = points_z > ground_z + 0.20
+        if np.any(obstacle_points):
+            obstacle_mask[v[obstacle_points], u[obstacle_points]] = 255
+        return self._apply_local_masks(
+            ground_mask,
+            obstacle_mask,
+            center,
+        )
 
     @staticmethod
     def _largest_component_near_center(mask, center, seed_radius):
@@ -516,17 +596,12 @@ class BevMapNode(Node):
 
         self.global_last_update_pose = current_pose
 
-    def render_global(self):
-        with self.lock:
-            cloud = self.latest_cloud
-            odom = self.latest_odom
-        if cloud is None or odom is None:
-            return
-        current_pose = self._pose_anchor(odom)
+    def _global_layers(self, cloud, current_pose, size):
+        if cloud is None:
+            return None
         self._update_global_map(cloud, current_pose)
         if self.global_ground is None:
-            return
-
+            return None
         active = (
             (self.global_ground >= self.args.global_ground_threshold)
             | (
@@ -536,8 +611,7 @@ class BevMapNode(Node):
         )
         ys, xs = np.nonzero(active)
         if ys.size == 0:
-            return
-
+            return None
         resolution = self.args.global_resolution_m
         origin_x, origin_y = self.global_origin
         robot_ix = int(round((current_pose[0] - origin_x) / resolution))
@@ -562,8 +636,6 @@ class BevMapNode(Node):
             self.args.global_map_size_m,
             math.ceil(view_range / 5.0) * 5.0,
         )
-
-        size = self.args.size
         pixels_per_m = size / view_range
         center = size // 2
         yy, xx = np.mgrid[0:size, 0:size]
@@ -587,7 +659,6 @@ class BevMapNode(Node):
         obstacle_score = self.global_obstacle[gyc, gxc]
         ground_score[~inside] = 0.0
         obstacle_score[~inside] = 0.0
-
         obstacle_mask = (
             (obstacle_score >= self.args.global_obstacle_threshold)
             & inside
@@ -622,16 +693,6 @@ class BevMapNode(Node):
             if stats[index, cv2.CC_STAT_AREA] >= min_road_area:
                 filtered_road[labels == index] = 255
         road_mask = filtered_road
-
-        near_size = max(9, int(round(1.2 * pixels_per_m)) | 1)
-        near_road = cv2.dilate(
-            road_mask,
-            cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE,
-                (near_size, near_size),
-            ),
-        )
-        obstacle_mask &= near_road
         known_obstacle = (
             obstacle_score >= self.args.global_obstacle_threshold
         ) & inside
@@ -643,6 +704,60 @@ class BevMapNode(Node):
         unknown_mask = (
             (~known_free_raw & ~known_obstacle).astype(np.uint8) * 255
         )
+        return (
+            road_mask,
+            obstacle_mask,
+            unknown_mask,
+            center_x,
+            center_y,
+            view_range,
+        )
+
+    def render_global(self):
+        with self.lock:
+            cloud = self.latest_cloud
+            odom = self.latest_odom
+        if odom is None:
+            return
+        current_pose = self._pose_anchor(odom)
+        size = self.args.size
+        layers = self._global_layers(cloud, current_pose, size)
+        if layers is None:
+            return
+        (
+            road_mask,
+            obstacle_mask,
+            unknown_mask,
+            center_x,
+            center_y,
+            view_range,
+        ) = layers
+        pixels_per_m = size / view_range
+        center = size // 2
+        robot_u = int(round(
+            center + (current_pose[0] - center_x) * pixels_per_m
+        ))
+        robot_v = int(round(
+            center - (current_pose[1] - center_y) * pixels_per_m
+        ))
+        robot_seed = np.zeros_like(road_mask)
+        if 0 <= robot_u < size and 0 <= robot_v < size:
+            cv2.circle(
+                robot_seed,
+                (robot_u, robot_v),
+                max(
+                    2,
+                    int(round(
+                        self.args.map_robot_clearance_m * pixels_per_m
+                    )),
+                ),
+                255,
+                -1,
+                cv2.LINE_AA,
+            )
+            robot_seed[obstacle_mask > 0] = 0
+            road_mask = cv2.bitwise_or(road_mask, robot_seed)
+            unknown_mask[robot_seed > 0] = 0
         self._process_global_plan(
             current_pose,
             road_mask,
@@ -850,88 +965,32 @@ class BevMapNode(Node):
         size = self.args.size
         px_per_m = size / range_m
         center = size // 2
-        position = odom.pose.pose.position
-        yaw = yaw_from_quaternion(odom.pose.pose.orientation)
-        cos_yaw = math.cos(yaw)
-        sin_yaw = math.sin(yaw)
         half = range_m / 2.0
-
-        points = self._read_xyz(cloud)
-        if points is None or points.shape[0] == 0:
-            return
-
-        dx = points[:, 0] - float(position.x)
-        dy = points[:, 1] - float(position.y)
-        forward = dx * cos_yaw + dy * sin_yaw
-        left = -dx * sin_yaw + dy * cos_yaw
-        valid = (
-            (np.abs(forward) <= half)
-            & (np.abs(left) <= half)
-        )
-        u = np.rint(center - left * px_per_m).astype(np.int32)
-        v = np.rint(center - forward * px_per_m).astype(np.int32)
-        valid &= (u >= 0) & (u < size) & (v >= 0) & (v < size)
-        if not np.any(valid):
-            return
-        u = u[valid]
-        v = v[valid]
-        points_z = points[valid, 2]
-
-        ground_z = self._estimate_ground_z(points_z)
-        if ground_z is None:
-            return
-
         yy, xx = np.ogrid[:size, :size]
         circle = (
             (xx - center) ** 2 + (yy - center) ** 2
             <= (center - 2) ** 2
         )
-
-        ground_mask = np.zeros((size, size), dtype=np.uint8)
-        ground_points = np.abs(points_z - ground_z) <= 0.14
-        if np.any(ground_points):
-            ground_mask[v[ground_points], u[ground_points]] = 255
-        ground_mask = cv2.dilate(
-            ground_mask,
-            np.ones((7, 7), np.uint8),
+        layers = self._local_layers(
+            cloud,
+            odom,
+            size,
+            range_m,
         )
-        ground_mask = cv2.morphologyEx(
-            ground_mask,
-            cv2.MORPH_CLOSE,
-            np.ones((21, 21), np.uint8),
-        )
-        ground_mask = cv2.morphologyEx(
-            ground_mask,
-            cv2.MORPH_OPEN,
-            np.ones((9, 9), np.uint8),
-        )
-        ground_mask[~circle] = 0
-
-        obstacle_mask = np.zeros((size, size), dtype=np.uint8)
-        obstacle_points = points_z > ground_z + 0.20
-        if np.any(obstacle_points):
-            obstacle_mask[v[obstacle_points], u[obstacle_points]] = 255
-        obstacle_mask = cv2.dilate(
-            obstacle_mask,
-            np.ones((7, 7), np.uint8),
-        )
-        obstacle_mask = cv2.morphologyEx(
-            obstacle_mask,
-            cv2.MORPH_CLOSE,
-            np.ones((9, 9), np.uint8),
-        )
-        obstacle_mask = cv2.morphologyEx(
-            obstacle_mask,
-            cv2.MORPH_OPEN,
-            np.ones((5, 5), np.uint8),
-        )
-        obstacle_mask[~circle] = 0
+        if layers is None:
+            return
+        ground_mask, obstacle_mask = layers
 
         road_mask = ground_mask & (~obstacle_mask)
         cv2.circle(
             road_mask,
             (center, center),
-            max(10, int(round(0.42 * px_per_m))),
+            max(
+                10,
+                int(round(
+                    self.args.map_robot_clearance_m * px_per_m
+                )),
+            ),
             255,
             -1,
         )
@@ -940,16 +999,9 @@ class BevMapNode(Node):
             center,
             max(12, int(round(0.8 * px_per_m))),
         )
-
-        near_size = max(31, int(round(1.1 * px_per_m)) | 1)
-        near_road = cv2.dilate(
-            road_mask,
-            cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE,
-                (near_size, near_size),
-            ),
-        )
-        obstacle_display = obstacle_mask & near_road
+        # Keep measured obstacles even when their road component is
+        # disconnected from the robot.
+        obstacle_display = obstacle_mask
 
         road_contours, _ = cv2.findContours(
             road_mask,
@@ -1142,7 +1194,6 @@ def main():
     parser.add_argument(
         "--inflate-topic", default="/grid_map/occupancy_inflate"
     )
-    parser.add_argument("--scan-topic", default="/LIO/clouds_lidar")
     parser.add_argument("--odom-topic", default="/LIO/odom_vehicle")
     parser.add_argument("--image-topic", default="/bev_map/image")
     parser.add_argument(
@@ -1186,12 +1237,30 @@ def main():
         "--global-plan-robot-radius-m", type=float, default=0.12
     )
     parser.add_argument(
+        "--global-plan-preferred-clearance-m",
+        type=float,
+        default=0.55,
+    )
+    parser.add_argument(
+        "--global-plan-clearance-weight",
+        type=float,
+        default=5.0,
+    )
+    parser.add_argument(
+        "--global-plan-turn-weight",
+        type=float,
+        default=0.55,
+    )
+    parser.add_argument(
         "--global-plan-margin-m", type=float, default=5.0
     )
     parser.add_argument(
         "--stable-translation-m", type=float, default=0.04
     )
     parser.add_argument("--stable-yaw-deg", type=float, default=1.5)
+    parser.add_argument(
+        "--map-robot-clearance-m", type=float, default=0.42
+    )
     args = parser.parse_args()
     if (
         args.range_m <= 0.0
@@ -1210,7 +1279,11 @@ def main():
         or args.global_ground_threshold <= 0.0
         or args.global_obstacle_threshold <= 0.0
         or args.global_plan_robot_radius_m <= 0.0
+        or args.global_plan_preferred_clearance_m <= 0.0
+        or args.global_plan_clearance_weight < 0.0
+        or args.global_plan_turn_weight < 0.0
         or args.global_plan_margin_m <= 0.0
+        or args.map_robot_clearance_m <= 0.0
     ):
         parser.error("BEV range, size, rate or stability is invalid")
     rclpy.init()

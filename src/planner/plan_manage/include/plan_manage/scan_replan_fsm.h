@@ -81,7 +81,7 @@ namespace scan_planner
     int recovery_attempts_{0};
     double recovery_backup_distance_{0.35};
     double recovery_min_distance_{0.12};
-    double recovery_speed_{0.15};
+    double recovery_speed_{0.12};
     double recovery_timeout_sec_{5.0};
     bool recovery_done_{false};
     rclcpp::Time recovery_deadline_;

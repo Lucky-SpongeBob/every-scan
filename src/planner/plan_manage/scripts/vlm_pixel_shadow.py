@@ -4942,7 +4942,7 @@ def main():
     parser.add_argument(
         "--backup-speed",
         type=float,
-        default=0.30,
+        default=0.22,
         help="normalized Sport Move reverse speed",
     )
     parser.add_argument(
@@ -4973,7 +4973,7 @@ def main():
     parser.add_argument(
         "--rotate-rate",
         type=float,
-        default=0.8,
+        default=0.60,
         help="maximum normalized Sport Move yaw command",
     )
     parser.add_argument(

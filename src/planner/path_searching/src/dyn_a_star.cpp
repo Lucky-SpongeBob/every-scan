@@ -36,6 +36,20 @@ void AStar::initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size)
     grid_map_ = occ_map;
 }
 
+void AStar::setGuidanceParameters(
+    const double preferred_clearance_m,
+    const double clearance_weight,
+    const double turn_weight,
+    const double max_clearance_m)
+{
+    preferred_clearance_m_ = std::max(0.0, preferred_clearance_m);
+    clearance_weight_ = std::max(0.0, clearance_weight);
+    turn_weight_ = std::max(0.0, turn_weight);
+    max_clearance_m_ = std::max(
+        preferred_clearance_m_,
+        max_clearance_m);
+}
+
 double AStar::getDiagHeu(GridNodePtr node1, GridNodePtr node2)
 {
     double dx = abs(node1->index(0) - node2->index(0));
@@ -201,6 +215,73 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
     startPtr->cameFrom = NULL;
     openSet_.push(startPtr); //put start in open set
 
+    // Build a 2D clearance field on the local search plane. A* keeps using
+    // getInflateOccupancy() for hard collision checks; this field only adds a
+    // soft cost that pulls otherwise valid paths away from walls and table
+    // legs toward the middle of the free corridor.
+    const int clearance_width = POOL_SIZE_(0);
+    const int clearance_height = POOL_SIZE_(1);
+    const float clearance_limit_cells = std::max(
+        1.0f,
+        static_cast<float>(max_clearance_m_ / step_size_));
+    std::vector<float> clearance_cells(
+        clearance_width * clearance_height,
+        clearance_limit_cells);
+    const auto clearanceId = [clearance_width](const int x, const int y) {
+        return y * clearance_width + x;
+    };
+
+    for (int x = 1; x < clearance_width - 1; ++x)
+    {
+        for (int y = 1; y < clearance_height - 1; ++y)
+        {
+            const int z = std::max(
+                1,
+                std::min(
+                    POOL_SIZE_(2) - 2,
+                    interpolateZIndexOnSearchPlane(x, y)));
+            const Eigen::Vector3d pos = Index2Coord(Eigen::Vector3i(x, y, z));
+            const bool blocked =
+                checkOccupancy(pos, 0.0) != 0 ||
+                checkOccupancy(pos, M_PI * 0.5) != 0;
+            clearance_cells[clearanceId(x, y)] = blocked
+                ? 0.0f
+                : clearance_limit_cells;
+        }
+    }
+
+    const float diagonal_step = static_cast<float>(std::sqrt(2.0));
+    for (int y = 1; y < clearance_height - 1; ++y)
+    {
+        for (int x = 1; x < clearance_width - 1; ++x)
+        {
+            const int id = clearanceId(x, y);
+            if (clearance_cells[id] <= 0.0f)
+                continue;
+            float best = clearance_cells[id];
+            best = std::min(best, clearance_cells[clearanceId(x - 1, y)] + 1.0f);
+            best = std::min(best, clearance_cells[clearanceId(x, y - 1)] + 1.0f);
+            best = std::min(best, clearance_cells[clearanceId(x - 1, y - 1)] + diagonal_step);
+            best = std::min(best, clearance_cells[clearanceId(x + 1, y - 1)] + diagonal_step);
+            clearance_cells[id] = std::min(best, clearance_limit_cells);
+        }
+    }
+    for (int y = clearance_height - 2; y >= 1; --y)
+    {
+        for (int x = clearance_width - 2; x >= 1; --x)
+        {
+            const int id = clearanceId(x, y);
+            if (clearance_cells[id] <= 0.0f)
+                continue;
+            float best = clearance_cells[id];
+            best = std::min(best, clearance_cells[clearanceId(x + 1, y)] + 1.0f);
+            best = std::min(best, clearance_cells[clearanceId(x, y + 1)] + 1.0f);
+            best = std::min(best, clearance_cells[clearanceId(x + 1, y + 1)] + diagonal_step);
+            best = std::min(best, clearance_cells[clearanceId(x - 1, y + 1)] + diagonal_step);
+            clearance_cells[id] = std::min(best, clearance_limit_cells);
+        }
+    }
+
     double tentative_gScore;
 
     int num_iter = 0;
@@ -240,6 +321,33 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                     continue;
                 }
 
+                if (dx != 0 && dy != 0)
+                {
+                    const int side_x_z = interpolateZIndexOnSearchPlane(
+                        current->index(0) + dx,
+                        current->index(1));
+                    const int side_y_z = interpolateZIndexOnSearchPlane(
+                        current->index(0),
+                        current->index(1) + dy);
+                    const Eigen::Vector3i side_x(
+                        current->index(0) + dx,
+                        current->index(1),
+                        std::max(1, std::min(POOL_SIZE_(2) - 2, side_x_z)));
+                    const Eigen::Vector3i side_y(
+                        current->index(0),
+                        current->index(1) + dy,
+                        std::max(1, std::min(POOL_SIZE_(2) - 2, side_y_z)));
+                    if (checkOccupancy(
+                            Index2Coord(side_x),
+                            std::atan2(0.0, static_cast<double>(dx))) ||
+                        checkOccupancy(
+                            Index2Coord(side_y),
+                            std::atan2(static_cast<double>(dy), 0.0)))
+                    {
+                        continue;
+                    }
+                }
+
                 neighborPtr = GridNodeMap_[neighborIdx(0)][neighborIdx(1)][neighborIdx(2)];
                 neighborPtr->index = neighborIdx;
 
@@ -260,7 +368,48 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
 
                 const int dz = neighborIdx(2) - current->index(2);
                 double static_cost = sqrt(dx * dx + dy * dy + dz * dz);
-                tentative_gScore = current->gScore + static_cost;
+                const double clearance_m =
+                    clearance_cells[clearanceId(neighborIdx(0), neighborIdx(1))] *
+                    step_size_;
+                const double clearance_deficit =
+                    preferred_clearance_m_ > 1e-6
+                        ? std::max(
+                              0.0,
+                              preferred_clearance_m_ - clearance_m) /
+                              preferred_clearance_m_
+                        : 0.0;
+                double turn_penalty = 0.0;
+                if (current->cameFrom != NULL)
+                {
+                    const int previous_dx =
+                        current->index(0) - current->cameFrom->index(0);
+                    const int previous_dy =
+                        current->index(1) - current->cameFrom->index(1);
+                    const double previous_norm =
+                        std::hypot(previous_dx, previous_dy);
+                    const double next_norm = std::hypot(dx, dy);
+                    if (previous_norm > 1e-6 && next_norm > 1e-6)
+                    {
+                        const double cosine = std::max(
+                            -1.0,
+                            std::min(
+                                1.0,
+                                (previous_dx * dx + previous_dy * dy) /
+                                    (previous_norm * next_norm)));
+                        turn_penalty =
+                            turn_weight_ * 0.5 * (1.0 - cosine) * static_cost;
+                    }
+                }
+                const double clearance_penalty =
+                    clearance_weight_ *
+                    clearance_deficit *
+                    clearance_deficit *
+                    static_cost;
+                tentative_gScore =
+                    current->gScore +
+                    static_cost +
+                    clearance_penalty +
+                    turn_penalty;
 
                 if (!flag_explored)
                 {

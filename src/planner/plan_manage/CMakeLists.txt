@@ -83,6 +83,7 @@ install(FILES launch/default.rviz launch/default_real.rviz launch/bev_view.rviz
 install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
   scripts/bev_astar.py
+  scripts/cartographer_bev_map.py
   scripts/bev_map_node.py
   scripts/gps_status_node.py
   scripts/vlm_common.py

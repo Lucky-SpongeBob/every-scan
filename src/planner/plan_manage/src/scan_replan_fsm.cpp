@@ -56,7 +56,7 @@ namespace scan_planner
     recovery_backup_distance_ =
         load_parameter<double>(node_, "fsm.recovery_backup_distance", 0.35);
     recovery_min_distance_ = load_parameter<double>(node_, "fsm.recovery_min_distance", 0.12);
-    recovery_speed_ = load_parameter<double>(node_, "fsm.recovery_speed", 0.15);
+    recovery_speed_ = load_parameter<double>(node_, "fsm.recovery_speed", 0.12);
     recovery_timeout_sec_ = load_parameter<double>(node_, "fsm.recovery_timeout", 5.0);
     if (recovery_speed_ <= 0.0)
       recovery_speed_ = 0.15;

@@ -74,6 +74,10 @@ private:
 	Eigen::Vector3d center_;
 	Eigen::Vector3i CENTER_IDX_, POOL_SIZE_;
 	const double tie_breaker_ = 1.0 + 1.0 / 10000;
+	double preferred_clearance_m_{0.85};
+	double clearance_weight_{4.0};
+	double turn_weight_{0.65};
+	double max_clearance_m_{1.5};
 
 	std::vector<GridNodePtr> gridPath_;
 
@@ -89,6 +93,11 @@ public:
 	~AStar();
 
 	void initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size);
+	void setGuidanceParameters(
+		double preferred_clearance_m,
+		double clearance_weight,
+		double turn_weight,
+		double max_clearance_m);
 
 	ASTAR_RET AstarSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
 

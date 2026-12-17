@@ -11,6 +11,9 @@ REMOTE_ROOT=${SCAN_REMOTE_ROOT:-$REMOTE_HOME/SCAN-Planner}
 REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_AUTONOMY_WS=${SCAN_REMOTE_AUTONOMY_WS:-$REMOTE_HOME/autonomy_stack_go2}
+REMOTE_GO2_ROOT=${SCAN_REMOTE_GO2_ROOT:-$REMOTE_HOME/go2}
+REMOTE_DDS_RUNTIME=${SCAN_REMOTE_DDS_RUNTIME:-$REMOTE_GO2_ROOT/runtime/dds-0.10.2}
+REMOTE_L1_PYTHON=${SCAN_REMOTE_L1_PYTHON:-$REMOTE_DDS_RUNTIME/venv/bin/python}
 REMOTE_LOG_DIR=${SCAN_REMOTE_LOG_DIR:-/tmp/scan_planner_logs}
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
@@ -35,6 +38,19 @@ LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
 BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
+L1_SWITCH_COMMAND="env -i $(
+  printf 'HOME=%q PATH=%q PYTHONPATH=%q CYCLONEDDS_HOME=%q LD_LIBRARY_PATH=%q LANG=%q PYTHONUNBUFFERED=1' \
+    "$REMOTE_HOME" \
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    "$REMOTE_GO2_ROOT/vendor/unitree_sdk2_python" \
+    "$REMOTE_DDS_RUNTIME/install" \
+    "$REMOTE_DDS_RUNTIME/install/lib" \
+    "C.UTF-8"
+) $(
+  printf '%q %q --interface eth0' \
+    "$REMOTE_L1_PYTHON" \
+    "$REMOTE_ROOT/tools/enable_go2_l1.py"
+)"
 INDOOR_ANCHOR_FILE=${SCAN_INDOOR_ANCHOR_FILE:-$LOCAL_WS/maps/indoor_anchor.env}
 if [[ -f "$INDOOR_ANCHOR_FILE" ]]; then
   set -a
@@ -469,11 +485,19 @@ ros2 daemon stop >/dev/null 2>&1 || true
 scp -q "$SCRIPT_DIR/scan_wifi_bridge.py" \
   "$GO2_HOST:$REMOTE_ROOT/tools/scan_wifi_bridge.py" || \
   die "无法同步 Wi-Fi 桥到 Go2"
+scp -q "$SCRIPT_DIR/enable_go2_l1.py" \
+  "$GO2_HOST:$REMOTE_ROOT/tools/enable_go2_l1.py" || \
+  die "无法同步 Go2 L1 开关脚本"
 
 printf '\n[1/8] 启动 Mid-360 驱动\n'
 start_remote livox "$REMOTE_GRAPH_WS" "ros2 launch livox_ros_driver2 msg_MID360_launch.py"
 wait_for_remote_topic /livox/lidar 20 || { show_remote_log "$REMOTE_LOG_DIR/livox.log"; die "Mid-360 未发布 /livox/lidar"; }
 wait_for_remote_topic /livox/imu 20 || { show_remote_log "$REMOTE_LOG_DIR/livox.log"; die "Mid-360 未发布 /livox/imu"; }
+
+printf '开启 Go2 原生 L1 扫描...\n'
+start_remote l1_switch "$REMOTE_ROOT" "$L1_SWITCH_COMMAND"
+wait_for_remote_log "$REMOTE_LOG_DIR/l1_switch.log" "L1 switch ON" 15 || \
+  { show_remote_log "$REMOTE_LOG_DIR/l1_switch.log"; die "Go2 L1 扫描开关未能打开"; }
 
 printf '[2/8] 启动 FAST-LIO2\n'
 start_remote fastlio "$REMOTE_ROOT" \

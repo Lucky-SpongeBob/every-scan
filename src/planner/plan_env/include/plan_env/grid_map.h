@@ -4,7 +4,6 @@
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
 #include <algorithm>
-#include <cv_bridge/cv_bridge.h>
 #include <cmath>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
@@ -118,7 +117,10 @@ struct MappingData {
 
   // depth image data
 
-  cv::Mat depth_image_;
+  int depth_width_{0};
+  int depth_height_{0};
+  int depth_stride_{0};
+  std::vector<uint16_t> depth_image_;
   int image_cnt_;
   // flags of map state
 

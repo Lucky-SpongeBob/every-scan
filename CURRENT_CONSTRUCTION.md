@@ -1,6 +1,32 @@
 # 当前施工：相机选点、贴墙判定与原地转向
 
-更新日期：2026-12-14
+更新日期：2026-12-15
+
+## 2026-12-15 双 LiDAR 融合
+
+- 参考 `AnyaCoder/SCAN-Planner` 的 `ros2-community` 实现，在 `lio_bridge`
+  中把 Mid-360 的 `/cloud_registered_body` 与 Go2 L1 的
+  `/utlidar/cloud_base` 合并后发布到 `/LIO/clouds_lidar`。
+- L1 点云使用固定 SE(3) 外参 `secondary_transform_*` 转换到 Mid-360 的
+  `body` 系，并使用接收时间过滤超过 `secondary_cloud_max_age` 的旧帧。
+- FAST-LIO 仍只以 Mid-360 做定位，L1 作为后融合感知输入补足近场和盲区，
+  不改变定位前端与外参在线估计。
+- `start_scan_stack.sh` 启动时通过 Unitree SDK 向 `rt/utlidar/switch`
+  发送 `ON`，确保 L1 扫描已开启后再启动 LIO bridge。
+
+## 2026-12-15 Cartographer 风格 BEV 建图
+
+- 新增 `cartographer_bev_map.py`，使用对数概率占据栅格、命中/未命中更新、
+  自由空间射线清理和概率上下限，替代 BEV 原先按次数累加地面/障碍分数的方法。
+- 局部 BEV 使用 5 cm 分辨率的 24 m 滚动子图；机器人接近边界时创建新活动
+  子图并复制重叠区概率，保留已经建好的历史道路和障碍。
+- 全局 BEV 不再独立读取原始扫描，而是由已完成的历史局部子图与当前活动子图
+  按时间顺序合成。重叠区采用置信度感知融合：未知/低置信度格不会覆盖历史；
+  同号证据只保留更强值；只有达到确认障碍阈值的新障碍才能覆盖历史自由空间，
+  历史障碍则必须由更强的连续自由观测确认后才能清除。离开区域的历史子图继续
+  保留。
+- 局部/全局 BEV 继续沿用原有图像、RViz Marker、全局 A* 规划接口；概率建图
+  未就绪时保留原占据栅格回退路径。
 
 ## 当前目标
 

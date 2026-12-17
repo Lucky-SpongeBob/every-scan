@@ -19,6 +19,9 @@ def generate_launch_description():
                         "repeat_rate_hz": 100.0,
                         "command_hold_time": 0.25,
                         "command_timeout": 0.5,
+                        "max_linear_x": 0.40,
+                        "max_linear_y": 0.18,
+                        "max_angular_z": 0.65,
                     }
                 ],
             )

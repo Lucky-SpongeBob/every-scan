@@ -27,16 +27,32 @@ def _nearest_free(free, ix, iy, radius):
     return best
 
 
-def _line_clear(free, start, end):
+def _line_clear(
+    free,
+    start,
+    end,
+    clearance=None,
+    min_clearance=0.0,
+):
     x0, y0 = start
     x1, y1 = end
     steps = int(max(abs(x1 - x0), abs(y1 - y0)) * 2) + 1
     xs = np.rint(np.linspace(x0, x1, steps)).astype(np.int32)
     ys = np.rint(np.linspace(y0, y1, steps)).astype(np.int32)
-    return bool(np.all(free[ys, xs]))
+    clear = bool(np.all(free[ys, xs]))
+    if clear and clearance is not None:
+        clear = bool(
+            np.all(clearance[ys, xs] >= min_clearance)
+        )
+    return clear
 
 
-def _simplify_path(path, free):
+def _simplify_path(
+    path,
+    free,
+    clearance=None,
+    min_clearance=0.0,
+):
     if len(path) <= 2:
         return path
     simplified = [path[0]]
@@ -44,7 +60,13 @@ def _simplify_path(path, free):
     while anchor < len(path) - 1:
         candidate = len(path) - 1
         while candidate > anchor + 1:
-            if _line_clear(free, path[anchor], path[candidate]):
+            if _line_clear(
+                free,
+                path[anchor],
+                path[candidate],
+                clearance,
+                min_clearance,
+            ):
                 break
             candidate -= 1
         simplified.append(path[candidate])
@@ -66,6 +88,9 @@ def plan_bev_path(
     unknown=None,
     frontier_threshold_m=0.45,
     min_waypoint_spacing_m=0.5,
+    preferred_clearance_m=0.55,
+    clearance_weight=5.0,
+    turn_weight=0.55,
 ):
     known_free = (
         (ground >= ground_threshold)
@@ -105,6 +130,15 @@ def plan_bev_path(
         max(0, sy - unlock):min(free.shape[0], sy + unlock + 1),
         max(0, sx - unlock):min(free.shape[1], sx + unlock + 1),
     ] = True
+    preferred_clearance_cells = max(
+        1.0,
+        float(preferred_clearance_m) / float(resolution),
+    )
+    clearance = cv2.distanceTransform(
+        free.astype(np.uint8),
+        cv2.DIST_L2,
+        5,
+    )
 
     height, width = free.shape
     margin = int(math.ceil(search_margin_m / resolution))
@@ -154,7 +188,52 @@ def plan_bev_path(
                 if not free[cy, nx] or not free[ny, cx]:
                     continue
             neighbor = ny * width + nx
-            tentative = current_g + cost
+            clearance_ratio = min(
+                1.0,
+                float(clearance[ny, nx]) /
+                preferred_clearance_cells,
+            )
+            clearance_deficit = 1.0 - clearance_ratio
+            clearance_cost = (
+                clearance_weight
+                * clearance_deficit
+                * clearance_deficit
+                * cost
+            )
+            turn_cost = 0.0
+            previous = parent.get(current)
+            if previous is not None:
+                previous_dx = cx - cell_of(previous)[0]
+                previous_dy = cy - cell_of(previous)[1]
+                previous_norm = math.hypot(
+                    previous_dx,
+                    previous_dy,
+                )
+                next_norm = math.hypot(dx, dy)
+                if previous_norm > 1e-9 and next_norm > 1e-9:
+                    cosine = max(
+                        -1.0,
+                        min(
+                            1.0,
+                            (
+                                previous_dx * dx
+                                + previous_dy * dy
+                            )
+                            / (previous_norm * next_norm),
+                        ),
+                    )
+                    turn_cost = (
+                        turn_weight
+                        * 0.5
+                        * (1.0 - cosine)
+                        * cost
+                    )
+            tentative = (
+                current_g
+                + cost
+                + clearance_cost
+                + turn_cost
+            )
             if tentative >= g_score.get(neighbor, float("inf")):
                 continue
             g_score[neighbor] = tentative
@@ -177,7 +256,16 @@ def plan_bev_path(
         node = parent[node]
     dense_cells.append(start_cell)
     dense_cells.reverse()
-    cells = _simplify_path(dense_cells, free)
+    shortcut_clearance = max(
+        1.0,
+        preferred_clearance_cells * 0.65,
+    )
+    cells = _simplify_path(
+        dense_cells,
+        free,
+        clearance,
+        shortcut_clearance,
+    )
 
     points = []
     for index, (ix, iy) in enumerate(cells):
