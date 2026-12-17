@@ -97,3 +97,32 @@ def test_hsgm_world_roundtrip_and_semantic_candidates():
     assert output_meta["candidates"] == candidates
     assert output_meta["semantic_objects"][0]["label"] == "chair"
     assert output_meta["semantic_objects"][0]["forward_m"] is not None
+
+
+def test_geometry_only_render_omits_all_semantic_labels():
+    image, meta = _synthetic_global_bev()
+    semantic_objects = [
+        {
+            "global_id": 1,
+            "label": "chair",
+            "confidence": 0.9,
+            "world_xyz": [-2.5, 1.0, 0.0],
+        }
+    ]
+    with_semantics_ignored, meta_a, _ = render_hsgm_bev(
+        image,
+        meta,
+        semantic_objects,
+        include_semantics=False,
+        build_candidates=False,
+    )
+    empty, meta_b, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        include_semantics=False,
+        build_candidates=False,
+    )
+    assert np.array_equal(with_semantics_ignored, empty)
+    assert meta_a == meta_b
+    assert meta_a["semantic_objects"] == []

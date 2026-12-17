@@ -29,6 +29,8 @@ class RosBridge(QObject):
     global_meta_ready = pyqtSignal(object)
     hsgm_image_ready = pyqtSignal(QImage, float)
     hsgm_meta_ready = pyqtSignal(object)
+    geometry_image_ready = pyqtSignal(QImage, float)
+    geometry_meta_ready = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -63,6 +65,18 @@ class RosBridge(QObject):
             String,
             "/bev_map/hsgm_meta",
             self.hsgm_meta_callback,
+            10,
+        )
+        self.node.create_subscription(
+            Image,
+            "/bev_map/hsgm_geometry_image",
+            self.geometry_image_callback,
+            qos,
+        )
+        self.node.create_subscription(
+            String,
+            "/bev_map/hsgm_geometry_meta",
+            self.geometry_meta_callback,
             10,
         )
         self.global_goal_pub = self.node.create_publisher(
@@ -138,6 +152,22 @@ class RosBridge(QObject):
             return
         self.hsgm_meta_ready.emit(meta)
 
+    def geometry_image_callback(self, message):
+        image = self._to_qimage(message)
+        if image is not None:
+            stamp = (
+                float(message.header.stamp.sec)
+                + float(message.header.stamp.nanosec) * 1e-9
+            )
+            self.geometry_image_ready.emit(image, stamp)
+
+    def geometry_meta_callback(self, message):
+        try:
+            meta = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        self.geometry_meta_ready.emit(meta)
+
     def publish_global_goal(self, world_x, world_y):
         message = PoseStamped()
         message.header.frame_id = "world"
@@ -174,15 +204,25 @@ class BevView(QGraphicsView):
         self.hsgm_meta = None
         self.hsgm_image_stamp = None
         self.hsgm_meta_by_stamp = {}
+        self.geometry_image = None
+        self.geometry_meta = None
+        self.geometry_image_stamp = None
+        self.geometry_meta_by_stamp = {}
         self.press_position = None
         self.goal_marker = None
-        self.view_mode = "hsgm"
-        self.modes = ("hsgm", "global", "local")
+        self.view_mode = "global_geometry"
+        self.modes = (
+            "global_geometry",
+            "hsgm",
+            "global",
+            "local",
+        )
         self.first_frame = True
         self.update_title()
 
     def update_title(self):
         mode = {
+            "global_geometry": "Global Geometry",
             "hsgm": "HSGM",
             "global": "Global",
             "local": "Local",
@@ -228,8 +268,25 @@ class BevView(QGraphicsView):
             for key in sorted(self.hsgm_meta_by_stamp)[:-20]:
                 self.hsgm_meta_by_stamp.pop(key, None)
 
+    def set_geometry_image(self, qimage, stamp):
+        self.geometry_image = qimage
+        self.geometry_image_stamp = stamp
+        self.geometry_meta = self.geometry_meta_by_stamp.get(stamp)
+        if self.view_mode == "global_geometry":
+            self.display_current()
+
+    def set_geometry_meta(self, meta):
+        stamp = float(meta.get("stamp", 0.0))
+        self.geometry_meta_by_stamp[stamp] = meta
+        if self.geometry_image_stamp == stamp:
+            self.geometry_meta = meta
+        if len(self.geometry_meta_by_stamp) > 30:
+            for key in sorted(self.geometry_meta_by_stamp)[:-20]:
+                self.geometry_meta_by_stamp.pop(key, None)
+
     def display_current(self):
         images = {
+            "global_geometry": self.geometry_image,
             "hsgm": self.hsgm_image,
             "global": self.global_image,
             "local": self.local_image,
@@ -237,7 +294,8 @@ class BevView(QGraphicsView):
         image = images.get(self.view_mode)
         if image is None:
             image = (
-                self.hsgm_image
+                self.geometry_image
+                or self.hsgm_image
                 or self.global_image
                 or self.local_image
             )
@@ -264,16 +322,23 @@ class BevView(QGraphicsView):
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
         if (
-            self.view_mode in ("hsgm", "global")
+            self.view_mode in ("global_geometry", "hsgm", "global")
             and self.press_position is not None
             and (event.pos() - self.press_position).manhattanLength() <= 4
         ):
             self.select_global_goal(event.pos())
 
     def select_global_goal(self, view_position):
-        using_hsgm = self.view_mode == "hsgm"
-        meta = self.hsgm_meta if using_hsgm else self.global_meta
-        image = self.hsgm_image if using_hsgm else self.global_image
+        using_hsgm = self.view_mode in ("global_geometry", "hsgm")
+        if self.view_mode == "global_geometry":
+            meta = self.geometry_meta
+            image = self.geometry_image
+        elif self.view_mode == "hsgm":
+            meta = self.hsgm_meta
+            image = self.hsgm_image
+        else:
+            meta = self.global_meta
+            image = self.global_image
         if meta is None or self.pixmap_item.pixmap().isNull():
             return
         scene_point = self.mapToScene(view_position)
@@ -340,10 +405,15 @@ class BevView(QGraphicsView):
         self.goal_marker.setPos(scene_point)
         self.scene.addItem(self.goal_marker)
         self.clicked_global_goal.emit(world_x, world_y)
+        target_name = {
+            "global_geometry": "Global Geometry",
+            "hsgm": "HSGM",
+            "global": "Global",
+        }.get(self.view_mode, "Global")
         self.setWindowTitle(
             "BEV %s Target [%.2f, %.2f]  M toggle"
             % (
-                "HSGM" if using_hsgm else "Global",
+                target_name,
                 world_x,
                 world_y,
             )
@@ -378,6 +448,8 @@ def main():
     bridge.global_meta_ready.connect(view.set_global_meta)
     bridge.hsgm_image_ready.connect(view.set_hsgm_image)
     bridge.hsgm_meta_ready.connect(view.set_hsgm_meta)
+    bridge.geometry_image_ready.connect(view.set_geometry_image)
+    bridge.geometry_meta_ready.connect(view.set_geometry_meta)
     view.clicked_global_goal.connect(bridge.publish_global_goal)
     view.setGeometry(1280, 0, 1280, 1400)
     view.show()

@@ -156,8 +156,11 @@ light gray for traversable space, black for obstacles, hatched white for
 unknown space, colored numbered diamonds for accumulated semantic objects,
 numbered cyan circles for reachable candidate waypoints, and a blue arrow for
 the robot pose. The VLM uses this view as its primary BEV input when available.
-The BEV Viewer opens in this mode by default; press `M` to cycle through
-HSGM, global, and local views.
+`/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
+matching geometry-only Global BEV without semantic labels, relying directly on
+the global BEV node rather than the VLM node. The BEV Viewer opens in the
+geometry-only Global mode by default; press `M` to cycle through Global
+Geometry, HSGM, legacy global, and local views.
 
 The workstation pulls the Go2 front camera directly from
 `http://192.168.77.18:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
@@ -215,7 +218,7 @@ Selection is manual by default: startup does not call the VLM. Click
 explicitly desired.
 The launcher now defaults to the multimodal
 `unsloth/Qwen3.5-27B-GGUF` llama.cpp server behind an SSH tunnel to
-`YiweiShuang@10.126.62.90:127.0.0.1:8011`. The tunnel exposes it locally on
+`YiweiShuang@10.126.62.90:127.0.0.1:8001`. The tunnel exposes it locally on
 port `8001` for the VLM node. Set
 `SCAN_VLM_API_BACKEND=remote` and provide `SCAN_VLM_API_URL`,
 `SCAN_VLM_MODEL`, plus `VLM_API_KEY` in the Go2 `~/.env` to use another

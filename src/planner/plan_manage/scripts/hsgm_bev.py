@@ -425,11 +425,15 @@ def annotate_hsgm(
     semantic_objects,
     candidates,
     target_world=None,
+    include_semantics=True,
 ):
     annotated = image.copy()
     map_left, map_top, map_size, _ = layout["map_rect"]
     object_rows = []
-    for fallback_index, item in enumerate(semantic_objects or [], start=1):
+    semantic_objects = (
+        list(semantic_objects or []) if include_semantics else []
+    )
+    for fallback_index, item in enumerate(semantic_objects, start=1):
         world_xyz = _semantic_world_xyz(item)
         if world_xyz is None:
             continue
@@ -595,8 +599,11 @@ def annotate_hsgm(
         ("UNKNOWN", HSGM_UNKNOWN_BGR, "outline"),
         ("ROBOT", HSGM_ROBOT_BGR, "box"),
         ("CANDIDATE", HSGM_CANDIDATE_BGR, "circle"),
-        ("SEMANTIC", HSGM_SEMANTIC_COLORS_BGR[0], "box"),
     ]
+    if include_semantics:
+        entries.append(
+            ("SEMANTIC", HSGM_SEMANTIC_COLORS_BGR[0], "box")
+        )
     x = legend_x
     for title, color, style in entries:
         if style == "circle":
@@ -666,7 +673,11 @@ def render_hsgm_bev(
     candidates=None,
     target_world=None,
     build_candidates=True,
+    include_semantics=True,
 ):
+    semantic_objects = (
+        list(semantic_objects or []) if include_semantics else []
+    )
     base, layout, masks = render_hsgm_base(
         global_image,
         global_meta,
@@ -687,6 +698,7 @@ def render_hsgm_bev(
         semantic_objects,
         candidates,
         target_world=target_world,
+        include_semantics=include_semantics,
     )
     meta = {
         "size": int(layout["canvas_size"]),
@@ -718,7 +730,7 @@ def render_hsgm_bev(
                 if _semantic_world_xyz(item) is not None
                 else None,
             }
-            for index, item in enumerate(semantic_objects or [], start=1)
+            for index, item in enumerate(semantic_objects, start=1)
             if _semantic_world_xyz(item) is not None
         ],
     }

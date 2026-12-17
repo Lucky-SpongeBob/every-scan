@@ -24,7 +24,7 @@ API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
 LLAMA_SSH_HOST=${SCAN_LLAMA_SSH_HOST:-YiweiShuang@10.126.62.90}
 LLAMA_LOCAL_PORT=${SCAN_LLAMA_LOCAL_PORT:-8001}
-LLAMA_REMOTE_PORT=${SCAN_LLAMA_REMOTE_PORT:-8011}
+LLAMA_REMOTE_PORT=${SCAN_LLAMA_REMOTE_PORT:-8001}
 LLAMA_HEALTH_URL=${SCAN_LLAMA_HEALTH_URL:-http://127.0.0.1:$LLAMA_LOCAL_PORT/health}
 
 die() {
@@ -47,7 +47,7 @@ case "$API_BACKEND" in
     if ! llama_health; then
       if ssh -o ConnectTimeout=5 -o BatchMode=yes "$LLAMA_SSH_HOST" true; then
         stop_local_pgids "llama.cpp SSH tunnel" \
-          "ssh .* -L $LLAMA_LOCAL_PORT:127\\.0\\.0\\.1:$LLAMA_REMOTE_PORT $LLAMA_SSH_HOST" \
+          "ssh .* -L $LLAMA_LOCAL_PORT:127\\.0\\.0\\.1:[0-9]+ $LLAMA_SSH_HOST" \
           quiet
         setsid -f ssh \
           -o BatchMode=yes \
