@@ -73,7 +73,8 @@ front_camera_relay_running() {
 }
 
 front_camera_decoder_running() {
-  pgrep -f 'image_transport republish' >/dev/null 2>&1
+  pgrep -f 'image_transport[ /]republish.*front_camera/.*compressed' \
+    >/dev/null 2>&1
 }
 
 front_camera_calibration_running() {
@@ -121,7 +122,8 @@ front_camera_stop() {
   stop_local_pgids "Front camera calibration" \
     'go2_camera_calibration.*front_camera_calibration\.launch\.py'
   stop_local_pgids "Front camera" 'front_camera_relay\.py'
-  stop_local_pgids "Camera decoder" 'image_transport republish|image_transport/republish'
+  stop_local_pgids "Front camera decoder" \
+    'image_transport[ /]republish.*front_camera/.*compressed'
 }
 
 # shellcheck disable=SC2034
@@ -149,7 +151,17 @@ panorama_camera_defaults() {
 }
 
 panorama_camera_running() {
+  panorama_camera_relay_running &&
+    panorama_camera_decoder_running
+}
+
+panorama_camera_relay_running() {
   pgrep -f 'panorama_camera_relay\.py' >/dev/null 2>&1
+}
+
+panorama_camera_decoder_running() {
+  pgrep -f 'image_transport[ /]republish.*panorama/.*compressed' \
+    >/dev/null 2>&1
 }
 
 panorama_camera_start() {
@@ -158,17 +170,24 @@ panorama_camera_start() {
   local tools_dir=$3
   local log_dir=$4
   mkdir -p "$log_dir"
-  if panorama_camera_running; then
-    return
+  if ! panorama_camera_relay_running; then
+    printf '启动工作站全景相机中继...\n'
+    setsid -f bash -c \
+      "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/panorama_camera_relay.py") --host $(printf '%q' "$PANORAMA_HOST") --port $(printf '%q' "$PANORAMA_PORT") --raw-topic $(printf '%q' "$PANORAMA_TOPIC") --compressed-topic $(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") --max-width $(printf '%q' "$PANORAMA_MAX_WIDTH") --compressed-passthrough" \
+      >"$log_dir/panorama.log" 2>&1 </dev/null
   fi
-  printf '启动工作站全景相机...\n'
-  setsid -f bash -c \
-    "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/panorama_camera_relay.py") --host $(printf '%q' "$PANORAMA_HOST") --port $(printf '%q' "$PANORAMA_PORT") --raw-topic $(printf '%q' "$PANORAMA_TOPIC") --compressed-topic $(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") --max-width $(printf '%q' "$PANORAMA_MAX_WIDTH")" \
-    >"$log_dir/panorama.log" 2>&1 </dev/null
+  if ! panorama_camera_decoder_running; then
+    printf '启动全景相机 C++ 解码...\n'
+    setsid -f bash -c \
+      "cd $(printf '%q' "$local_ws") && exec ros2 run image_transport republish compressed in/compressed:=$(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") raw out:=$(printf '%q' "$PANORAMA_TOPIC")" \
+      >"$log_dir/panorama_decoder.log" 2>&1 </dev/null
+  fi
 }
 
 panorama_camera_stop() {
   stop_local_pgids "Panorama camera" 'panorama_camera_relay\.py'
+  stop_local_pgids "Panorama camera decoder" \
+    'image_transport[ /]republish.*panorama/.*compressed'
 }
 
 # shellcheck disable=SC2034

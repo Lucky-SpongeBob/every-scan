@@ -128,6 +128,7 @@ def test_panorama_annotation_preserves_shape_and_adds_direction_guides():
 def test_panorama_relay_publishes_pending_frame_on_ros_timer():
     relay = PanoramaCameraRelay.__new__(PanoramaCameraRelay)
     relay.frame_lock = threading.Lock()
+    relay.compressed_passthrough = False
     relay.published_frames = 0
     relay.last_publish_log_at = time.monotonic()
     image = np.zeros((12, 24, 3), dtype=np.uint8)
@@ -172,6 +173,29 @@ def test_vlm_appends_fresh_panorama_as_third_image():
     assert "25%=left" in query_images[2]["label"]
     assert "360" in rule
     assert "不能替代 CURRENT_FRONT" in rule
+
+
+def test_vlm_snapshot_decodes_fresh_compressed_panorama():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(panorama_max_age=3.0)
+    source = np.zeros((60, 120, 3), dtype=np.uint8)
+    source[:, :, 1] = 180
+    ok, encoded = cv2.imencode(".jpg", source)
+    assert ok
+    node.latest_panorama_image = None
+    node.latest_panorama_compressed = encoded.tobytes()
+    node.latest_panorama_compressed_header = SimpleNamespace(
+        stamp=SimpleNamespace(sec=100, nanosec=0)
+    )
+
+    snapshot = node.snapshot_vlm_panorama(
+        SimpleNamespace(sec=100, nanosec=500_000_000)
+    )
+
+    assert snapshot is not None
+    assert snapshot["image"].shape == source.shape
+    assert abs(snapshot["age_s"] - 0.5) < 1e-6
 
 
 def test_vlm_omits_stale_panorama():

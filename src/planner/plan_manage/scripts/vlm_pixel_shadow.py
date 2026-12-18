@@ -2,6 +2,7 @@
 """Ask a VLM for one floor pixel and visualize its metric ground projection."""
 
 import argparse
+from array import array
 from collections import deque
 import json
 import math
@@ -24,7 +25,7 @@ from rclpy.qos import (
     qos_profile_sensor_data,
 )
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image, PointCloud2
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Bool, Float32, String
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -82,7 +83,10 @@ def bgr_to_image_message(image, header):
     message.encoding = "bgr8"
     message.is_bigendian = 0
     message.step = message.width * 3
-    message.data = np.ascontiguousarray(image).tobytes()
+    message.data = array(
+        "B",
+        np.ascontiguousarray(image).tobytes(),
+    )
     return message
 
 
@@ -696,10 +700,13 @@ class VlmPixelShadow(Node):
         self.semantic_objects_updated_at = 0.0
         self.semantic_projection_busy = False
         self.last_semantic_projection_at = 0.0
+        self.last_hsgm_render_at = 0.0
         self.latest_image = None
         self.latest_image_header = None
         self.latest_panorama_image = None
         self.latest_panorama_header = None
+        self.latest_panorama_compressed = None
+        self.latest_panorama_compressed_header = None
         self.latest_bev_image = None
         self.latest_bev_header = None
         self.latest_global_bev_image = None
@@ -784,14 +791,18 @@ class VlmPixelShadow(Node):
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
+        panorama_compressed_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
         self.create_subscription(
             Image, args.image_topic, self.image_callback, image_qos
         )
         self.create_subscription(
-            Image,
-            args.panorama_image_topic,
-            self.panorama_image_callback,
-            image_qos,
+            CompressedImage,
+            args.panorama_compressed_topic,
+            self.panorama_compressed_callback,
+            panorama_compressed_qos,
         )
         self.create_subscription(
             Image,
@@ -1043,19 +1054,38 @@ class VlmPixelShadow(Node):
 
     def snapshot_vlm_panorama(self, reference_stamp):
         with self.lock:
+            compressed = getattr(
+                self,
+                "latest_panorama_compressed",
+                None,
+            )
+            if compressed is not None:
+                compressed = bytes(compressed)
+                header = self.latest_panorama_compressed_header
+            else:
+                header = self.latest_panorama_header
             image = (
                 None
-                if self.latest_panorama_image is None
+                if compressed is not None
+                or self.latest_panorama_image is None
                 else self.latest_panorama_image.copy()
             )
-            header = self.latest_panorama_header
-        if image is None or header is None:
+        if header is None:
             return None
         age_s = max(
             0.0,
             (stamp_ns(reference_stamp) - stamp_ns(header.stamp)) / 1e9,
         )
         if age_s > self.args.panorama_max_age:
+            return None
+        if compressed is not None:
+            image = cv2.imdecode(
+                np.frombuffer(compressed, dtype=np.uint8),
+                cv2.IMREAD_COLOR,
+            )
+            if image is None:
+                return None
+        if image is None:
             return None
         return {
             "image": image,
@@ -1431,6 +1461,11 @@ class VlmPixelShadow(Node):
             self.latest_panorama_image = image
             self.latest_panorama_header = message.header
 
+    def panorama_compressed_callback(self, message):
+        with self.lock:
+            self.latest_panorama_compressed = message.data
+            self.latest_panorama_compressed_header = message.header
+
     def camera_info_callback(self, message):
         with self.lock:
             self.latest_camera_info = message
@@ -1572,8 +1607,12 @@ class VlmPixelShadow(Node):
             self.global_semantic_objects = global_objects
 
     def render_hsgm_view(self):
+        now = time.monotonic()
+        if now - self.last_hsgm_render_at < self.args.hsgm_render_interval:
+            return
         if not self.hsgm_render_lock.acquire(blocking=False):
             return
+        self.last_hsgm_render_at = now
         try:
             with self.lock:
                 global_image = (
@@ -5708,6 +5747,11 @@ def main():
         help="360-degree panorama image topic published by the TCP relay",
     )
     parser.add_argument(
+        "--panorama-compressed-topic",
+        default="/go2/panorama/image_raw/compressed",
+        help="compressed panorama topic cached by the VLM node",
+    )
+    parser.add_argument(
         "--bev-image-topic", default="/bev_map/image"
     )
     parser.add_argument(
@@ -5992,6 +6036,12 @@ def main():
         help="maximum HSGM image width sent to the VLM",
     )
     parser.add_argument(
+        "--hsgm-render-interval",
+        type=float,
+        default=0.5,
+        help="minimum seconds between HSGM overlay renders",
+    )
+    parser.add_argument(
         "--hsgm-candidate-min-range-m",
         type=float,
         default=1.2,
@@ -6092,6 +6142,7 @@ def main():
         or args.bev_range_m <= 0.1
         or args.hsgm_output_size < 512
         or args.hsgm_vlm_image_width <= 0
+        or args.hsgm_render_interval <= 0.0
         or args.hsgm_candidate_min_range_m <= 0.0
         or (
             args.hsgm_candidate_max_range_m

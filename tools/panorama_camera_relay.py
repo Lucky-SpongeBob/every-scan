@@ -2,6 +2,7 @@
 """Subscribe to the SuperMap timed panorama TCP stream and publish ROS 2 images."""
 
 import argparse
+from array import array
 import json
 import math
 import os
@@ -50,7 +51,7 @@ class TimedPanoramaClient:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         self.socket = sock
 
-    def read(self):
+    def _read_packet(self):
         if self.socket is None:
             self.connect()
         prefix = self._receive(PREFIX.size)
@@ -92,6 +93,24 @@ class TimedPanoramaClient:
         else:
             raise ValueError("unsupported panorama codec %s" % codec)
         payload = self._receive(payload_size)
+        timing = {
+            "width": width,
+            "height": height,
+            "media_ms": fields[2],
+            "host_ns": fields[3],
+            "go2_ns": fields[4],
+            "exposure_ms": fields[5],
+            "duration_ns": fields[6],
+            "rtt_ns": fields[7],
+            "codec": "jpeg" if codec == CODEC_JPEG else "rgba",
+            "payload_size": payload_size,
+        }
+        return payload, timing, codec
+
+    @staticmethod
+    def decode_packet(payload, timing, codec):
+        width = int(timing["width"])
+        height = int(timing["height"])
         if codec == CODEC_JPEG:
             image = cv2.imdecode(
                 np.frombuffer(payload, dtype=np.uint8),
@@ -108,19 +127,25 @@ class TimedPanoramaClient:
                 4,
             )
             image = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
-        timing = {
-            "width": width,
-            "height": height,
-            "media_ms": fields[2],
-            "host_ns": fields[3],
-            "go2_ns": fields[4],
-            "exposure_ms": fields[5],
-            "duration_ns": fields[6],
-            "rtt_ns": fields[7],
-            "codec": "jpeg" if codec == CODEC_JPEG else "rgba",
-            "payload_size": payload_size,
-        }
         return image, timing
+
+    def read(self):
+        payload, timing, codec = self._read_packet()
+        return self.decode_packet(payload, timing, codec)
+
+    def read_encoded(self):
+        payload, timing, codec = self._read_packet()
+        if codec == CODEC_JPEG:
+            return payload, timing
+        image, timing = self.decode_packet(payload, timing, codec)
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            image,
+            [cv2.IMWRITE_JPEG_QUALITY, 90],
+        )
+        if not ok:
+            raise ValueError("failed to encode legacy panorama")
+        return encoded.tobytes(), timing
 
     def close(self):
         if self.socket is not None:
@@ -150,6 +175,7 @@ class PanoramaCameraRelay(Node):
         jpeg_quality,
         timeout,
         reconnect_delay,
+        compressed_passthrough,
     ):
         super().__init__("go2_panorama_relay")
         self.host = host
@@ -159,18 +185,34 @@ class PanoramaCameraRelay(Node):
         self.jpeg_quality = jpeg_quality
         self.timeout = timeout
         self.reconnect_delay = reconnect_delay
+        self.compressed_passthrough = compressed_passthrough
         self.stop_event = threading.Event()
         self.frame_lock = threading.Lock()
         self.pending_frame = None
         self.last_frame_log_at = 0.0
         self.last_publish_log_at = 0.0
         self.published_frames = 0
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
-        self.raw_pub = self.create_publisher(Image, raw_topic, qos)
+        qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        compressed_qos = QoSProfile(
+            depth=1,
+            reliability=(
+                ReliabilityPolicy.RELIABLE
+                if compressed_passthrough
+                else ReliabilityPolicy.BEST_EFFORT
+            ),
+        )
+        self.raw_pub = (
+            None
+            if compressed_passthrough
+            else self.create_publisher(Image, raw_topic, qos)
+        )
         self.compressed_pub = self.create_publisher(
             CompressedImage,
             compressed_topic,
-            qos,
+            compressed_qos,
         )
         self.meta_pub = self.create_publisher(String, meta_topic, 10)
         self.thread = threading.Thread(
@@ -180,12 +222,17 @@ class PanoramaCameraRelay(Node):
         )
         self.thread.start()
         self.publish_timer = self.create_timer(
-            0.05,
+            0.01,
             self._publish_pending,
         )
         self.get_logger().info(
-            "panorama TCP %s:%d -> %s and %s"
-            % (host, port, raw_topic, compressed_topic)
+            "panorama TCP %s:%d -> %s (%s)"
+            % (
+                host,
+                port,
+                compressed_topic if compressed_passthrough else raw_topic,
+                "JPEG passthrough" if compressed_passthrough else "decoded",
+            )
         )
 
     @staticmethod
@@ -209,9 +256,13 @@ class PanoramaCameraRelay(Node):
             try:
                 client.connect()
                 while not self.stop_event.is_set() and rclpy.ok():
-                    image, timing = client.read()
+                    if self.compressed_passthrough:
+                        pending = client.read_encoded()
+                    else:
+                        pending = client.read()
                     with self.frame_lock:
-                        self.pending_frame = (image, timing)
+                        self.pending_frame = pending
+                    _, timing = pending
                     now = time.monotonic()
                     if now - self.last_frame_log_at >= 30.0:
                         source_stamp = timing["host_ns"] * 1e-9
@@ -220,8 +271,8 @@ class PanoramaCameraRelay(Node):
                             "panorama frame received: %dx%d "
                             "source_age=%.2fs"
                             % (
-                                image.shape[1],
-                                image.shape[0],
+                                timing["width"],
+                                timing["height"],
                                 source_age,
                             )
                         )
@@ -249,9 +300,12 @@ class PanoramaCameraRelay(Node):
             self.pending_frame = None
         if pending is None:
             return
-        image, timing = pending
+        first, timing = pending
         try:
-            self.publish_frame(image, timing)
+            if self.compressed_passthrough:
+                self.publish_compressed_frame(first, timing)
+            else:
+                self.publish_frame(first, timing)
             self.published_frames += 1
             now = time.monotonic()
             if now - self.last_publish_log_at >= 30.0:
@@ -271,6 +325,56 @@ class PanoramaCameraRelay(Node):
             self.get_logger().warning(
                 "failed to publish panorama frame: %s" % exc
             )
+
+    def publish_compressed_frame(self, payload, timing):
+        width = int(timing["width"])
+        height = int(timing["height"])
+        if self.max_width > 0 and width > self.max_width:
+            image, _ = TimedPanoramaClient.decode_packet(
+                payload,
+                timing,
+                CODEC_JPEG,
+            )
+            scale = self.max_width / float(width)
+            width = self.max_width
+            height = max(1, int(round(height * scale)))
+            image = cv2.resize(
+                image,
+                (width, height),
+                interpolation=cv2.INTER_AREA,
+            )
+            ok, encoded = cv2.imencode(
+                ".jpg",
+                image,
+                [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality],
+            )
+            if not ok:
+                raise RuntimeError("failed to resize panorama JPEG")
+            payload = encoded.tobytes()
+        timestamp = timing["host_ns"] * 1e-9
+        if timestamp <= 0.0:
+            timestamp = time.time()
+        sec, nanosec = self._stamp_message(timestamp)
+        compressed = CompressedImage()
+        compressed.header.stamp.sec = sec
+        compressed.header.stamp.nanosec = nanosec
+        compressed.header.frame_id = self.frame_id
+        compressed.format = "jpeg"
+        compressed.data = array("B", payload)
+        self.compressed_pub.publish(compressed)
+        meta = dict(timing)
+        meta.update(
+            {
+                "host": self.host,
+                "port": self.port,
+                "published_width": width,
+                "published_height": height,
+                "header_stamp": sec + nanosec * 1e-9,
+                "source_age_s": max(0.0, time.time() - timestamp),
+                "passthrough": True,
+            }
+        )
+        self.meta_pub.publish(String(data=json.dumps(meta)))
 
     def publish_frame(self, image, timing):
         if self.max_width > 0 and image.shape[1] > self.max_width:
@@ -296,19 +400,22 @@ class PanoramaCameraRelay(Node):
         raw.encoding = "bgr8"
         raw.is_bigendian = 0
         raw.step = raw.width * 3
-        raw.data = np.ascontiguousarray(image).tobytes()
+        raw.data = array("B", np.ascontiguousarray(image).tobytes())
         self.raw_pub.publish(raw)
 
-        ok, encoded = cv2.imencode(
-            ".jpg",
-            image,
-            [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality],
-        )
-        if ok:
+        if self.compressed_pub.get_subscription_count() > 0:
+            ok, encoded = cv2.imencode(
+                ".jpg",
+                image,
+                [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality],
+            )
+        else:
+            ok, encoded = False, None
+        if ok and encoded is not None:
             compressed = CompressedImage()
             compressed.header = raw.header
             compressed.format = "jpeg"
-            compressed.data = encoded.tobytes()
+            compressed.data = array("B", encoded.tobytes())
             self.compressed_pub.publish(compressed)
         meta = dict(timing)
         meta.update(
@@ -356,6 +463,14 @@ def main():
         default="go2_panorama_optical_frame",
     )
     parser.add_argument(
+        "--compressed-passthrough",
+        action="store_true",
+        help=(
+            "publish received JPEG bytes for image_transport to decode "
+            "without decoding and republishing raw images in Python"
+        ),
+    )
+    parser.add_argument(
         "--max-width",
         type=int,
         default=int(os.environ.get("SCAN_PANORAMA_MAX_WIDTH", "1920")),
@@ -388,6 +503,7 @@ def main():
         args.jpeg_quality,
         args.timeout,
         args.reconnect_delay,
+        args.compressed_passthrough,
     )
     try:
         rclpy.spin(node)

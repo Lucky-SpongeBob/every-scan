@@ -170,12 +170,19 @@ the robot or passing camera frames through the state bridge. A separate
 `/go2/front_camera/image_raw` for the RViz `Front Camera` display.
 The workstation needs `ros-foxy-compressed-image-transport`.
 
-The Insta360 panorama is read directly from the SuperMap A4000 timed-frame
-stream at `10.126.56.7:9997`. `panorama_camera_relay.py` decodes both the
-current timestamped JPEG protocol and the legacy raw RGBA protocol, then
-publishes `/go2/panorama/image_raw`, its compressed sibling, and timing
-metadata on `/go2/panorama/meta`. RViz shows the raw stream in the
-`Panorama Camera` display. When the panorama is no more than three seconds
+The Insta360 panorama is read from the SuperMap A4000 timed-frame stream at
+`10.126.56.7:9997`. A4000 targets 7 Hz at 1920x960 and JPEG quality 95,
+providing about 6 Hz after its 30 fps source-frame pacing. The Python relay
+passes received JPEG packets through on `/go2/panorama/image_raw/compressed`;
+the C++ `image_transport republish` node decodes them to
+`/go2/panorama/image_raw` for RViz. The RViz panorama display must use
+`Reliable` QoS to match the raw publisher on ROS Foxy. The VLM caches only the
+compressed frame and decodes it on demand. Timing metadata is published on
+`/go2/panorama/meta`. The Go2 sender uses the latency guard from
+`tools/patches/supermap_camera_queue_latency.patch`, bounding queued packets to
+500 ms or 2 MB so navigation traffic is not starved during congestion.
+
+When the panorama is no more than three seconds
 older than the current front-camera frame, the VLM receives it as an optional
 third image (`360 PANORAMA`) for blind spots and surrounding context; waypoint
 selection still uses the existing BEV or front-camera coordinate rules.
