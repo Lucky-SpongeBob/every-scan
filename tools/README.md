@@ -157,10 +157,10 @@ unknown space, colored numbered diamonds for accumulated semantic objects,
 numbered cyan circles for reachable candidate waypoints, and a blue arrow for
 the robot pose. The VLM uses this view as its primary BEV input when available.
 `/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
-matching geometry-only Global BEV without semantic labels, relying directly on
-the global BEV node rather than the VLM node. The BEV Viewer opens in the
-geometry-only Global mode by default; press `M` to cycle through Global
-Geometry, HSGM, legacy global, and local views.
+matching **Geometric Global BEV** without semantic labels, relying directly on
+the global BEV node rather than the VLM node. The BEV Viewer opens in
+Geometric Global BEV mode by default; press `M` to cycle through Geometric Global
+BEV, HSGM, legacy global, and local views.
 
 The workstation pulls the Go2 front camera directly from
 `http://192.168.77.18:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
@@ -169,6 +169,31 @@ the robot or passing camera frames through the state bridge. A separate
 `image_transport republish` node decodes it to
 `/go2/front_camera/image_raw` for the RViz `Front Camera` display.
 The workstation needs `ros-foxy-compressed-image-transport`.
+
+The Insta360 panorama is read directly from the SuperMap A4000 timed-frame
+stream at `10.126.56.7:9997`. `panorama_camera_relay.py` decodes both the
+current timestamped JPEG protocol and the legacy raw RGBA protocol, then
+publishes `/go2/panorama/image_raw`, its compressed sibling, and timing
+metadata on `/go2/panorama/meta`. RViz shows the raw stream in the
+`Panorama Camera` display. When the panorama is no more than three seconds
+older than the current front-camera frame, the VLM receives it as an optional
+third image (`360 PANORAMA`) for blind spots and surrounding context; waypoint
+selection still uses the existing BEV or front-camera coordinate rules.
+The relay retries while the A4000 reports `waiting`, so a temporarily offline
+panorama does not block the rest of the navigation stack. Configure it with
+`SCAN_PANORAMA_HOST`, `SCAN_PANORAMA_PORT`, `SCAN_PANORAMA_MAX_WIDTH`,
+`SCAN_VLM_PANORAMA_MAX_AGE`, and `SCAN_VLM_PANORAMA_WIDTH`, or disable the
+stream with `SCAN_PANORAMA_ENABLE=0`.
+When the campus network cannot open new TCP connections directly to A4000, the
+stack maintains dedicated SSH tunnels. On the workstation, A4000 stitch input
+`19996` maps to `127.0.0.1:9998` and the panorama stream `19997` maps to
+`127.0.0.1:9997`. A reverse Go2 tunnel maps its local `127.0.0.1:19998` to the
+workstation stitch input. The Insta360 sender and panorama relay both use the
+tunnel endpoints, so project restarts automatically restore the link. Configure
+or disable the tunnels with `SCAN_PANORAMA_INGEST_TUNNEL_ENABLE`,
+`SCAN_PANORAMA_INGEST_TUNNEL_PORT`, `SCAN_PANORAMA_STREAM_TUNNEL_PORT`, and
+`SCAN_PANORAMA_A4000_SSH_TARGET`.
+
 Both the front camera and VLM overlay start by default with the full stack. Set
 `SCAN_CAMERA_ENABLE=0` to disable the camera, or `SCAN_VLM_ENABLE=0` to keep the
 camera but skip VLM candidate generation.

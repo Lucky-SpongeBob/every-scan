@@ -17,6 +17,9 @@ die() {
 }
 
 front_camera_defaults || die "SCAN_CAMERA_ENABLE 只能是 1/0: $CAMERA_ENABLE"
+panorama_camera_defaults || die "SCAN_PANORAMA_ENABLE 只能是 1/0: $PANORAMA_ENABLE"
+panorama_ingest_tunnel_defaults || \
+  die "SCAN_PANORAMA_INGEST_TUNNEL_ENABLE 只能是 1/0: $PANORAMA_INGEST_TUNNEL_ENABLE"
 
 bridge_running() {
   pgrep -f 'scan_wifi_bridge\.py --client' >/dev/null 2>&1
@@ -111,6 +114,13 @@ fi
 
 if (( CAMERA_ENABLED == 1 )); then
   front_camera_start "$LOCAL_WS" "$PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
+fi
+if (( PANORAMA_ENABLED == 1 )); then
+  if (( PANORAMA_INGEST_TUNNEL_ENABLED == 1 )); then
+    panorama_ingest_tunnel_start "$LOCAL_LOG_DIR"
+  fi
+  panorama_camera_start \
+    "$LOCAL_WS" "$PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
 fi
 
 printf 'TCP 客户端已就绪，打开 RViz。\n'

@@ -27,7 +27,7 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-1}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
-VISUAL_JEV_ENABLE=${SCAN_VISUAL_JEV_ENABLE:-1}
+VISUAL_JEV_ENABLE=${SCAN_VISUAL_JEV_ENABLE:-0}
 VISUAL_JEV_HOST=${SCAN_VISUAL_JEV_HOST:-10.126.56.7}
 VISUAL_JEV_SERVER_HOST=${SCAN_VISUAL_JEV_SERVER_HOST:-AnyaCoder@10.126.56.7}
 VISUAL_JEV_GPU=${SCAN_VISUAL_JEV_GPU:-0}
@@ -69,6 +69,9 @@ die() {
 }
 
 front_camera_defaults || die "SCAN_CAMERA_ENABLE 只能是 1/0: $CAMERA_ENABLE"
+panorama_camera_defaults || die "SCAN_PANORAMA_ENABLE 只能是 1/0: $PANORAMA_ENABLE"
+panorama_ingest_tunnel_defaults || \
+  die "SCAN_PANORAMA_INGEST_TUNNEL_ENABLE 只能是 1/0: $PANORAMA_INGEST_TUNNEL_ENABLE"
 case "$YOLO_ENABLE" in
   1|true|on) YOLO_ENABLED=1 ;;
   0|false|off) YOLO_ENABLED=0 ;;
@@ -436,13 +439,23 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_CLICKED_WAYPOINTS_FILE=...      默认 <repo>/maps/clicked_waypoints.yaml
   SCAN_CLICKED_WAYPOINTS_Z=0.4         点击点未到达前使用的固定高度
   SCAN_CLICKED_WAYPOINTS_DRIVE=0       默认只记录；1 才会点选后立即发布目标
-  SCAN_VISUAL_JEV_ENABLE=1             1/0，是否启动 A4000 Visual Jev
+  SCAN_VISUAL_JEV_ENABLE=0             1/0，默认跳过 A4000 Visual Jev
   SCAN_VISUAL_JEV_HOST=10.126.56.7     Visual Jev 服务地址
   SCAN_VISUAL_JEV_PORT=8771            Visual Jev HTTP 端口
   SCAN_KEEP_VISUAL_JEV=1               停止项目时保留 Visual Jev 服务
   SCAN_CAMERA_ENABLE=1                 1/0，默认把 Go2 前置相机接入 RViz
   SCAN_CAMERA_URL=...                  默认 http://$GO2_WIFI_HOST:8765/frame.jpg
   SCAN_CAMERA_FPS=5                    相机显示帧率，约 94 KB/帧
+  SCAN_PANORAMA_ENABLE=1               1/0，是否接入 A4000 全景相机 TCP 流
+  SCAN_PANORAMA_HOST=10.126.56.7       全景采集/拼接服务器地址
+  SCAN_PANORAMA_PORT=9997              带时间戳全景帧 TCP 端口
+  SCAN_PANORAMA_MAX_WIDTH=1920         发布到 ROS/VLM 的最大全景宽度
+  SCAN_PANORAMA_INGEST_TUNNEL_ENABLE=1 1/0，是否经工作站建立全景 SSH 转发
+  SCAN_PANORAMA_INGEST_TUNNEL_PORT=19998 Go2 本机采集转发端口
+  SCAN_PANORAMA_STREAM_TUNNEL_PORT=19997 工作站全景流转发端口
+  SCAN_PANORAMA_A4000_SSH_TARGET=AnyaCoder@10.126.56.7 A4000 SSH 目标
+  SCAN_VLM_PANORAMA_MAX_AGE=3.0        VLM 使用全景图的最大帧龄（秒）
+  SCAN_VLM_PANORAMA_WIDTH=768          发送给 VLM 的最大全景图宽度
   SCAN_YOLO_ENABLE=1                   1/0，是否叠加 Go2 YOLO 检测框
   SCAN_OVERLAY_WIDTH=0                 组合画面输出宽度；0 表示保持 1280x720
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
@@ -586,7 +599,35 @@ if (( CAMERA_ENABLED == 1 )); then
       VISUAL_JEV_PORT="$VISUAL_JEV_PORT" \
       "$SCRIPT_DIR/start_visual_jev_a4000.sh" || \
       printf '警告: A4000 Visual Jev 未就绪；场景判断按钮不可用，导航主链路继续启动。\n' >&2
+  else
+    printf '已跳过 A4000 Visual Jev（SCAN_VISUAL_JEV_ENABLE=0）\n'
   fi
+fi
+if (( PANORAMA_ENABLED == 1 )); then
+  if (( PANORAMA_INGEST_TUNNEL_ENABLED == 1 )); then
+    panorama_ingest_tunnel_start "$LOCAL_LOG_DIR"
+    if panorama_ingest_tunnel_running; then
+      printf '全景双隧道已就绪: Go2 127.0.0.1:%s -> %s；工作站 127.0.0.1:%s -> A4000:%s\n' \
+        "$PANORAMA_INGEST_TUNNEL_PORT" \
+        "$PANORAMA_A4000_SSH_TARGET" \
+        "$PANORAMA_STREAM_TUNNEL_PORT" \
+        "$PANORAMA_SERVER_PORT"
+    else
+      printf '警告: 全景采集转发未启动；请检查 SSH 到 %s\n' \
+        "$PANORAMA_INGEST_TUNNEL_SSH_TARGET" >&2
+    fi
+  fi
+  panorama_camera_start \
+    "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
+  if wait_local_topic "$PANORAMA_TOPIC" 8; then
+    printf '全景相机输入端已启动: %s:%s -> %s\n' \
+      "$PANORAMA_HOST" "$PANORAMA_PORT" "$PANORAMA_TOPIC"
+  else
+    printf '警告: 全景相机中继已启动，但尚未收到帧；请检查 A4000 的 %s:%s\n' \
+      "$PANORAMA_HOST" "$PANORAMA_PORT" >&2
+  fi
+else
+  printf '已跳过全景相机输入（SCAN_PANORAMA_ENABLE=0）\n'
 fi
 if (( YOLO_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then

@@ -19,6 +19,9 @@ SEMANTIC_MIN_CONFIDENCE=${SCAN_SEMANTIC_MIN_CONFIDENCE:-0.55}
 SEMANTIC_MAX_DISTANCE=${SCAN_SEMANTIC_MAX_DISTANCE:-5.0}
 DISPLAY_IMAGE_WIDTH=${SCAN_VLM_DISPLAY_WIDTH:-960}
 SEMANTIC_PROJECTION_INTERVAL=${SCAN_SEMANTIC_PROJECTION_INTERVAL:-1.0}
+PANORAMA_TOPIC=${SCAN_PANORAMA_TOPIC:-/go2/panorama/image_raw}
+PANORAMA_MAX_AGE=${SCAN_VLM_PANORAMA_MAX_AGE:-3.0}
+PANORAMA_VLM_WIDTH=${SCAN_VLM_PANORAMA_WIDTH:-768}
 API_BACKEND=${SCAN_VLM_API_BACKEND:-llama_cpp}
 API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
@@ -109,6 +112,9 @@ launcher=(
   --semantic-object-max-distance "$SEMANTIC_MAX_DISTANCE"
   --display-image-width "$DISPLAY_IMAGE_WIDTH"
   --semantic-projection-interval "$SEMANTIC_PROJECTION_INTERVAL"
+  --panorama-image-topic "$PANORAMA_TOPIC"
+  --panorama-max-age "$PANORAMA_MAX_AGE"
+  --panorama-vlm-image-width "$PANORAMA_VLM_WIDTH"
 )
 if [[ "${SCAN_VLM_ENABLE_THINKING:-0}" == "1" ]]; then
   launcher+=(--enable-thinking)
@@ -142,4 +148,6 @@ printf '像素标注图: /go2/front_camera/vlm_point_overlay\n'
 printf '物体检测数据: %s\n' "$DETECTION_URL"
 printf 'BEV 语义置信度阈值: %s\n' "$SEMANTIC_MIN_CONFIDENCE"
 printf '相机显示宽度: %s px\n' "$DISPLAY_IMAGE_WIDTH"
+printf '全景上下文输入: %s（最大帧龄 %s 秒，VLM 宽度 %s px）\n' \
+  "$PANORAMA_TOPIC" "$PANORAMA_MAX_AGE" "$PANORAMA_VLM_WIDTH"
 printf '日志: %s/vlm_pixel_shadow.log\n' "$LOCAL_LOG_DIR"

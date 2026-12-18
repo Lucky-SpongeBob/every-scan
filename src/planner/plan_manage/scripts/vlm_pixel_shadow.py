@@ -420,6 +420,66 @@ def annotate_temporal_image(image, label, stamp, age_s):
     return annotated
 
 
+def annotate_panorama_for_vlm(image, stamp, age_s):
+    annotated = image.copy()
+    height, width = annotated.shape[:2]
+    overlay = annotated.copy()
+    for fraction in (0.25, 0.5, 0.75):
+        x = int(round(fraction * (width - 1)))
+        cv2.line(
+            overlay,
+            (x, 0),
+            (x, height - 1),
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    annotated = cv2.addWeighted(annotated, 0.86, overlay, 0.14, 0.0)
+    bar_height = max(32, min(52, height // 12))
+    cv2.rectangle(
+        annotated,
+        (0, 0),
+        (width - 1, bar_height),
+        (18, 18, 20),
+        -1,
+    )
+    banner = (
+        "360 PANORAMA %s age=%.2fs | CENTER=FORWARD | "
+        "25%%=LEFT | 75%%=RIGHT | EDGES=REAR"
+        % (format_stamp(stamp), age_s)
+    )
+    cv2.putText(
+        annotated,
+        banner[:118],
+        (10, max(20, bar_height - 12)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        max(0.42, min(0.62, width / 2500.0)),
+        (40, 230, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    label_y = min(height - 12, bar_height + 24)
+    for fraction, text in (
+        (0.01, "REAR"),
+        (0.25, "LEFT 90"),
+        (0.50, "FRONT"),
+        (0.75, "RIGHT 90"),
+        (0.91, "REAR"),
+    ):
+        x = int(round(fraction * (width - 1)))
+        cv2.putText(
+            annotated,
+            text,
+            (x, label_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (250, 250, 250),
+            2,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
 def annotate_bev_for_vlm(image):
     annotated = image.copy()
     height, width = annotated.shape[:2]
@@ -638,6 +698,8 @@ class VlmPixelShadow(Node):
         self.last_semantic_projection_at = 0.0
         self.latest_image = None
         self.latest_image_header = None
+        self.latest_panorama_image = None
+        self.latest_panorama_header = None
         self.latest_bev_image = None
         self.latest_bev_header = None
         self.latest_global_bev_image = None
@@ -724,6 +786,12 @@ class VlmPixelShadow(Node):
         )
         self.create_subscription(
             Image, args.image_topic, self.image_callback, image_qos
+        )
+        self.create_subscription(
+            Image,
+            args.panorama_image_topic,
+            self.panorama_image_callback,
+            image_qos,
         )
         self.create_subscription(
             Image,
@@ -972,6 +1040,66 @@ class VlmPixelShadow(Node):
                 ],
                 "using_hsgm": False,
             }
+
+    def snapshot_vlm_panorama(self, reference_stamp):
+        with self.lock:
+            image = (
+                None
+                if self.latest_panorama_image is None
+                else self.latest_panorama_image.copy()
+            )
+            header = self.latest_panorama_header
+        if image is None or header is None:
+            return None
+        age_s = max(
+            0.0,
+            (stamp_ns(reference_stamp) - stamp_ns(header.stamp)) / 1e9,
+        )
+        if age_s > self.args.panorama_max_age:
+            return None
+        return {
+            "image": image,
+            "header": header,
+            "age_s": age_s,
+        }
+
+    def append_vlm_panorama(self, query_images, reference_stamp):
+        snapshot = self.snapshot_vlm_panorama(reference_stamp)
+        if snapshot is None:
+            return ""
+        annotated = annotate_panorama_for_vlm(
+            snapshot["image"],
+            snapshot["header"].stamp,
+            snapshot["age_s"],
+        )
+        image_number = len(query_images) + 1
+        query_images.append(
+            {
+                "label": (
+                    "IMAGE %d PANORAMA timestamp=%s age=%.2fs; "
+                    "equirectangular 360-degree panorama centered on "
+                    "robot forward; 25%%=left, 75%%=right, and the "
+                    "left/right edges wrap to the rear"
+                )
+                % (
+                    image_number,
+                    format_stamp(snapshot["header"].stamp),
+                    snapshot["age_s"],
+                ),
+                "jpeg": self._encode_vlm_image(
+                    annotated,
+                    self.args.panorama_vlm_image_width,
+                ),
+            }
+        )
+        return (
+            "\n补充图像 IMAGE %d PANORAMA 是等距柱状 360 度全景图。"
+            "画面中心是机器人正前方，25%% 位置是左侧，75%% 位置是"
+            "右侧，左右边缘在机器人后方相接。可用它观察前置相机和 "
+            "BEV 的盲区、机器人周围物体以及旁侧或后方通道；但它不能"
+            "替代 BEV 选择候选航点，也不能替代 CURRENT_FRONT 返回"
+            "前置相机像素坐标。\n" % image_number
+        )
 
     def hsgm_normalized_to_world(self, bev_x, bev_y, meta):
         map_left, map_top, map_size, _ = meta["map_rect"]
@@ -1290,6 +1418,18 @@ class VlmPixelShadow(Node):
                     message.header,
                 )
             )
+
+    def panorama_image_callback(self, message):
+        try:
+            image = image_message_to_bgr(message)
+        except Exception as exc:
+            self.get_logger().warning(
+                "panorama image rejected: %s" % exc
+            )
+            return
+        with self.lock:
+            self.latest_panorama_image = image
+            self.latest_panorama_header = message.header
 
     def camera_info_callback(self, message):
         with self.lock:
@@ -2859,10 +2999,16 @@ class VlmPixelShadow(Node):
                 ),
             },
         ]
+        panorama_rule = self.append_vlm_panorama(
+            query_images,
+            header.stamp,
+        )
+        bev_rule += panorama_rule
         count = len(self.instruction_tasks)
         prompt = (
-            "下面附上两张图：CURRENT_FRONT 是机械狗当前前置相机画面，"
-            "BEV 是机械狗周围道路结构俯视图。\n"
+            "下面按顺序附上图像：CURRENT_FRONT 是机械狗当前前置相机画面，"
+            "BEV 是机械狗周围道路结构俯视图；若还附有 PANORAMA，"
+            "则是机器人周围的 360 度全景上下文。\n"
             "用户完整导航指令：%s\n"
             "当前子任务 %d/%d：%s\n"
             "本子任务完成条件：%s\n"
@@ -3215,8 +3361,13 @@ class VlmPixelShadow(Node):
                 ),
             },
         ]
+        panorama_rule = self.append_vlm_panorama(
+            query_images,
+            header.stamp,
+        )
+        bev_scene_text += panorama_rule
         prompt = (
-            "下面附上两张图：CURRENT_FRONT 是机械狗当前前置相机画面，"
+            "下面按顺序附上图像：CURRENT_FRONT 是机械狗当前前置相机画面，"
             "%s\n"
             "用户的长指令是：%s\n"
             "请只做任务分解，不要选择运动目标，不要执行导航。"
@@ -3980,9 +4131,14 @@ class VlmPixelShadow(Node):
                     bev_age,
                 )
             )
-        if len(query_images) != 2:
+        panorama_rule = self.append_vlm_panorama(
+            query_images,
+            header.stamp,
+        )
+        if len(query_images) not in (2, 3):
             raise RuntimeError(
-                "VLM requires exactly CURRENT_FRONT and BEV images"
+                "VLM requires CURRENT_FRONT and BEV, with an optional "
+                "PANORAMA image"
             )
 
         mission_distance = 0.0
@@ -4148,11 +4304,13 @@ class VlmPixelShadow(Node):
                 "都不是可通行道路。"
             )
         prompt = (
-            "下面按顺序附上两张图：\n%s\n"
+            "下面按顺序附上图像：\n%s\n"
             "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
             "%s\n"
             % ("\n".join(frame_lines), bev_intro)
-        ) + instruction_block + semantic_block + selection_rule + (
+        ) + panorama_rule + instruction_block + semantic_block + (
+            selection_rule
+        ) + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
             "如果没有任何可靠候选点，不要猜测坐标。若 BEV 显示青绿色道路在"
             "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
@@ -4183,7 +4341,8 @@ class VlmPixelShadow(Node):
             + output_note
         )
         self.get_logger().info(
-            "VLM two-image input: " + " | ".join(frame_lines)
+            "VLM %d-image input: %s"
+            % (len(query_images), " | ".join(frame_lines))
         )
         started = time.monotonic()
         decision = query_json(self.args, prompt, query_images)
@@ -5544,6 +5703,11 @@ def main():
         "--image-topic", default="/go2/front_camera/image_raw"
     )
     parser.add_argument(
+        "--panorama-image-topic",
+        default="/go2/panorama/image_raw",
+        help="360-degree panorama image topic published by the TCP relay",
+    )
+    parser.add_argument(
         "--bev-image-topic", default="/bev_map/image"
     )
     parser.add_argument(
@@ -5782,6 +5946,18 @@ def main():
         help="maximum BEV image width sent to the VLM",
     )
     parser.add_argument(
+        "--panorama-max-age",
+        type=float,
+        default=3.0,
+        help="maximum panorama frame age relative to the front image",
+    )
+    parser.add_argument(
+        "--panorama-vlm-image-width",
+        type=int,
+        default=768,
+        help="maximum panorama image width sent to the VLM",
+    )
+    parser.add_argument(
         "--bev-range-m",
         type=float,
         default=9.0,
@@ -5911,6 +6087,8 @@ def main():
         args.interval <= 0.0
         or args.vlm_image_width <= 0
         or args.bev_image_width <= 0
+        or args.panorama_max_age <= 0.0
+        or args.panorama_vlm_image_width <= 0
         or args.bev_range_m <= 0.1
         or args.hsgm_output_size < 512
         or args.hsgm_vlm_image_width <= 0

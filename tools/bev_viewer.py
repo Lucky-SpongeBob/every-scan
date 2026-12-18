@@ -222,13 +222,13 @@ class BevView(QGraphicsView):
 
     def update_title(self):
         mode = {
-            "global_geometry": "Global Geometry",
-            "hsgm": "HSGM",
-            "global": "Global",
-            "local": "Local",
+            "global_geometry": "Geometric Global BEV",
+            "hsgm": "HSGM Semantic-Geometric BEV",
+            "global": "Global BEV",
+            "local": "Local BEV",
         }[self.view_mode]
         self.setWindowTitle(
-            "BEV %s Map - click target / M toggle / wheel zoom" % mode
+            "%s - click target / M toggle / wheel zoom" % mode
         )
 
     def set_local_image(self, qimage):
@@ -406,12 +406,12 @@ class BevView(QGraphicsView):
         self.scene.addItem(self.goal_marker)
         self.clicked_global_goal.emit(world_x, world_y)
         target_name = {
-            "global_geometry": "Global Geometry",
-            "hsgm": "HSGM",
-            "global": "Global",
+            "global_geometry": "Geometric Global BEV",
+            "hsgm": "HSGM Semantic-Geometric BEV",
+            "global": "Global BEV",
         }.get(self.view_mode, "Global")
         self.setWindowTitle(
-            "BEV %s Target [%.2f, %.2f]  M toggle"
+            "%s Target [%.2f, %.2f]  M toggle"
             % (
                 target_name,
                 world_x,

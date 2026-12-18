@@ -106,7 +106,12 @@ def hsgm_pixel_to_world(pixel_u, pixel_v, layout):
     return world_x, world_y
 
 
-def render_hsgm_base(global_image, global_meta, output_size=768):
+def render_hsgm_base(
+    global_image,
+    global_meta,
+    output_size=768,
+    title_text="HSGM GLOBAL BEV",
+):
     if global_image is None or global_meta is None:
         return None, None, None
     layout = hsgm_layout(output_size)
@@ -203,7 +208,7 @@ def render_hsgm_base(global_image, global_meta, output_size=768):
     )
     cv2.putText(
         canvas,
-        "HSGM GLOBAL BEV",
+        title_text,
         (map_left, max(24, map_top - 14)),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.72,
@@ -674,14 +679,22 @@ def render_hsgm_bev(
     target_world=None,
     build_candidates=True,
     include_semantics=True,
+    title_text=None,
 ):
     semantic_objects = (
         list(semantic_objects or []) if include_semantics else []
     )
+    if title_text is None:
+        title_text = (
+            "HSGM GLOBAL BEV"
+            if include_semantics
+            else "GEOMETRIC GLOBAL BEV"
+        )
     base, layout, masks = render_hsgm_base(
         global_image,
         global_meta,
         output_size=output_size,
+        title_text=title_text,
     )
     if base is None:
         return None, None, None

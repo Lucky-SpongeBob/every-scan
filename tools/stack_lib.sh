@@ -123,3 +123,110 @@ front_camera_stop() {
   stop_local_pgids "Front camera" 'front_camera_relay\.py'
   stop_local_pgids "Camera decoder" 'image_transport republish|image_transport/republish'
 }
+
+# shellcheck disable=SC2034
+panorama_camera_defaults() {
+  PANORAMA_ENABLE=${SCAN_PANORAMA_ENABLE:-1}
+  case "${SCAN_PANORAMA_INGEST_TUNNEL_ENABLE:-1}" in
+    0|false|off)
+      PANORAMA_HOST=${SCAN_PANORAMA_HOST:-10.126.56.7}
+      PANORAMA_PORT=${SCAN_PANORAMA_PORT:-9997}
+      ;;
+    *)
+      PANORAMA_STREAM_TUNNEL_PORT=${SCAN_PANORAMA_STREAM_TUNNEL_PORT:-19997}
+      PANORAMA_HOST=${SCAN_PANORAMA_HOST:-127.0.0.1}
+      PANORAMA_PORT=${SCAN_PANORAMA_PORT:-$PANORAMA_STREAM_TUNNEL_PORT}
+      ;;
+  esac
+  PANORAMA_TOPIC=${SCAN_PANORAMA_TOPIC:-/go2/panorama/image_raw}
+  PANORAMA_COMPRESSED_TOPIC=$PANORAMA_TOPIC/compressed
+  PANORAMA_MAX_WIDTH=${SCAN_PANORAMA_MAX_WIDTH:-1920}
+  case "$PANORAMA_ENABLE" in
+    1|true|on) PANORAMA_ENABLED=1 ;;
+    0|false|off) PANORAMA_ENABLED=0 ;;
+    *) PANORAMA_ENABLED=0; return 1 ;;
+  esac
+}
+
+panorama_camera_running() {
+  pgrep -f 'panorama_camera_relay\.py' >/dev/null 2>&1
+}
+
+panorama_camera_start() {
+  local local_ws=$1
+  local python=$2
+  local tools_dir=$3
+  local log_dir=$4
+  mkdir -p "$log_dir"
+  if panorama_camera_running; then
+    return
+  fi
+  printf '启动工作站全景相机...\n'
+  setsid -f bash -c \
+    "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/panorama_camera_relay.py") --host $(printf '%q' "$PANORAMA_HOST") --port $(printf '%q' "$PANORAMA_PORT") --raw-topic $(printf '%q' "$PANORAMA_TOPIC") --compressed-topic $(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") --max-width $(printf '%q' "$PANORAMA_MAX_WIDTH")" \
+    >"$log_dir/panorama.log" 2>&1 </dev/null
+}
+
+panorama_camera_stop() {
+  stop_local_pgids "Panorama camera" 'panorama_camera_relay\.py'
+}
+
+# shellcheck disable=SC2034
+panorama_ingest_tunnel_defaults() {
+  PANORAMA_INGEST_TUNNEL_ENABLE=${SCAN_PANORAMA_INGEST_TUNNEL_ENABLE:-1}
+  PANORAMA_INGEST_TUNNEL_PORT=${SCAN_PANORAMA_INGEST_TUNNEL_PORT:-19998}
+  PANORAMA_INGEST_TUNNEL_SERVER_PORT=${SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT:-9998}
+  PANORAMA_STREAM_TUNNEL_PORT=${SCAN_PANORAMA_STREAM_TUNNEL_PORT:-19997}
+  PANORAMA_STITCH_TUNNEL_PORT=${SCAN_PANORAMA_STITCH_TUNNEL_PORT:-19996}
+  PANORAMA_SERVER_PORT=${SCAN_PANORAMA_SERVER_PORT:-9997}
+  PANORAMA_INGEST_TUNNEL_SSH_TARGET=${SCAN_PANORAMA_INGEST_TUNNEL_SSH_TARGET:-$GO2_HOST}
+  PANORAMA_A4000_SSH_TARGET=${SCAN_PANORAMA_A4000_SSH_TARGET:-AnyaCoder@10.126.56.7}
+  case "$PANORAMA_INGEST_TUNNEL_ENABLE" in
+    1|true|on) PANORAMA_INGEST_TUNNEL_ENABLED=1 ;;
+    0|false|off) PANORAMA_INGEST_TUNNEL_ENABLED=0 ;;
+    *) PANORAMA_INGEST_TUNNEL_ENABLED=0; return 1 ;;
+  esac
+}
+
+panorama_ingest_tunnel_running() {
+  local tools_dir
+  tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  SCAN_PANORAMA_INGEST_TUNNEL_SSH_TARGET="$PANORAMA_INGEST_TUNNEL_SSH_TARGET" \
+  SCAN_PANORAMA_A4000_SSH_TARGET="$PANORAMA_A4000_SSH_TARGET" \
+  SCAN_PANORAMA_INGEST_TUNNEL_PORT="$PANORAMA_INGEST_TUNNEL_PORT" \
+  SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT="$PANORAMA_INGEST_TUNNEL_SERVER_PORT" \
+  SCAN_PANORAMA_STREAM_TUNNEL_PORT="$PANORAMA_STREAM_TUNNEL_PORT" \
+  SCAN_PANORAMA_STITCH_TUNNEL_PORT="$PANORAMA_STITCH_TUNNEL_PORT" \
+  SCAN_PANORAMA_SERVER_PORT="$PANORAMA_SERVER_PORT" \
+  SCAN_LOCAL_LOG_DIR="${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}" \
+    bash "$tools_dir/panorama_tunnel.sh" status >/dev/null 2>&1
+}
+
+panorama_ingest_tunnel_start() {
+  local log_dir=$1
+  local tools_dir
+  tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  mkdir -p "$log_dir"
+  if panorama_ingest_tunnel_running; then
+    return
+  fi
+  SCAN_PANORAMA_INGEST_TUNNEL_SSH_TARGET="$PANORAMA_INGEST_TUNNEL_SSH_TARGET" \
+  SCAN_PANORAMA_A4000_SSH_TARGET="$PANORAMA_A4000_SSH_TARGET" \
+  SCAN_PANORAMA_INGEST_TUNNEL_PORT="$PANORAMA_INGEST_TUNNEL_PORT" \
+  SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT="$PANORAMA_INGEST_TUNNEL_SERVER_PORT" \
+  SCAN_PANORAMA_STREAM_TUNNEL_PORT="$PANORAMA_STREAM_TUNNEL_PORT" \
+  SCAN_PANORAMA_STITCH_TUNNEL_PORT="$PANORAMA_STITCH_TUNNEL_PORT" \
+  SCAN_PANORAMA_SERVER_PORT="$PANORAMA_SERVER_PORT" \
+  SCAN_LOCAL_LOG_DIR="$log_dir" \
+    bash "$tools_dir/panorama_tunnel.sh" start
+}
+
+panorama_ingest_tunnel_stop() {
+  local log_dir=${1:-${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}}
+  local tools_dir
+  tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  SCAN_PANORAMA_INGEST_TUNNEL_SSH_TARGET="$PANORAMA_INGEST_TUNNEL_SSH_TARGET" \
+  SCAN_PANORAMA_A4000_SSH_TARGET="$PANORAMA_A4000_SSH_TARGET" \
+  SCAN_LOCAL_LOG_DIR="$log_dir" \
+    bash "$tools_dir/panorama_tunnel.sh" stop
+}

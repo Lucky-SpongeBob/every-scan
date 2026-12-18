@@ -10,6 +10,7 @@ REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-1}
+panorama_ingest_tunnel_defaults || true
 remote_stop_group() {
   local name=$1
   local pattern=$2
@@ -89,6 +90,10 @@ stop_local_pgids "YOLO overlay" 'yolo_overlay_node( |$)'
 
 printf '停止工作站前置相机...\n'
 front_camera_stop
+
+printf '停止工作站全景相机...\n'
+panorama_camera_stop
+panorama_ingest_tunnel_stop
 
 printf '停止工作站语义分割...\n'
 "$SCRIPT_DIR/stop_semantic_scene.sh"
