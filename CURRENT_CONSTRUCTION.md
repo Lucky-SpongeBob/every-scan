@@ -4,6 +4,13 @@
 
 ## 2026-12-18 Go2 断电自恢复与校园网一键启动
 
+- Wi-Fi TCP 桥默认改为 `rviz` 话题配置；启动与 RViz 重启脚本显式传
+  `--topics rviz`，不再默认订阅全部话题。Go2 服务端根据多客户端联合订阅
+  动态创建/销毁 ROS subscription，所有上行订阅直接接收 raw bytes（含
+  Marker），每个编码帧只生成一次并在服务器端按快/慢队列调度；工作站按
+  PointCloud2 与其他话题分两个有界队列发布。
+- HSGM Global BEV 只保留物体实例，过滤 `person`；过滤同时作用于图像标记、
+  候选点避让和发送给 VLM 的 HSGM 元数据，前方局部 BEV 的原始检测不变。
 - `./run_project.sh` 部署并验证 Go2 校园网认证 timer；凭据只保存在 Go2
   本机权限 `0600` 的文件中。NetworkManager 的 `go2-uplink` 保持开机自动连接，
   timer 每 60 秒检测并在会话失效时续登。
@@ -16,6 +23,8 @@
   本地 TCP 客户端、相机、BEV、VLM 和 RViz，不再重复拉起 Go2 节点。
 - `stop_scan_stack.sh` 默认只停止工作站侧组件；传入 `--stop-go2` 才完整
   停止 Go2 导航服务。关闭或重启工作站不会破坏 Go2 的校园网与开机常驻配置。
+- RViz 审批面板已移除 Visual Jev 场景判断入口、前置相机抓取请求、A4000
+  后端调用和 `/health` 定时轮询；VLM 选点、审批和原生转向功能保持不变。
 
 ## 2026-12-15 双 LiDAR 融合
 

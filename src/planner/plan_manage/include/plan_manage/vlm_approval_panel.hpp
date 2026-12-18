@@ -8,7 +8,6 @@
 #include <vector>
 
 #include <QLabel>
-#include <QByteArray>
 #include <QCheckBox>
 #include <QLineEdit>
 #include <QComboBox>
@@ -16,9 +15,7 @@
 #include <QPushButton>
 #include <QTextEdit>
 #include <QTimer>
-#include <QUrl>
 #include <QWidget>
-#include <QNetworkAccessManager>
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -52,8 +49,6 @@ private Q_SLOTS:
   void stopCruise();
   void clearWaypoints();
   void clearBevClick();
-  void requestVisualJev();
-  void refreshVisualJevHealth();
   void startInstructionNavigation();
   void stopInstructionNavigation();
   void startAutoExecution();
@@ -81,8 +76,6 @@ private:
   void publishBevGoal(double world_x, double world_y);
   void publishBevGoalMarker(double world_x, double world_y);
   void clearBevGoalMarker();
-  void setVisualJevStatus(const QString & text, bool ready = false);
-  void submitVisualJev(const QByteArray & image_jpeg);
   void odomCallback(
     const nav_msgs::msg::Odometry::ConstSharedPtr & message);
   void batteryCallback(
@@ -122,19 +115,6 @@ private:
   QLabel * bev_click_label_{nullptr};
   QCheckBox * bev_waypoint_split_checkbox_{nullptr};
   QPushButton * bev_click_clear_button_{nullptr};
-  QPushButton * visual_jev_toggle_button_{nullptr};
-  QWidget * visual_jev_container_{nullptr};
-  QLineEdit * visual_jev_question_edit_{nullptr};
-  QLineEdit * visual_jev_options_edit_{nullptr};
-  QLabel * visual_jev_status_label_{nullptr};
-  QTextEdit * visual_jev_result_view_{nullptr};
-  QPushButton * visual_jev_request_button_{nullptr};
-  QTimer * visual_jev_health_timer_{nullptr};
-  QNetworkAccessManager * visual_jev_network_{nullptr};
-  const QUrl visual_jev_decide_url_;
-  const QUrl front_camera_url_;
-  bool visual_jev_request_active_{false};
-  bool visual_jev_health_active_{false};
   QComboBox * selection_mode_combo_{nullptr};
   QPushButton * auto_start_button_{nullptr};
   QPushButton * auto_stop_button_{nullptr};

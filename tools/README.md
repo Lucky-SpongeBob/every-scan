@@ -63,16 +63,23 @@ On the workstation:
 
 ```bash
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.18 --port 9000
+  --client --host 192.168.76.1 --port 9000
 ```
 
 The bridge keeps only the newest sample per topic, rejects stale backlogs, and
-compensates the timestamp offset between the two clocks in both directions.
-The TCP server accepts multiple clients concurrently. Each client has its own
-latest-value queue, so a slow client drops old frames without blocking another
-client. A non-latched topic is serialized only while at least one connected
-client subscribes to it, so the bridge does not spend Go2 CPU building frames
-that no one will receive.
+preserves Go2 native timestamps. The TCP server accepts multiple clients
+concurrently and tracks the union of their topic subscriptions. A Go2 ROS
+subscription is created only when the first client requests that topic and is
+destroyed after the last requesting client disconnects. This prevents unused
+topics, including publisher-on-subscription topics such as `/go2/imu_yaw`, from
+consuming Go2 CPU. Every uplink subscription receives raw serialized bytes,
+including Marker topics, and each frame is encoded once on Go2 and shared by
+all client writers. Fast state messages are prioritized over cloud/grid frames
+in both server and workstation queues.
+
+The workstation client keeps point-cloud topics in a one-frame heavy queue and
+all other topics in a separate fast queue, so a slow point-cloud publish cannot
+block odometry, TF, Path, or Goal state.
 The default server accepts clients without an IP filter. Set
 `SCAN_BRIDGE_ALLOW_CLIENT` only when restricting access; list every workstation
 IP separated by commas so each operator can connect to the same server.
@@ -82,26 +89,32 @@ for other connected workstations; each station stops only its local client.
 Each client can limit the uplink topics it receives:
 
 ```bash
-# Full SCAN visualization, the default
+# Default SCAN/RViz profile (15 required topics)
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.18 --port 9000
+  --client --host 192.168.76.1 --port 9000 --topics rviz
+
+# Full diagnostic stream for locating an issue
+python3 tools/scan_wifi_bridge.py \
+  --client --host 192.168.76.1 --port 9000 --topics all
 
 # Point cloud and pose only
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.18 --port 9000 \
+  --client --host 192.168.76.1 --port 9000 \
   --topics /LIO/clouds_lidar,/LIO/odom_vehicle,/tf,/tf_static
 
 # Control/downlink only; receive no uplink topics
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.18 --port 9000 --topics none
+  --client --host 192.168.76.1 --port 9000 --topics none
 ```
 
-The filter is negotiated during the clock handshake. Topics not requested by
-any connected client are skipped before serialization. The bridge protocol
-version is bumped whenever this handshake changes; all machines must be
-updated together.
+The filter is negotiated during the clock handshake. `start_scan_stack.sh` and
+`restart_rviz.sh` explicitly use `--topics rviz`; override them with
+`SCAN_BRIDGE_TOPICS`. The relocalization tool uses its own
+`--topics relocalization` set. The bridge protocol version is bumped whenever
+this handshake changes; all machines must be updated together.
 Global compression is off by default. `/grid_map/occupancy_inflate` is always
-compressed per-topic and limited to 1 Hz because a raw frame is about 3.9 MB;
+compressed once per frame and limited to 1 Hz because a raw frame is about
+2 MB;
 use global `--compress` only on a severely bandwidth-limited link.
 `start_scan_stack.sh` starts and stops both ends automatically.
 
@@ -155,7 +168,9 @@ An HSGM-style global semantic-geometric BEV is generated from
 light gray for traversable space, black for obstacles, hatched white for
 unknown space, colored numbered diamonds for accumulated semantic objects,
 numbered cyan circles for reachable candidate waypoints, and a blue arrow for
-the robot pose. The VLM uses this view as its primary BEV input when available.
+the robot pose. `person` instances are excluded from this HSGM Global BEV
+layer, its candidate clearance, and its metadata; other semantic objects remain
+visible. The VLM uses this view as its primary BEV input when available.
 `/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
 matching **Geometric Global BEV** without semantic labels, relying directly on
 the global BEV node rather than the VLM node. The BEV Viewer opens in

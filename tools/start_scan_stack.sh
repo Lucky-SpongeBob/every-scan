@@ -38,6 +38,7 @@ LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
 BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
+BRIDGE_CLIENT_TOPICS=${SCAN_BRIDGE_TOPICS:-rviz}
 GO2_STACK_MODE=${SCAN_GO2_STACK_MODE:-auto}
 GO2_RESIDENT_UNITS=(
   go2-livox.service
@@ -509,6 +510,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
   SCAN_BRIDGE_ALLOW_CLIENT=...         可选客户端白名单，以逗号分隔；默认允许所有客户端
+  SCAN_BRIDGE_TOPICS=rviz              客户端话题配置：rviz/relocalization/all/none/逗号列表
   SCAN_INDOOR_ANCHOR_FILE=...          室内经纬度锚点文件，默认 maps/indoor_anchor.env
   SCAN_GO2_STACK_MODE=auto             auto/resident/managed，Go2 节点由谁管理
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
@@ -652,8 +654,8 @@ else
 fi
 fi
 start_local wifi_bridge \
-  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
-wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi clock offset" 25 || \
+  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT --topics $(printf '%q' "$BRIDGE_CLIENT_TOPICS")"
+wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"

@@ -99,6 +99,55 @@ def test_hsgm_world_roundtrip_and_semantic_candidates():
     assert output_meta["semantic_objects"][0]["forward_m"] is not None
 
 
+def test_hsgm_excludes_person_from_objects_and_candidates():
+    image, meta = _synthetic_global_bev()
+    canvas, layout, masks = render_hsgm_base(image, meta)
+    person = {
+        "global_id": 1,
+        "label": " Person ",
+        "confidence": 0.95,
+        "world_xyz": [-2.5, 1.0, 0.0],
+    }
+    chair = {
+        "global_id": 2,
+        "label": "chair",
+        "confidence": 0.9,
+        "world_xyz": [2.0, -1.0, 0.0],
+    }
+
+    with_person_candidates = build_hsgm_candidates(
+        masks,
+        layout,
+        [person, chair],
+    )
+    without_person_candidates = build_hsgm_candidates(
+        masks,
+        layout,
+        [chair],
+    )
+    assert with_person_candidates == without_person_candidates
+
+    with_person, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [person, chair],
+        candidates=with_person_candidates,
+        build_candidates=False,
+    )
+    without_person, expected_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [chair],
+        candidates=without_person_candidates,
+        build_candidates=False,
+    )
+    assert np.array_equal(with_person, without_person)
+    assert output_meta == expected_meta
+    assert [
+        item["label"] for item in output_meta["semantic_objects"]
+    ] == ["chair"]
+
+
 def test_geometry_only_render_omits_all_semantic_labels():
     image, meta = _synthetic_global_bev()
     semantic_objects = [

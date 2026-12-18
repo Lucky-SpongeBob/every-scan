@@ -8,6 +8,7 @@ LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
+BRIDGE_CLIENT_TOPICS=${SCAN_BRIDGE_TOPICS:-rviz}
 BRIDGE_LOG="$LOCAL_LOG_DIR/wifi_bridge.log"
 PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 
@@ -25,18 +26,23 @@ bridge_running() {
   pgrep -f 'scan_wifi_bridge\.py --client' >/dev/null 2>&1
 }
 
+bridge_matches_topics() {
+  pgrep -af 'scan_wifi_bridge\.py --client' 2>/dev/null |
+    grep -Fq -- "--topics $BRIDGE_CLIENT_TOPICS"
+}
+
 start_bridge() {
   mkdir -p "$LOCAL_LOG_DIR"
   printf '启动本地 TCP 客户端...\n'
   setsid -f bash -c \
-    "cd $(printf '%q' "$LOCAL_WS") && exec $(printf '%q' "$PYTHON_EXECUTABLE") $(printf '%q' "$SCRIPT_DIR/scan_wifi_bridge.py") --client --host $(printf '%q' "$GO2_WIFI_HOST") --port $(printf '%q' "$BRIDGE_PORT")" \
+    "cd $(printf '%q' "$LOCAL_WS") && exec $(printf '%q' "$PYTHON_EXECUTABLE") $(printf '%q' "$SCRIPT_DIR/scan_wifi_bridge.py") --client --host $(printf '%q' "$GO2_WIFI_HOST") --port $(printf '%q' "$BRIDGE_PORT") --topics $(printf '%q' "$BRIDGE_CLIENT_TOPICS")" \
     >"$BRIDGE_LOG" 2>&1 </dev/null
 }
 
 wait_bridge_connected() {
   local deadline=$((SECONDS + 20))
   while (( SECONDS < deadline )); do
-    if [[ -f "$BRIDGE_LOG" ]] && grep -Fq 'Wi-Fi clock offset' "$BRIDGE_LOG"; then
+    if [[ -f "$BRIDGE_LOG" ]] && grep -Fq 'Wi-Fi timestamps' "$BRIDGE_LOG"; then
       return 0
     fi
     sleep 1
@@ -96,6 +102,11 @@ ros2 daemon stop >/dev/null 2>&1 || true
 
 stop_local_pgids "旧 RViz" 'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py' quiet
 stop_local_pgids "旧 BEV 查看器" 'bev_viewer\.py' quiet
+
+if bridge_running && ! bridge_matches_topics; then
+  printf '本地 TCP 客户端话题配置已更新，正在重启客户端...\n'
+  stop_local_pgids "本地 TCP 客户端" 'scan_wifi_bridge\.py --client'
+fi
 
 if ! bridge_running; then
   start_bridge

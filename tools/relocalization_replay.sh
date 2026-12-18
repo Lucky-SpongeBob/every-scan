@@ -145,7 +145,7 @@ REMOTE
 
 start_local_bridge() {
   mkdir -p "$LOCAL_LOG_DIR"
-  setsid -f bash -c "cd '$WS' && exec '$PYTHON_EXECUTABLE' tools/scan_wifi_bridge.py --client --host '$GO2_WIFI_HOST' --port '$BRIDGE_PORT'" \
+  setsid -f bash -c "cd '$WS' && exec '$PYTHON_EXECUTABLE' tools/scan_wifi_bridge.py --client --host '$GO2_WIFI_HOST' --port '$BRIDGE_PORT' --topics relocalization" \
     >"$LOCAL_LOG_DIR/wifi_bridge.log" 2>&1 </dev/null
 }
 

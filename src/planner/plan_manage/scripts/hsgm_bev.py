@@ -14,6 +14,7 @@ HSGM_GRID_BGR = (208, 208, 204)
 HSGM_CANDIDATE_BGR = (255, 225, 30)
 HSGM_ROBOT_BGR = (255, 120, 0)
 HSGM_TARGET_BGR = (0, 220, 255)
+HSGM_EXCLUDED_SEMANTIC_LABELS = frozenset({"person"})
 HSGM_SEMANTIC_COLORS_BGR = (
     (30, 120, 255),
     (220, 70, 200),
@@ -244,6 +245,19 @@ def _semantic_world_xyz(item):
     return float(value[0]), float(value[1]), z
 
 
+def filter_hsgm_semantic_objects(semantic_objects):
+    """Keep object instances while excluding people from HSGM Global BEV."""
+    filtered = []
+    for item in semantic_objects or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label", "")).strip().casefold()
+        if label in HSGM_EXCLUDED_SEMANTIC_LABELS:
+            continue
+        filtered.append(item)
+    return filtered
+
+
 def _semantic_color(label):
     index = sum(
         (position + 1) * ord(character)
@@ -275,6 +289,7 @@ def build_hsgm_candidates(
 ):
     if masks is None or layout is None:
         return []
+    semantic_objects = filter_hsgm_semantic_objects(semantic_objects)
     map_left, map_top, map_size, _ = layout["map_rect"]
     raw_walkable = masks["walkable"] > 0
     if not np.any(raw_walkable):
@@ -436,7 +451,9 @@ def annotate_hsgm(
     map_left, map_top, map_size, _ = layout["map_rect"]
     object_rows = []
     semantic_objects = (
-        list(semantic_objects or []) if include_semantics else []
+        filter_hsgm_semantic_objects(semantic_objects)
+        if include_semantics
+        else []
     )
     for fallback_index, item in enumerate(semantic_objects, start=1):
         world_xyz = _semantic_world_xyz(item)
@@ -682,7 +699,9 @@ def render_hsgm_bev(
     title_text=None,
 ):
     semantic_objects = (
-        list(semantic_objects or []) if include_semantics else []
+        filter_hsgm_semantic_objects(semantic_objects)
+        if include_semantics
+        else []
     )
     if title_text is None:
         title_text = (

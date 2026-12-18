@@ -5,8 +5,6 @@
 #include <sstream>
 
 #include <QHBoxLayout>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QSignalBlocker>
 #include <QStringList>
 #include <QVBoxLayout>
@@ -40,22 +38,11 @@ double yawFromQuaternion(const geometry_msgs::msg::Quaternion & q)
 }  // namespace
 
 VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
-: rviz_common::Panel(parent),
-  visual_jev_decide_url_(qEnvironmentVariable(
-    "VISUAL_JEV_URL",
-    QString("http://%1:%2/decide")
-      .arg(
-        qEnvironmentVariable("VISUAL_JEV_HOST", "10.126.56.7"),
-        qEnvironmentVariable("VISUAL_JEV_PORT", "8771")))),
-  front_camera_url_(qEnvironmentVariable(
-    "SCAN_CAMERA_URL",
-    QString("http://%1:8765/frame.jpg")
-      .arg(qEnvironmentVariable("GO2_WIFI_HOST", "192.168.76.1"))))
+: rviz_common::Panel(parent)
 {
   auto * layout = new QVBoxLayout(this);
   layout->setContentsMargins(4, 4, 4, 4);
   layout->setSpacing(4);
-  visual_jev_network_ = new QNetworkAccessManager(this);
 
   auto * title = new QLabel("VLM 自然语言导航", this);
   QFont title_font = title->font();
@@ -261,52 +248,6 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   auto_row->addWidget(auto_stop_button_);
   layout->addLayout(auto_row);
 
-  visual_jev_toggle_button_ = new QPushButton(
-    "展开 Visual Jev 场景判断", this);
-  visual_jev_toggle_button_->setCheckable(true);
-  visual_jev_toggle_button_->setStyleSheet(
-    "QPushButton { background-color: #315a91; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  layout->addWidget(visual_jev_toggle_button_);
-
-  visual_jev_container_ = new QWidget(this);
-  auto * visual_jev_layout = new QVBoxLayout(visual_jev_container_);
-  visual_jev_layout->setContentsMargins(0, 0, 0, 0);
-  visual_jev_layout->setSpacing(4);
-  visual_jev_status_label_ = new QLabel(
-    "正在连接 A4000 上的 Visual Jev…",
-    visual_jev_container_);
-  visual_jev_status_label_->setWordWrap(true);
-  visual_jev_layout->addWidget(visual_jev_status_label_);
-  visual_jev_question_edit_ = new QLineEdit(visual_jev_container_);
-  visual_jev_question_edit_->setText(
-    "Which description best matches the scene ahead?");
-  visual_jev_question_edit_->setPlaceholderText("输入场景判断问题");
-  visual_jev_layout->addWidget(visual_jev_question_edit_);
-  visual_jev_options_edit_ = new QLineEdit(visual_jev_container_);
-  visual_jev_options_edit_->setText(
-    "an office or workspace, a hallway or corridor, "
-    "an outdoor area, another scene");
-  visual_jev_options_edit_->setPlaceholderText(
-    "候选答案用英文逗号分隔（2–16 项）");
-  visual_jev_layout->addWidget(visual_jev_options_edit_);
-  visual_jev_request_button_ = new QPushButton(
-    "判断当前前置相机画面",
-    visual_jev_container_);
-  visual_jev_request_button_->setEnabled(false);
-  visual_jev_request_button_->setStyleSheet(
-    "QPushButton { background-color: #315a91; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  visual_jev_layout->addWidget(visual_jev_request_button_);
-  visual_jev_result_view_ = new QTextEdit(visual_jev_container_);
-  visual_jev_result_view_->setReadOnly(true);
-  visual_jev_result_view_->setMinimumHeight(80);
-  visual_jev_result_view_->setMaximumHeight(140);
-  visual_jev_result_view_->setPlaceholderText(
-    "Visual Jev 判断结果和候选概率会显示在这里");
-  visual_jev_layout->addWidget(visual_jev_result_view_);
-  visual_jev_container_->hide();
-  layout->addWidget(visual_jev_container_);
   layout->addStretch();
 
   connect(approve_button_, &QPushButton::clicked,
@@ -340,33 +281,16 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::startAutoExecution);
   connect(auto_stop_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::stopAutoExecution);
-  connect(visual_jev_request_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::requestVisualJev);
-  connect(visual_jev_toggle_button_, &QPushButton::toggled,
-    this, [this](bool expanded) {
-      visual_jev_container_->setVisible(expanded);
-      visual_jev_toggle_button_->setText(
-        expanded
-        ? "收起 Visual Jev 场景判断"
-        : "展开 Visual Jev 场景判断");
-    });
 
   status_timer_ = new QTimer(this);
   status_timer_->setInterval(150);
   connect(status_timer_, &QTimer::timeout,
     this, &VlmApprovalPanel::refreshStatus);
   status_timer_->start();
-
-  visual_jev_health_timer_ = new QTimer(this);
-  visual_jev_health_timer_->setInterval(10000);
-  connect(visual_jev_health_timer_, &QTimer::timeout,
-    this, &VlmApprovalPanel::refreshVisualJevHealth);
-  visual_jev_health_timer_->start();
 }
 
 void VlmApprovalPanel::onInitialize()
 {
-  refreshVisualJevHealth();
   auto ros_node = getDisplayContext()->getRosNodeAbstraction().lock();
   if (!ros_node) {
     status_label_->setText("错误：RViz ROS 节点不可用。");
@@ -527,214 +451,6 @@ void VlmApprovalPanel::publishCruiseCommand(const std::string & command)
   std_msgs::msg::String message;
   message.data = command;
   cruise_control_pub_->publish(message);
-}
-
-void VlmApprovalPanel::setVisualJevStatus(
-  const QString & text,
-  bool ready)
-{
-  visual_jev_status_label_->setText(text);
-  visual_jev_request_button_->setEnabled(
-    ready && !visual_jev_request_active_);
-}
-
-void VlmApprovalPanel::refreshVisualJevHealth()
-{
-  if (!visual_jev_network_ || visual_jev_health_active_) {
-    return;
-  }
-  visual_jev_health_active_ = true;
-  QUrl health_url = visual_jev_decide_url_;
-  health_url.setPath("/health");
-  health_url.setQuery(QString());
-  auto * reply = visual_jev_network_->get(QNetworkRequest(health_url));
-  QTimer::singleShot(5000, reply, &QNetworkReply::abort);
-  connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-    visual_jev_health_active_ = false;
-    const QByteArray payload = reply->readAll();
-    const auto network_error = reply->error();
-    const QString network_message = reply->errorString();
-    reply->deleteLater();
-    if (network_error != QNetworkReply::NoError) {
-      setVisualJevStatus("Visual Jev 未连接：" + network_message);
-      return;
-    }
-    Json::Value health;
-    Json::CharReaderBuilder builder;
-    std::string errors;
-    std::istringstream stream(payload.toStdString());
-    if (!Json::parseFromStream(builder, stream, &health, &errors)) {
-      setVisualJevStatus("Visual Jev 返回了无法识别的状态。");
-      return;
-    }
-    if (!health.get("ready", false).asBool()) {
-      const std::string loading = health.get(
-        "loading", "模型尚未就绪").asString();
-      setVisualJevStatus(
-        QString("Visual Jev 启动中：%1")
-          .arg(QString::fromStdString(loading)));
-      return;
-    }
-    const QString backend = QString::fromStdString(
-      health.get("backend", "unknown").asString());
-    if (backend != "tensorrt-w4a16-full-graph") {
-      setVisualJevStatus(
-        QString("Visual Jev 后端不可用，当前为 %1").arg(backend));
-      return;
-    }
-    setVisualJevStatus(
-      "Visual Jev 已就绪 · A4000 TensorRT 整图",
-      true);
-  });
-}
-
-void VlmApprovalPanel::requestVisualJev()
-{
-  if (!visual_jev_network_ || visual_jev_request_active_) {
-    return;
-  }
-  const QString instruction =
-    visual_jev_question_edit_->text().trimmed();
-  if (instruction.isEmpty()) {
-    visual_jev_status_label_->setText("请输入要判断的问题。");
-    return;
-  }
-  QStringList options = visual_jev_options_edit_->text().split(
-    ",", QString::SkipEmptyParts);
-  for (QString & option : options) {
-    option = option.trimmed();
-  }
-  options.removeAll(QString());
-  if (options.size() < 2 || options.size() > 16) {
-    visual_jev_status_label_->setText(
-      "候选答案需要 2–16 项，用英文逗号分隔。");
-    return;
-  }
-
-  visual_jev_request_active_ = true;
-  visual_jev_request_button_->setEnabled(false);
-  setVisualJevStatus("正在从 Go2 前置相机抓取画面…");
-  auto * reply = visual_jev_network_->get(
-    QNetworkRequest(front_camera_url_));
-  QTimer::singleShot(10000, reply, &QNetworkReply::abort);
-  connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-    const QByteArray image_jpeg = reply->readAll();
-    const auto network_error = reply->error();
-    const QString network_message = reply->errorString();
-    reply->deleteLater();
-    if (network_error != QNetworkReply::NoError ||
-      image_jpeg.isEmpty())
-    {
-      visual_jev_request_active_ = false;
-      visual_jev_result_view_->setPlainText(
-        "读取 Go2 前置相机失败：" + network_message);
-      refreshVisualJevHealth();
-      return;
-    }
-    setVisualJevStatus("正在请求 A4000 TensorRT 整图判断…");
-    submitVisualJev(image_jpeg);
-  });
-}
-
-void VlmApprovalPanel::submitVisualJev(
-  const QByteArray & image_jpeg)
-{
-  const QString instruction =
-    visual_jev_question_edit_->text().trimmed();
-  QStringList options = visual_jev_options_edit_->text().split(
-    ",", QString::SkipEmptyParts);
-  for (QString & option : options) {
-    option = option.trimmed();
-  }
-  options.removeAll(QString());
-
-  Json::Value request;
-  request["state"] =
-    "The image is the current view from a Go2 robot's front camera.";
-  Json::Value question(Json::objectValue);
-  question["name"] = "visual_jev_scene";
-  question["type"] = "choice";
-  question["instructions"] = instruction.toStdString();
-  for (const QString & option : options) {
-    question["options"].append(option.toStdString());
-  }
-  request["questions"].append(question);
-  request["image_base64"] =
-    QString::fromLatin1(image_jpeg.toBase64()).toStdString();
-  Json::StreamWriterBuilder writer;
-  writer["indentation"] = "";
-  const QByteArray payload = QByteArray::fromStdString(
-    Json::writeString(writer, request));
-  QNetworkRequest network_request(visual_jev_decide_url_);
-  network_request.setHeader(
-    QNetworkRequest::ContentTypeHeader,
-    "application/json");
-  auto * reply = visual_jev_network_->post(
-    network_request, payload);
-  QTimer::singleShot(120000, reply, &QNetworkReply::abort);
-  connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-    visual_jev_request_active_ = false;
-    const QByteArray response = reply->readAll();
-    const auto network_error = reply->error();
-    const QString network_message = reply->errorString();
-    reply->deleteLater();
-    if (network_error != QNetworkReply::NoError) {
-      visual_jev_result_view_->setPlainText(
-        "Visual Jev 请求失败：" + network_message);
-      refreshVisualJevHealth();
-      return;
-    }
-    Json::Value result;
-    Json::CharReaderBuilder builder;
-    std::string errors;
-    std::istringstream stream(response.toStdString());
-    if (!Json::parseFromStream(builder, stream, &result, &errors)) {
-      visual_jev_result_view_->setPlainText(
-        "无法解析 Visual Jev 的判断结果。");
-      refreshVisualJevHealth();
-      return;
-    }
-    if (result.isMember("error")) {
-      visual_jev_result_view_->setPlainText(
-        QString("Visual Jev 请求失败：%1")
-          .arg(QString::fromStdString(
-            result["error"].asString())));
-      refreshVisualJevHealth();
-      return;
-    }
-    QStringList lines;
-    const Json::Value answers = result["answers"];
-    for (const Json::Value & answer : answers) {
-      lines << QString("判断：%1")
-        .arg(QString::fromStdString(
-          answer.get("decision", "").asString()));
-      const Json::Value answer_options = answer["options"];
-      const Json::Value probabilities = answer["probabilities"];
-      for (
-        Json::ArrayIndex index = 0;
-        index < answer_options.size();
-        ++index)
-      {
-        const double probability =
-          index < probabilities.size()
-          ? probabilities[index].asDouble()
-          : 0.0;
-        lines << QString("  %1  %2%")
-          .arg(QString::fromStdString(
-            answer_options[index].asString()))
-          .arg(probability * 100.0, 0, 'f', 1);
-      }
-    }
-    const QString backend = QString::fromStdString(
-      result.get("backend", "unknown").asString());
-    const int elapsed_ms =
-      result.get("end_to_end_ms", 0).asInt();
-    lines << QString("后端：%1 · 耗时：%2 ms")
-      .arg(backend)
-      .arg(elapsed_ms);
-    visual_jev_result_view_->setPlainText(lines.join("\n"));
-    refreshVisualJevHealth();
-  });
 }
 
 void VlmApprovalPanel::odomCallback(
