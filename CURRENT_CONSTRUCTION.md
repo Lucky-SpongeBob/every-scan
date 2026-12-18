@@ -1,6 +1,21 @@
 # 当前施工：相机选点、贴墙判定与原地转向
 
-更新日期：2026-12-15
+更新日期：2026-12-18
+
+## 2026-12-18 Go2 断电自恢复与校园网一键启动
+
+- `./run_project.sh` 部署并验证 Go2 校园网认证 timer；凭据只保存在 Go2
+  本机权限 `0600` 的文件中。NetworkManager 的 `go2-uplink` 保持开机自动连接，
+  timer 每 60 秒检测并在会话失效时续登。
+- Go2 的 Livox、L1 开关、FAST-LIO2、`lio_bridge`、SCAN-Planner、速度桥、
+  Wi-Fi TCP 桥、前置相机、电量/低状态、YOLO 检测器和检测 JSON 服务由
+  systemd 用户服务托管，并启用 linger，机械狗断电重启后自动恢复。
+- L1 开关在开机阶段带重试，避免机器人底层 DDS 尚未就绪时出现一次失败后
+  长期缺失 L1 点云。
+- 工作站 `start_scan_stack.sh` 自动检测 Go2 开机常驻服务；检测到后只启动
+  本地 TCP 客户端、相机、BEV、VLM 和 RViz，不再重复拉起 Go2 节点。
+- `stop_scan_stack.sh` 默认只停止工作站侧组件；传入 `--stop-go2` 才完整
+  停止 Go2 导航服务。关闭或重启工作站不会破坏 Go2 的校园网与开机常驻配置。
 
 ## 2026-12-15 双 LiDAR 融合
 

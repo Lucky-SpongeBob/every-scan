@@ -1,0 +1,15 @@
+[Unit]
+Description=Go2 shared cmd_vel to Sport bridge
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch cmd_vel_sport_bridge cmd_vel_sport_bridge.launch.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

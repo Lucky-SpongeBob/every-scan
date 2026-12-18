@@ -38,6 +38,20 @@ LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
 BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
+GO2_STACK_MODE=${SCAN_GO2_STACK_MODE:-auto}
+GO2_RESIDENT_UNITS=(
+  go2-livox.service
+  go2-l1.service
+  go2-fastlio.service
+  go2-lio-bridge.service
+  go2-scan.service
+  go2-sport-bridge.service
+  go2-wifi-bridge.service
+  go2-front-camera.service
+  go2-lowstate.service
+  go2-yolo-detector.service
+  go2-yolo-http.service
+)
 L1_SWITCH_COMMAND="env -i $(
   printf 'HOME=%q PATH=%q PYTHONPATH=%q CYCLONEDDS_HOME=%q LD_LIBRARY_PATH=%q LANG=%q PYTHONUNBUFFERED=1' \
     "$REMOTE_HOME" \
@@ -338,6 +352,31 @@ EOF
   remote_run "$body" >/dev/null 2>&1
 }
 
+go2_resident_services_enabled() {
+  local units
+  units=$(printf '%s ' "${GO2_RESIDENT_UNITS[@]}")
+  local body
+  body=$(cat <<EOF
+for unit in $units; do
+  systemctl --user is-enabled "\$unit" >/dev/null 2>&1 || exit 1
+done
+EOF
+)
+  remote_run "$body" >/dev/null 2>&1
+}
+
+start_go2_resident_services() {
+  local units
+  units=$(printf '%s ' "${GO2_RESIDENT_UNITS[@]}")
+  local body
+  body=$(cat <<EOF
+systemctl --user reset-failed $units >/dev/null 2>&1 || true
+systemctl --user start $units
+EOF
+)
+  remote_run "$body"
+}
+
 local_rviz_running() {
   pgrep -f 'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py|scan_wifi_bridge\.py --client|clicked_waypoint_recorder\.py' >/dev/null 2>&1 || \
     front_camera_relay_running || front_camera_decoder_running
@@ -421,16 +460,22 @@ check_local_workspace() {
 }
 
 restart=0
+resident_go2=0
 for arg in "$@"; do
   case "$arg" in
     --restart) restart=1 ;;
+    --resident-go2) GO2_STACK_MODE=resident ;;
+    --managed-go2) GO2_STACK_MODE=managed ;;
     -h|--help)
       cat <<'EOF'
-用法: start_scan_stack.sh [--restart]
+用法: start_scan_stack.sh [--restart] [--resident-go2|--managed-go2]
 
 在工作站运行。Go2 的 ROS/DDS 只走 eth0，工作站的 ROS/DDS 只走 lo；
 跨机可视化状态和 RViz 目标只通过 Wi-Fi 上的 TCP 桥传输（默认 9000）。
-默认拒绝覆盖已运行的服务；使用 --restart 会先清理两端服务和旧 Wi-Fi relay。
+默认在检测到 Go2 开机常驻服务后只启动工作站侧节点；没有常驻服务时仍由
+本脚本管理 Go2 节点。--resident-go2 强制使用 Go2 开机常驻服务，
+--managed-go2 强制由本脚本拉起 Go2 节点。
+--restart 会清理当前运行实例，但不会删除校园网认证或开机常驻配置。
 navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，按 s/q 手动保存。
 本脚本不发送 1003 StopMove；停车使用遥控器或 StopMove。
 
@@ -450,10 +495,9 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_PANORAMA_HOST=10.126.56.7       全景采集/拼接服务器地址
   SCAN_PANORAMA_PORT=9997              带时间戳全景帧 TCP 端口
   SCAN_PANORAMA_MAX_WIDTH=1920         发布到 ROS/VLM 的最大全景宽度
-  SCAN_PANORAMA_INGEST_TUNNEL_ENABLE=1 1/0，是否经工作站建立全景 SSH 转发
-  SCAN_PANORAMA_INGEST_TUNNEL_PORT=19998 Go2 本机采集转发端口
-  SCAN_PANORAMA_STREAM_TUNNEL_PORT=19997 工作站全景流转发端口
-  SCAN_PANORAMA_A4000_SSH_TARGET=AnyaCoder@10.126.56.7 A4000 SSH 目标
+  SCAN_PANORAMA_INGEST_TUNNEL_ENABLE=1 1/0，是否启用 Go2 校园网直连 A4000 采集
+  SCAN_PANORAMA_DIRECT_HOST=10.126.56.7 Go2 直连的 A4000 地址
+  SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT=9998 A4000 全景采集端口
   SCAN_VLM_PANORAMA_MAX_AGE=3.0        VLM 使用全景图的最大帧龄（秒）
   SCAN_VLM_PANORAMA_WIDTH=768          发送给 VLM 的最大全景图宽度
   SCAN_YOLO_ENABLE=1                   1/0，是否叠加 Go2 YOLO 检测框
@@ -466,8 +510,9 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
   SCAN_BRIDGE_ALLOW_CLIENT=...         可选客户端白名单，以逗号分隔；默认允许所有客户端
   SCAN_INDOOR_ANCHOR_FILE=...          室内经纬度锚点文件，默认 maps/indoor_anchor.env
+  SCAN_GO2_STACK_MODE=auto             auto/resident/managed，Go2 节点由谁管理
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
-  GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.77.18
+  GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.76.1
 EOF
       exit 0
       ;;
@@ -480,15 +525,33 @@ command -v ssh >/dev/null 2>&1 || die "找不到 ssh"
 
 ssh -o ConnectTimeout=5 "$GO2_HOST" true || die "无法 SSH 连接 $GO2_HOST"
 check_dds_config
+case "$GO2_STACK_MODE" in
+  auto)
+    if go2_resident_services_enabled; then
+      resident_go2=1
+    fi
+    ;;
+  resident|1|true|on)
+    go2_resident_services_enabled || \
+      die "Go2 开机常驻服务未安装；请先运行 ./run_project.sh --configure-only"
+    resident_go2=1
+    ;;
+  managed|0|false|off)
+    resident_go2=0
+    ;;
+  *)
+    die "SCAN_GO2_STACK_MODE 只能是 auto/resident/managed: $GO2_STACK_MODE"
+    ;;
+esac
 remote_run "ros2 daemon stop >/dev/null 2>&1 || true"
 # shellcheck disable=SC2029
 ssh "$GO2_HOST" \
   "mkdir -p $(printf '%q' "$REMOTE_ROOT/tools") $(printf '%q' "$REMOTE_ROOT/maps") $(printf '%q' "$REMOTE_ROOT/perception")"
 
 if (( restart == 1 )); then
-  printf '重启模式：无条件先停止两端已有服务...\n'
-  "$STOP_SCRIPT"
-elif remote_stack_running || local_rviz_running; then
+  printf '重启模式：先停止当前工作站实例和 Go2 导航节点...\n'
+  "$STOP_SCRIPT" --stop-go2
+elif local_rviz_running || { (( resident_go2 == 0 )) && remote_stack_running; }; then
   die "检测到已有服务。先运行 stop_scan_stack.sh，或使用 --restart"
 fi
 
@@ -502,6 +565,26 @@ scp -q "$SCRIPT_DIR/enable_go2_l1.py" \
   "$GO2_HOST:$REMOTE_ROOT/tools/enable_go2_l1.py" || \
   die "无法同步 Go2 L1 开关脚本"
 
+if (( resident_go2 == 1 )); then
+  printf '\n[1/8] 启动 Go2 开机常驻导航服务\n'
+  if ! start_go2_resident_services; then
+    ssh "$GO2_HOST" \
+      'systemctl --user --failed --no-pager; systemctl --user status go2-l1.service --no-pager -l' \
+      >&2 || true
+    die "Go2 开机常驻导航服务未能启动"
+  fi
+  wait_for_remote_port "$BRIDGE_PORT" 120 || \
+    die "Go2 常驻 TCP 桥未监听端口 $BRIDGE_PORT"
+  wait_for_remote_node /scan_planner_node 120 || \
+    die "Go2 常驻 SCAN-Planner 未启动"
+  wait_for_remote_topic /LIO/odom_vehicle 120 || \
+    die "Go2 常驻 LIO 未发布 /LIO/odom_vehicle"
+  wait_for_remote_topic /LIO/clouds_lidar 120 || \
+    die "Go2 常驻 LIO 未发布 /LIO/clouds_lidar"
+  wait_for_remote_topic /grid_map/occupancy 120 || \
+    die "Go2 常驻 SCAN-Planner 未发布 /grid_map/occupancy"
+  printf '[6/8] Go2 常驻导航服务与 TCP 桥均在线\n'
+else
 printf '\n[1/8] 启动 Mid-360 驱动\n'
 start_remote livox "$REMOTE_GRAPH_WS" "ros2 launch livox_ros_driver2 msg_MID360_launch.py"
 wait_for_remote_topic /livox/lidar 20 || { show_remote_log "$REMOTE_LOG_DIR/livox.log"; die "Mid-360 未发布 /livox/lidar"; }
@@ -567,6 +650,7 @@ else
   wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
     { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
 fi
+fi
 start_local wifi_bridge \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi clock offset" 25 || \
@@ -607,14 +691,14 @@ if (( PANORAMA_ENABLED == 1 )); then
   if (( PANORAMA_INGEST_TUNNEL_ENABLED == 1 )); then
     panorama_ingest_tunnel_start "$LOCAL_LOG_DIR"
     if panorama_ingest_tunnel_running; then
-      printf '全景双隧道已就绪: Go2 127.0.0.1:%s -> %s；工作站 127.0.0.1:%s -> A4000:%s\n' \
-        "$PANORAMA_INGEST_TUNNEL_PORT" \
-        "$PANORAMA_A4000_SSH_TARGET" \
-        "$PANORAMA_STREAM_TUNNEL_PORT" \
-        "$PANORAMA_SERVER_PORT"
+      printf '校园网全景直连已就绪: Go2 wlan1 -> A4000 %s:%s；工作站 -> A4000 %s:%s\n' \
+        "$PANORAMA_A4000_HOST" \
+        "$PANORAMA_INGEST_TUNNEL_SERVER_PORT" \
+        "$PANORAMA_HOST" \
+        "$PANORAMA_PORT"
     else
-      printf '警告: 全景采集转发未启动；请检查 SSH 到 %s\n' \
-        "$PANORAMA_INGEST_TUNNEL_SSH_TARGET" >&2
+      printf '警告: Go2 校园网全景直连未建立；请确认 go2-uplink 已登录并能访问 %s:%s\n' \
+        "$PANORAMA_A4000_HOST" "$PANORAMA_INGEST_TUNNEL_SERVER_PORT" >&2
     fi
   fi
   panorama_camera_start \
@@ -696,13 +780,20 @@ fi
 printf '\n[8/8] 打开工作站 RViz\n'
 export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
 export SCAN_CAMERA_URL="$CAMERA_URL"
-printf '启动完成。远端日志:\n'
-printf '  ssh %s tail -f %s/{livox,fastlio,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
+printf '启动完成。Go2 服务模式: '
+if (( resident_go2 == 1 )); then
+  printf 'systemd 开机常驻\n'
+  printf '  ssh %s systemctl --user status go2-livox go2-fastlio go2-lio-bridge go2-scan go2-sport-bridge\n' "$GO2_HOST"
+else
+  printf '本脚本临时管理\n'
+  printf '  ssh %s tail -f %s/{livox,fastlio,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
+fi
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"
 if clicked_waypoints_enabled; then
   printf '路径点记录器日志: %s/clicked_waypoints.log\n' "$LOCAL_LOG_DIR"
 fi
-printf '关闭 RViz 不会停止 Go2 服务；停止全部服务: %s\n\n' "$STOP_SCRIPT"
+printf '关闭 RViz 不会停止 Go2 服务。停止工作站: %s\n' "$STOP_SCRIPT"
+printf '完整停止 Go2 导航服务: %s --stop-go2\n\n' "$STOP_SCRIPT"
 printf '仅重开 RViz: %s\n\n' "$SCRIPT_DIR/restart_rviz.sh"
 
 CLEANUP_ON_FAILURE=0

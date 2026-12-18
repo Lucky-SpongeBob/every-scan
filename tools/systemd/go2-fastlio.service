@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 FAST-LIO2 mapping
+After=go2-livox.service
+Wants=go2-livox.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch fast_lio mapping.launch.py rviz:=false config_path:=/home/unitree/SCAN-Planner/src/planner/lio_bridge/config config_file:=mid360_fastlio.yaml tf_topic:=/fastlio/tf
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 resident YOLO-World detector
+After=go2-front-camera.service
+Wants=go2-front-camera.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner/perception/yolo_trt
+ExecStart=/home/unitree/SCAN-Planner/perception/yolo_trt/build/yolo_trt --engine /home/unitree/SCAN-Planner/perception/engines/yolov8s_worldv2_indoor_fp16.engine --names /home/unitree/SCAN-Planner/perception/engines/yolov8s_worldv2_indoor.classes.txt --url http://127.0.0.1:8765/frame.jpg --image /home/unitree/SCAN-Planner/perception/data/latest_detected.jpg --json /home/unitree/SCAN-Planner/perception/data/latest_detections.json --frames 0 --interval 0.4 --confidence 0.25 --no-image
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

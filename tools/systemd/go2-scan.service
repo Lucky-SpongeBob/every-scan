@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 shared SCAN-Planner
+After=go2-lio-bridge.service
+Wants=go2-lio-bridge.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch scan_planner run.launch.py is_real_world:=true navi_mode:=1 sensor_type:=lidar controller_mode:=closed_loop
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

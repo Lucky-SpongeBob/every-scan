@@ -1,0 +1,9 @@
+[Unit]
+Description=Ensure Go2 campus network portal authentication
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bjtu-campus-portal.sh
+TimeoutStartSec=75

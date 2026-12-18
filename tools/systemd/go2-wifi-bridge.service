@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 shared multi-client Wi-Fi state bridge
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh /usr/bin/python3 /home/unitree/SCAN-Planner/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port 9000
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 Livox MID-360 LiDAR driver
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/unitree/module/graph_pid_ws
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch livox_ros_driver2 msg_MID360_launch.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

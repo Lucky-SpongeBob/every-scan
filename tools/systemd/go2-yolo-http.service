@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 resident YOLO detection JSON server
+After=go2-yolo-detector.service
+Wants=go2-yolo-detector.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner
+ExecStart=/usr/bin/python3 /home/unitree/SCAN-Planner/tools/detection_http.py --bind 0.0.0.0 --port 8767 --json /home/unitree/SCAN-Planner/perception/data/latest_detections.json
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

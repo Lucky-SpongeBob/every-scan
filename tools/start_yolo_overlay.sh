@@ -66,8 +66,23 @@ scp -q "$SCRIPT_DIR/detection_http.py" \
 scp -q "$YOLO_CLASSES_SOURCE" "$GO2_HOST:$YOLO_NAMES" || \
   die "无法同步 YOLO 类别表到 Go2"
 
-# shellcheck disable=SC2029,SC2087
-ssh "$GO2_HOST" bash -s <<EOF
+yolo_resident=0
+if ssh "$GO2_HOST" '
+  systemctl --user is-enabled go2-yolo-detector.service >/dev/null 2>&1 &&
+  systemctl --user is-enabled go2-yolo-http.service >/dev/null 2>&1
+'; then
+  yolo_resident=1
+fi
+
+if (( yolo_resident == 1 )); then
+  ssh "$GO2_HOST" '
+    systemctl --user reset-failed go2-yolo-detector.service go2-yolo-http.service >/dev/null 2>&1 || true
+    systemctl --user start go2-yolo-detector.service go2-yolo-http.service
+  '
+  printf 'Go2 YOLO 检测器与 JSON 服务由开机常驻 systemd 管理\n'
+else
+  # shellcheck disable=SC2029,SC2087
+  ssh "$GO2_HOST" bash -s <<EOF
 set -Eeuo pipefail
 mkdir -p $(printf '%q' "$REMOTE_LOG_DIR") $(dirname "$(printf '%q' "$YOLO_JSON")")
 test -x $(printf '%q' "$YOLO_BINARY") || { echo "缺少 YOLO 可执行文件: $YOLO_BINARY" >&2; exit 1; }
@@ -89,6 +104,7 @@ setsid -f $(printf '%q' "$REMOTE_PYTHON_EXECUTABLE") $(printf '%q' "$REMOTE_ROOT
   >$(printf '%q' "$REMOTE_LOG_DIR/yolo_http.log") 2>&1 </dev/null
 printf 'started detection JSON server on %s\n' $(printf '%q' "$DETECTION_PORT")
 EOF
+fi
 
 deadline=$((SECONDS + 20))
 until curl -fsS --max-time 1 "$DETECTION_URL" 2>/dev/null | grep -Fq '"objects"'; do

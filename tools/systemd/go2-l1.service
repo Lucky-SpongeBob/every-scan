@@ -1,0 +1,17 @@
+[Unit]
+Description=Enable Go2 L1 LiDAR stream
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONPATH=/home/unitree/go2/vendor/unitree_sdk2_python
+Environment=CYCLONEDDS_HOME=/home/unitree/go2/runtime/dds-0.10.2/install
+Environment=LD_LIBRARY_PATH=/home/unitree/go2/runtime/dds-0.10.2/install/lib
+ExecStart=/home/unitree/go2/runtime/dds-0.10.2/venv/bin/python /home/unitree/SCAN-Planner/tools/enable_go2_l1.py --interface eth0 --retry-seconds 90
+TimeoutStartSec=100
+
+[Install]
+WantedBy=default.target

@@ -10,7 +10,34 @@ REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-1}
+STOP_GO2=0
 panorama_ingest_tunnel_defaults || true
+
+for arg in "$@"; do
+  case "$arg" in
+    --stop-go2)
+      STOP_GO2=1
+      ;;
+    --workstation-only|--keep-go2)
+      STOP_GO2=0
+      ;;
+    -h|--help)
+      cat <<'EOF'
+用法: stop_scan_stack.sh [--stop-go2]
+
+默认只停止工作站侧 RViz、桥接、相机、BEV 和 VLM，保留 Go2 的校园网认证
+与开机常驻导航服务。传入 --stop-go2 时还会停止 Go2 的雷达、LIO、SCAN、
+速度桥和 Wi-Fi 状态桥。
+EOF
+      exit 0
+      ;;
+    *)
+      printf '未知参数: %s\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 remote_stop_group() {
   local name=$1
   local pattern=$2
@@ -115,18 +142,40 @@ else
   "$SCRIPT_DIR/start_visual_jev_a4000.sh" --stop || true
 fi
 
+if (( STOP_GO2 == 0 )); then
+  printf '保留 Go2 校园网认证、前置相机、电量与开机常驻导航服务。\n'
+  printf '完整停止 Go2 导航服务请使用: %s --stop-go2\n' "$0"
+  printf '清理完成。\n'
+  exit 0
+fi
+
 printf '停止 Go2 服务...\n'
 if ! ssh -o ConnectTimeout=5 "$GO2_HOST" true; then
   printf '错误: 无法 SSH 连接 %s；远端服务未清理\n' "$GO2_HOST" >&2
   exit 1
 fi
 
+# Stop the resident units first so Restart=always cannot bring a killed
+# process back while the legacy processes are being cleaned up.
+ssh "$GO2_HOST" '
+  systemctl --user stop \
+    go2-scan.service \
+    go2-lio-bridge.service \
+    go2-fastlio.service \
+    go2-livox.service \
+    go2-l1.service \
+    go2-sport-bridge.service \
+    go2-wifi-bridge.service \
+    go2-yolo-http.service \
+    go2-yolo-detector.service >/dev/null 2>&1 || true
+'
+
 # 先从可视化开始，再按依赖顺序停止规划、bridge、LIO 和雷达驱动。
 remote_stop_group "YOLO detection server" 'detection_http\.py'
 remote_stop_group "YOLO detector" '[y]olo_trt'
 remote_stop_group "RViz (Go2)" \
   'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
-printf '保留 Go2 共享多客户端 Wi-Fi 桥，供其他工作站继续使用。\n'
+remote_stop_group "Wi-Fi TCP bridge" 'scan_wifi_bridge\.py --server'
 remote_stop_group "旧 Wi-Fi DDS relay" \
   'native_wifi_relay_cpp\.new --(source|wifi)'
 remote_stop_group "SCAN-Planner" \

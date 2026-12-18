@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep Go2 campus network portal authenticated
+
+[Timer]
+OnBootSec=20s
+OnActiveSec=10s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=true
+Unit=bjtu-campus-portal.service
+
+[Install]
+WantedBy=timers.target
