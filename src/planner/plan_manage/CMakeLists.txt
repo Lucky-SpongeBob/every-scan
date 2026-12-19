@@ -86,6 +86,8 @@ install(PROGRAMS
   scripts/cartographer_bev_map.py
   scripts/bev_map_node.py
   scripts/hsgm_bev.py
+  scripts/local_bev_fusion.py
+  scripts/panorama_candidates.py
   scripts/gps_status_node.py
   scripts/vlm_common.py
   scripts/vlm_pixel_shadow.py

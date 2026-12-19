@@ -198,9 +198,109 @@ compressed frame and decodes it on demand. Timing metadata is published on
 500 ms or 2 MB so navigation traffic is not starved during congestion.
 
 When the panorama is no more than three seconds
-older than the current front-camera frame, the VLM receives it as an optional
-third image (`360 PANORAMA`) for blind spots and surrounding context; waypoint
-selection still uses the existing BEV or front-camera coordinate rules.
+older than the current front-camera frame, the VLM can use it as either
+surrounding context or the active waypoint-selection view. The RViz
+`选点方式` selector supports `前视相机`, `BEV 俯视图`, `全景相机`,
+`融合局部 BEV`, and the default `自主决策（HSGM/全景）` Agent mode.
+In panorama mode, the VLM node builds a new, stateless local BEV from the
+current panorama RGB, current dual-LiDAR cloud, and current local BEV image.
+No previous fused map or candidate is reused. The map is available on
+`/vlm_pixel_shadow/fused_local_bev`. The standalone `bev_viewer.py` window
+displays it in one image canvas together with `/bev_map/hsgm_image`: it starts
+with the fused local BEV, `M` switches to HSGM Global BEV, and another `M`
+switches back. Number keys `1`–`5` retain access to the earlier fused, HSGM,
+geometric global, global, and local BEV views. The calibrated equirectangular
+image is sampled on an azimuth/range
+ground-plane grid. Its adaptive near-ground appearance model detects
+continuous low-texture floor while rejecting tinted glass, textured objects,
+walls, and vertical surfaces that continue above the horizon. Panorama
+visibility is positive free-space evidence only; missing visual ground is not
+converted into an obstacle. Supported floor patches beyond a near-body
+occlusion are retained separately from the continuous visible rays, so the
+dog's own body does not erase rear road structure. A patch must still connect
+to the robot's current free-space component before it can produce a candidate.
+
+In Agent mode, every selection round sends the current front camera, the HSGM
+Global BEV with `H#` candidates, and the current panorama with independently
+validated `P#` candidates. The VLM chooses between the two candidate sets
+without a fixed source priority and returns
+`{"route_source":"hsgm"|"panorama","candidate_id":N}`. The node validates that
+the selected ID exists in that exact candidate set before converting it to a
+world goal. Entering a natural-language instruction and clicking
+`开始指令导航` uses this Agent loop for each bounded step, then verifies the
+subtask after the robot stops. Manual VLM selection still waits for the RViz
+approval button, and every final goal continues through SCAN-Planner.
+
+The fusion combines complementary evidence conservatively:
+
+- Current local-BEV road fill and continuous calibrated panorama floor supply
+  the stable binary road shape. The cleaned local BEV is already a current
+  LiDAR product.
+- Raw LiDAR ground returns increase candidate confidence but are prevented
+  from moving the binary road boundary from frame to frame.
+- The current local-BEV obstacle skeleton supplies the stable displayed
+  obstacle structure.
+- Every current LiDAR obstacle return, including isolated thin returns, stays
+  in a separate safety mask and blocks candidates and clearance checks even
+  when it is not shown as a flashing red obstacle block.
+
+The fused free space is restricted to the component connected to the robot.
+Like the HSGM candidate generator, the fused map samples the connected safe
+component in 12 surrounding direction sectors. Each sector keeps several
+spatially separated range alternatives so an adjacent direction is not lost
+merely because its single highest-scoring point is too close to another
+candidate. A greedy pass then enforces 0.24 m clearance and 0.8 m world-space
+spacing. A previously selected sector can use a 0.20 m retained-clearance
+hysteresis only while the current frame still marks that connected region
+safe. While stationary, a retained point that is still confirmed by the
+current connected component and clearance stays in place instead of changing
+with score noise. If current support disappears, it has at most
+`SCAN_FUSED_CANDIDATE_HOLD_SECONDS=3.0` of grace; a current obstacle or safety
+hazard removes it immediately and motion disables the hold. This covers
+reachable routes around corners and behind the robot without requiring every
+point on a straight ray from the robot to be clear.
+A distance transform verifies corridor width and obstacle clearance.
+Continuous reachable bearing intervals are aggregated into sparse regions
+rather than placing dense points around the robot. The candidates are then
+projected into the calibrated panorama with the same stable direction IDs.
+Each candidate retains its fused-BEV pixel, LiDAR support, local-BEV support,
+and panorama-ground support. The VLM returns one `candidate_id`; that point is
+converted from robot-local forward/left coordinates into a world goal through
+TF and still requires RViz approval and SCAN-Planner collision checking.
+
+This is a spatial/frame-local stability scheme; it does not create a temporal
+map history. Each required source must be no older than
+`SCAN_FUSED_SOURCE_MAX_AGE` (default `0.85` s). If panorama, local BEV, LiDAR,
+or localization becomes stale, the candidate list is cleared and the fused
+display shows which current source is missing. Retained points never reuse an
+old fused map: every point must still be safe in the current component and
+obstacle masks. The background worker republishes the fused map and annotated
+panorama as current sources change; a manual VLM request rebuilds immediately
+from the same current sources.
+The overlay is 960 pixels wide by default
+(`SCAN_PANORAMA_OVERLAY_WIDTH`) and checks for updates every 0.15 s
+(`SCAN_PANORAMA_OVERLAY_INTERVAL`).
+This follows the common PIVOT/VLFM approach of giving a VLM geometry-verified
+numbered proposal instead of asking it to invent continuous ground
+coordinates. Fused candidate controls are
+`SCAN_PANORAMA_CANDIDATE_MIN_RANGE` (default `1.2` m),
+`SCAN_PANORAMA_CANDIDATE_MAX_RANGE` (default `4.5` m),
+`SCAN_PANORAMA_MAX_CANDIDATES` (default `12`),
+`SCAN_PANORAMA_CANDIDATE_CLEARANCE` (default `0.35` m, used here as the
+required fused-corridor depth margin), `SCAN_PANORAMA_CANDIDATE_MIN_REGION`
+(default `8°`), `SCAN_PANORAMA_CANDIDATE_MAX_REGION` (default `60°`), and
+`SCAN_PANORAMA_CANDIDATE_MIN_SPACING` (default `0.8` m). Current-frame fusion
+uses `SCAN_FUSED_LOCAL_BEV_SIZE=320`,
+`SCAN_FUSED_SOURCE_MAX_AGE=0.85`, and
+`SCAN_FUSED_CANDIDATE_CLEARANCE=0.24`; the output topic is configurable with
+`SCAN_FUSED_LOCAL_BEV_TOPIC`. `/LIO/clouds_lidar` uses FAST-LIO
+`cloud_registered_body` robot-local coordinates by default; set
+`SCAN_FUSED_CLOUD_COORDINATE_FRAME=world` only for a replay source whose point
+values are truly world-aligned. The projection uses the current Insta360 mount
+calibration by default
+(`SCAN_PANORAMA_CAMERA_HEIGHT=0.45`,
+`SCAN_PANORAMA_HORIZON_FRACTION=0.60`,
+`SCAN_PANORAMA_FORWARD_OFFSET=0`).
 The relay retries while the A4000 reports `waiting`, so a temporarily offline
 panorama does not block the rest of the navigation stack. Configure it with
 `SCAN_PANORAMA_HOST`, `SCAN_PANORAMA_PORT`, `SCAN_PANORAMA_MAX_WIDTH`,

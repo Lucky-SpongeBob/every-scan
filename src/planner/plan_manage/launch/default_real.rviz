@@ -244,14 +244,14 @@ Visualization Manager:
       Max Value: 1
       Median window: 5
       Min Value: 0
-      Name: Panorama Camera
+      Name: Panorama Candidates
       Normalize Range: true
       Topic:
         Depth: 1
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /go2/panorama/image_raw
+        Value: /go2/panorama/vlm_candidate_overlay
       Value: true
     - Alpha: 1
       Buffer Length: 1

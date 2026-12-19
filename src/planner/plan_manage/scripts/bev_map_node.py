@@ -49,6 +49,7 @@ class BevMapNode(Node):
         self.stable_image = None
         self.stable_image_bytes = None
         self.stable_pose = None
+        self.stable_cloud_stamp = None
         self.global_ground = None
         self.global_obstacle = None
         self.global_origin = None
@@ -182,6 +183,7 @@ class BevMapNode(Node):
             self.stable_image = None
             self.stable_image_bytes = None
             self.stable_pose = None
+            self.stable_cloud_stamp = None
         self.get_logger().info("BEV range: %.1f m" % self.range_m)
 
     def plan_request_callback(self, message):
@@ -431,8 +433,19 @@ class BevMapNode(Node):
         half = range_m / 2.0
         dx = points[:, 0] - float(position.x)
         dy = points[:, 1] - float(position.y)
-        forward = dx * cos_yaw + dy * sin_yaw
-        left = -dx * sin_yaw + dy * cos_yaw
+        cloud_frame = (
+            "" if cloud is None else (cloud.header.frame_id or "")
+        )
+        if cloud_frame in ("body", "base"):
+            # FAST-LIO's cloud_registered_body and the deployed L1 fusion
+            # publish robot-local coordinates.  Subtracting the world odom
+            # pose from those points shifts the entire local BEV away from
+            # the robot.
+            forward = points[:, 0]
+            left = points[:, 1]
+        else:
+            forward = dx * cos_yaw + dy * sin_yaw
+            left = -dx * sin_yaw + dy * cos_yaw
         valid = (
             (np.abs(forward) <= half)
             & (np.abs(left) <= half)
@@ -985,14 +998,23 @@ class BevMapNode(Node):
             stable_image = self.stable_image
             stable_image_bytes = self.stable_image_bytes
             stable_pose = self.stable_pose
+            stable_cloud_stamp = self.stable_cloud_stamp
         if odom is None:
             return
 
         current_pose = self._pose_anchor(odom)
+        if cloud is None or cloud.header is None:
+            current_cloud_stamp = None
+        else:
+            current_cloud_stamp = (
+                int(cloud.header.stamp.sec),
+                int(cloud.header.stamp.nanosec),
+            )
         if (
             stable_image is not None
             and stable_pose is not None
             and not self._pose_changed(stable_pose, current_pose)
+            and stable_cloud_stamp == current_cloud_stamp
         ):
             self._publish_image(
                 stable_image,
@@ -1225,6 +1247,7 @@ class BevMapNode(Node):
             self.stable_image = image
             self.stable_image_bytes = encoded
             self.stable_pose = current_pose
+            self.stable_cloud_stamp = current_cloud_stamp
         self._publish_image(image, encoded)
 
 

@@ -7,6 +7,7 @@ from collections import deque
 import json
 import math
 import os
+import re
 import threading
 import time
 from urllib.request import urlopen
@@ -27,7 +28,7 @@ from rclpy.qos import (
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Bool, Float32, String
+from std_msgs.msg import Bool, Float32, Header, String
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -37,6 +38,17 @@ from hsgm_bev import (
     render_hsgm_base,
     render_hsgm_bev,
     world_to_hsgm_pixel,
+)
+from local_bev_fusion import (
+    FusedCandidateStabilizer,
+    build_fused_local_bev,
+    render_fused_local_bev,
+    world_xyz_to_robot_local,
+)
+from panorama_candidates import (
+    annotate_panorama_candidates,
+    panorama_ground_evidence,
+    project_panorama_candidates,
 )
 from vlm_common import load_dotenv, query_json
 
@@ -73,6 +85,46 @@ def image_message_to_bgr(message):
     if message.encoding == "rgb8":
         image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
     return image.copy()
+
+
+def pointcloud_xyz(message):
+    """Read an XYZ PointCloud2 directly as a NumPy array."""
+    fields = {
+        field.name: (field.offset, field.datatype)
+        for field in message.fields
+    }
+    if not all(
+        name in fields and fields[name][1] == 7
+        for name in ("x", "y", "z")
+    ):
+        return None
+    dtype = np.dtype(
+        {
+            "names": ["x", "y", "z"],
+            "formats": ["<f4", "<f4", "<f4"],
+            "offsets": [
+                fields["x"][0],
+                fields["y"][0],
+                fields["z"][0],
+            ],
+            "itemsize": int(message.point_step),
+        }
+    )
+    count = int(message.width) * int(message.height)
+    if count <= 0:
+        return np.empty((0, 3), dtype=np.float64)
+    try:
+        cloud = np.frombuffer(
+            message.data,
+            dtype=dtype,
+            count=count,
+        )
+    except (TypeError, ValueError):
+        return None
+    points = np.column_stack(
+        (cloud["x"], cloud["y"], cloud["z"])
+    ).astype(np.float64, copy=False)
+    return points[np.isfinite(points).all(axis=1)]
 
 
 def bgr_to_image_message(image, header):
@@ -424,7 +476,14 @@ def annotate_temporal_image(image, label, stamp, age_s):
     return annotated
 
 
-def annotate_panorama_for_vlm(image, stamp, age_s):
+def annotate_panorama_for_vlm(
+    image,
+    stamp,
+    age_s,
+    candidates=None,
+    selected_candidate=None,
+    candidate_label_prefix="",
+):
     annotated = image.copy()
     height, width = annotated.shape[:2]
     overlay = annotated.copy()
@@ -481,7 +540,144 @@ def annotate_panorama_for_vlm(image, stamp, age_s):
             2,
             cv2.LINE_AA,
         )
+    if candidates or selected_candidate:
+        annotated = annotate_panorama_candidates(
+            annotated,
+            candidates,
+            selected_candidate=selected_candidate,
+            label_prefix=candidate_label_prefix,
+        )
     return annotated
+
+
+def annotate_hsgm_candidate_prefixes(
+    image,
+    candidates,
+    prefix="H",
+):
+    """Prefix HSGM candidate IDs in the VLM copy without changing IDs."""
+    if image is None:
+        return image
+    annotated = image.copy()
+    for candidate in candidates or []:
+        try:
+            u = int(candidate["canvas_u"])
+            v = int(candidate["canvas_v"])
+            candidate_id = int(candidate["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        radius = 15
+        cv2.circle(
+            annotated,
+            (u, v),
+            radius,
+            (18, 20, 24),
+            -1,
+            cv2.LINE_AA,
+        )
+        cv2.circle(
+            annotated,
+            (u, v),
+            radius,
+            (255, 225, 30),
+            3,
+            cv2.LINE_AA,
+        )
+        text = "%s%d" % (prefix, candidate_id)
+        scale = 0.40 if len(text) > 2 else 0.48
+        size = cv2.getTextSize(
+            text,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            2,
+        )[0]
+        cv2.putText(
+            annotated,
+            text,
+            (
+                u - size[0] // 2,
+                v + size[1] // 2,
+            ),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            (250, 250, 250),
+            2,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
+def parse_agent_candidate_choice(decision):
+    """Return a normalized (route_source, candidate_id) Agent choice."""
+    if not isinstance(decision, dict):
+        return "", None
+    raw_source = decision.get(
+        "route_source",
+        decision.get(
+            "map_source",
+            decision.get("candidate_source", ""),
+        ),
+    )
+    source = str(raw_source or "").strip().lower()
+    source = re.sub(r"[^a-z]+", "_", source).strip("_")
+    if source in {
+        "hsgm",
+        "global",
+        "global_bev",
+        "hsgm_global_bev",
+        "hsgm_bev",
+    }:
+        source = "hsgm"
+    elif source in {
+        "panorama",
+        "panoramic",
+        "pano",
+        "pano_candidates",
+        "panorama_candidates",
+        "fused",
+        "fused_local_bev",
+        "local",
+        "local_bev",
+    }:
+        source = "panorama"
+    else:
+        source = ""
+
+    raw_id = decision.get("candidate_id")
+    candidate_id = None
+    if isinstance(raw_id, (int, float)):
+        if math.isfinite(float(raw_id)):
+            candidate_id = int(raw_id)
+    elif raw_id is not None:
+        compact = (
+            str(raw_id)
+            .strip()
+            .upper()
+            .replace("#", "")
+            .replace(" ", "")
+        )
+        match = re.fullmatch(
+            r"(?:(H|HSGM|P|PANO|PANORAMA|FUSED)[:/_-]?)?(\d+)",
+            compact,
+        )
+        if match:
+            prefix, digits = match.groups()
+            prefix_source = ""
+            if prefix in {"H", "HSGM"}:
+                prefix_source = "hsgm"
+            elif prefix in {"P", "PANO", "PANORAMA", "FUSED"}:
+                prefix_source = "panorama"
+            if source and prefix_source and source != prefix_source:
+                return "", int(digits)
+            if prefix_source and not source:
+                source = prefix_source
+            candidate_id = int(digits)
+        else:
+            try:
+                candidate_id = int(compact)
+            except ValueError:
+                candidate_id = None
+    return source, candidate_id
 
 
 def annotate_bev_for_vlm(image):
@@ -707,6 +903,63 @@ class VlmPixelShadow(Node):
         self.latest_panorama_header = None
         self.latest_panorama_compressed = None
         self.latest_panorama_compressed_header = None
+        self.latest_panorama_candidates = []
+        self.panorama_candidate_source = ""
+        self.panorama_candidate_revision = None
+        self.selected_panorama_target = None
+        self.latest_fused_local_bev_image = None
+        self.latest_fused_local_bev_header = None
+        self.latest_fused_local_bev_meta = None
+        self.fused_local_bev_revision = None
+        self.fused_local_bev_last_published_revision = None
+        self.fused_local_bev_last_selected_key = None
+        self.previous_fused_candidates = []
+        fused_required_clearance = float(
+            getattr(
+                args,
+                "fused_candidate_clearance_m",
+                0.24,
+            )
+        )
+        self.fused_candidate_stabilizer = FusedCandidateStabilizer(
+            hold_seconds=getattr(
+                args,
+                "fused_candidate_hold_seconds",
+                3.0,
+            ),
+            min_range_m=getattr(
+                args,
+                "panorama_candidate_min_range_m",
+                1.2,
+            ),
+            max_range_m=getattr(
+                args,
+                "panorama_candidate_max_range_m",
+                4.5,
+            ),
+            min_spacing_m=getattr(
+                args,
+                "panorama_candidate_min_spacing_m",
+                0.8,
+            ),
+            retained_clearance_m=max(
+                0.0,
+                min(
+                    fused_required_clearance,
+                    max(0.20, fused_required_clearance - 0.04),
+                ),
+            ),
+        )
+        self.fusion_cache_lock = threading.Lock()
+        self.current_panorama_decode_cache = None
+        self.current_panorama_evidence_cache = None
+        self.panorama_overlay_last_frame_stamp_ns = None
+        self.panorama_overlay_last_candidate_revision = None
+        self.panorama_overlay_last_selected_key = None
+        self.panorama_overlay_stop_event = threading.Event()
+        self.panorama_overlay_wake_event = threading.Event()
+        self.panorama_overlay_thread = None
+        self.panorama_overlay_last_warning_at = 0.0
         self.latest_bev_image = None
         self.latest_bev_header = None
         self.latest_global_bev_image = None
@@ -770,7 +1023,7 @@ class VlmPixelShadow(Node):
         self.subtask_verification_busy = False
         self.last_subtask_result = ""
         self.last_subtask_front_clearance = None
-        self.selection_mode = "bev"
+        self.selection_mode = "agent"
         self.bev_display_target = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -852,6 +1105,16 @@ class VlmPixelShadow(Node):
         self.image_pub = self.create_publisher(
             Image, args.image_output_topic, image_qos
         )
+        self.panorama_candidate_overlay_pub = self.create_publisher(
+            Image,
+            args.panorama_candidate_overlay_topic,
+            image_qos,
+        )
+        self.fused_local_bev_pub = self.create_publisher(
+            Image,
+            args.fused_local_bev_topic,
+            image_qos,
+        )
         self.semantic_objects_pub = self.create_publisher(
             String,
             args.semantic_objects_topic,
@@ -903,6 +1166,12 @@ class VlmPixelShadow(Node):
         self.create_timer(0.1, self.rotation_tick)
         self.create_timer(0.05, self.backup_tick)
         self.create_timer(0.2, self.auto_tick)
+        self.panorama_overlay_thread = threading.Thread(
+            target=self.panorama_overlay_worker,
+            name="panorama-candidate-overlay",
+            daemon=True,
+        )
+        self.panorama_overlay_thread.start()
         self.get_logger().info(
             "VLM pixel shadow ready; one-shot drive=%s"
             % args.drive
@@ -936,6 +1205,14 @@ class VlmPixelShadow(Node):
         if self.detection_poller is not None:
             self.detection_poller.stop()
             self.detection_poller = None
+        self.panorama_overlay_stop_event.set()
+        self.panorama_overlay_wake_event.set()
+        if (
+            self.panorama_overlay_thread is not None
+            and self.panorama_overlay_thread.is_alive()
+        ):
+            self.panorama_overlay_thread.join(timeout=2.0)
+            self.panorama_overlay_thread = None
         return super().destroy_node()
 
     def add_object_detections(self, image):
@@ -1016,6 +1293,51 @@ class VlmPixelShadow(Node):
 
     def snapshot_vlm_bev(self):
         with self.lock:
+            local_image = (
+                None
+                if self.latest_bev_image is None
+                else self.latest_bev_image.copy()
+            )
+            local_header = self.latest_bev_header
+            local_semantic_objects = [
+                dict(item)
+                for item in self.semantic_objects
+                if time.monotonic() - self.semantic_objects_updated_at
+                <= self.args.semantic_object_hold_after
+            ]
+            global_image = (
+                None
+                if self.latest_global_bev_image is None
+                else self.latest_global_bev_image.copy()
+            )
+            global_header = self.latest_global_bev_header
+            global_meta = (
+                None
+                if self.latest_global_bev_meta is None
+                else dict(self.latest_global_bev_meta)
+            )
+            global_semantic_objects = [
+                dict(item) for item in self.global_semantic_objects
+            ]
+            if (
+                global_image is not None
+                and global_header is not None
+                and global_meta is not None
+                and "stamp" in global_meta
+            ):
+                image_stamp = (
+                    float(global_header.stamp.sec)
+                    + float(global_header.stamp.nanosec) * 1e-9
+                )
+                if (
+                    abs(
+                        image_stamp
+                        - float(global_meta["stamp"])
+                    )
+                    > 0.25
+                ):
+                    global_image = None
+                    global_meta = None
             if (
                 self.latest_hsgm_image is not None
                 and self.latest_hsgm_meta is not None
@@ -1034,22 +1356,28 @@ class VlmPixelShadow(Node):
                         for item in meta.get("semantic_objects", [])
                     ],
                     "using_hsgm": True,
+                    "local_image": local_image,
+                    "local_header": local_header,
+                    "local_semantic_objects": local_semantic_objects,
+                    "global_image": global_image,
+                    "global_meta": global_meta,
+                    "global_semantic_objects": (
+                        global_semantic_objects
+                    ),
                 }
             return {
-                "image": (
-                    None
-                    if self.latest_bev_image is None
-                    else self.latest_bev_image.copy()
-                ),
-                "header": self.latest_bev_header,
+                "image": local_image,
+                "header": local_header,
                 "meta": None,
                 "candidates": [],
-                "semantic_objects": [
-                    dict(item) for item in self.semantic_objects
-                    if time.monotonic() - self.semantic_objects_updated_at
-                    <= self.args.semantic_object_hold_after
-                ],
+                "semantic_objects": local_semantic_objects,
                 "using_hsgm": False,
+                "local_image": local_image,
+                "local_header": local_header,
+                "local_semantic_objects": local_semantic_objects,
+                "global_image": global_image,
+                "global_meta": global_meta,
+                "global_semantic_objects": global_semantic_objects,
             }
 
     def snapshot_vlm_panorama(self, reference_stamp):
@@ -1093,43 +1421,1075 @@ class VlmPixelShadow(Node):
             "age_s": age_s,
         }
 
-    def append_vlm_panorama(self, query_images, reference_stamp):
-        snapshot = self.snapshot_vlm_panorama(reference_stamp)
-        if snapshot is None:
-            return ""
+    def snapshot_live_fusion_sources(self):
+        """Capture only currently fresh inputs for one stateless fusion."""
+        max_age_s = float(
+            getattr(self.args, "fused_source_max_age", 0.85)
+        )
+        with self.lock:
+            compressed = (
+                None
+                if self.latest_panorama_compressed is None
+                else bytes(self.latest_panorama_compressed)
+            )
+            compressed_header = self.latest_panorama_compressed_header
+            raw_panorama = (
+                None
+                if self.latest_panorama_image is None
+                else self.latest_panorama_image.copy()
+            )
+            raw_panorama_header = self.latest_panorama_header
+            local_bev = (
+                None
+                if self.latest_bev_image is None
+                else self.latest_bev_image.copy()
+            )
+            local_bev_header = self.latest_bev_header
+            cloud = self.latest_cloud
+            cloud_header = self.latest_cloud_header
+            odom = self.latest_odom
+            odom_header = (
+                None if odom is None else odom.header
+            )
+
+        now_header = self.get_clock().now().to_msg()
+        now_ns = stamp_ns(now_header)
+        source_items = {
+            "panorama": compressed_header or raw_panorama_header,
+            "local_bev": local_bev_header,
+            "lidar": cloud_header,
+            "localization": odom_header,
+        }
+        ages_s = {}
+        source_stamps = {}
+        missing = []
+        for name, header in source_items.items():
+            if header is None:
+                ages_s[name] = None
+                source_stamps[name] = None
+                missing.append(name)
+                continue
+            source_stamp_ns = stamp_ns(header.stamp)
+            source_stamps[name] = source_stamp_ns
+            age_s = max(
+                0.0,
+                (now_ns - source_stamp_ns) / 1e9,
+            )
+            ages_s[name] = round(age_s, 3)
+            if age_s > max_age_s:
+                missing.append("%s_stale" % name)
+
+        source_key = (
+            "fusion-sources",
+            tuple(
+                (name, source_stamps.get(name))
+                for name in (
+                    "panorama",
+                    "local_bev",
+                    "lidar",
+                    "localization",
+                )
+            ),
+            tuple(missing),
+        )
+        snapshot = {
+            "ready": not missing,
+            "missing_sources": missing,
+            "ages_s": ages_s,
+            "source_stamps": source_stamps,
+            "source_key": source_key,
+            "panorama_image": None,
+            "panorama_header": (
+                compressed_header or raw_panorama_header
+            ),
+            "local_bev_image": None,
+            "local_bev_header": local_bev_header,
+            "lidar_points_local": None,
+            "cloud_header": cloud_header,
+            "odom_header": odom_header,
+        }
+        if missing:
+            return snapshot
+
+        panorama = None
+        source_stamp_ns = source_stamps.get("panorama")
+        cache_key = (
+            source_stamp_ns,
+            "compressed" if compressed is not None else "raw",
+            len(compressed or b""),
+            None if raw_panorama is None else raw_panorama.shape,
+        )
+        with self.fusion_cache_lock:
+            cached = self.current_panorama_decode_cache
+            if cached is not None and cached[0] == cache_key:
+                panorama = cached[1]
+            else:
+                if compressed is not None:
+                    panorama = cv2.imdecode(
+                        np.frombuffer(compressed, dtype=np.uint8),
+                        cv2.IMREAD_COLOR,
+                    )
+                elif raw_panorama is not None:
+                    panorama = raw_panorama
+                self.current_panorama_decode_cache = (
+                    cache_key,
+                    panorama,
+                )
+        if panorama is None:
+            snapshot["ready"] = False
+            snapshot["missing_sources"] = ["panorama_decode"]
+            return snapshot
+
+        points = pointcloud_xyz(cloud)
+        if points is None:
+            snapshot["ready"] = False
+            snapshot["missing_sources"] = ["lidar_decode"]
+            return snapshot
+        # /LIO/clouds_lidar is built from FAST-LIO's cloud_registered_body and
+        # therefore normally carries robot-local points.  Keep the coordinate
+        # contract explicit so a world-aligned replay source can opt in.
+        cloud_is_world = (
+            getattr(
+                self.args,
+                "fused_cloud_coordinate_frame",
+                "body",
+            )
+            == "world"
+        )
+        if cloud_is_world:
+            position = odom.pose.pose.position
+            points_local = world_xyz_to_robot_local(
+                points,
+                float(position.x),
+                float(position.y),
+                yaw_from_quaternion(
+                    odom.pose.pose.orientation
+                ),
+            )
+        else:
+            points_local = points[:, :3]
+
+        snapshot.update(
+            {
+                "panorama_image": panorama,
+                "local_bev_image": local_bev,
+                "lidar_points_local": points_local,
+            }
+        )
+        return snapshot
+
+    def _fused_local_bev_options(self):
+        required_clearance_m = float(
+            getattr(
+                self.args,
+                "fused_candidate_clearance_m",
+                0.24,
+            )
+        )
+        return {
+            "size": int(
+                getattr(self.args, "fused_local_bev_size", 320)
+            ),
+            "range_m": float(
+                getattr(self.args, "bev_range_m", 9.0)
+            ),
+            "min_range_m": float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_min_range_m",
+                    1.2,
+                )
+            ),
+            "max_range_m": float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_max_range_m",
+                    4.5,
+                )
+            ),
+            "max_candidates": int(
+                getattr(
+                    self.args,
+                    "panorama_max_candidates",
+                    12,
+                )
+            ),
+            "visual_margin_m": float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_clearance_m",
+                    0.35,
+                )
+            ),
+            "required_clearance_m": required_clearance_m,
+            # A previously selected sector may tolerate a small sensor
+            # fluctuation, but only while the current frame still proves
+            # the connected free space is safe at this lower bound.
+            "retained_clearance_m": max(
+                0.0,
+                min(
+                    required_clearance_m,
+                    max(0.20, required_clearance_m - 0.04),
+                ),
+            ),
+            "min_region_width_deg": float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_min_region_deg",
+                    8.0,
+                )
+            ),
+            "max_region_width_deg": float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_max_region_deg",
+                    60.0,
+                )
+            ),
+            "min_spacing_m": float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_min_spacing_m",
+                    0.8,
+                )
+            ),
+            "camera_height_m": float(
+                getattr(
+                    self.args,
+                    "panorama_camera_height_m",
+                    0.45,
+                )
+            ),
+            "horizon_fraction": float(
+                getattr(
+                    self.args,
+                    "panorama_horizon_fraction",
+                    0.5,
+                )
+            ),
+            "forward_offset_deg": float(
+                getattr(
+                    self.args,
+                    "panorama_forward_offset_deg",
+                    0.0,
+                )
+            ),
+        }
+
+    def build_fusion_outputs_from_snapshot(self, snapshot):
+        options = self._fused_local_bev_options()
+        panorama_image = snapshot.get("panorama_image")
+        with self.fusion_cache_lock:
+            previous_candidates = [
+                dict(item)
+                for item in getattr(
+                    self,
+                    "previous_fused_candidates",
+                    [],
+                )
+            ]
+        if panorama_image is not None:
+            evidence_key = (
+                (snapshot.get("source_stamps") or {}).get(
+                    "panorama"
+                ),
+                options["max_range_m"],
+                options["camera_height_m"],
+                options["horizon_fraction"],
+            )
+            with self.fusion_cache_lock:
+                cached = self.current_panorama_evidence_cache
+                if cached is not None and cached[0] == evidence_key:
+                    panorama_evidence = cached[1]
+                else:
+                    panorama_evidence = panorama_ground_evidence(
+                        panorama_image,
+                        max_range_m=options["max_range_m"],
+                        camera_height_m=options["camera_height_m"],
+                        horizon_fraction=options["horizon_fraction"],
+                    )
+                    self.current_panorama_evidence_cache = (
+                        evidence_key,
+                        panorama_evidence,
+                    )
+            result = build_fused_local_bev(
+                panorama_image,
+                snapshot.get("local_bev_image"),
+                snapshot.get("lidar_points_local"),
+                panorama_evidence=panorama_evidence,
+                previous_candidates=previous_candidates,
+                **options,
+            )
+        else:
+            result = build_fused_local_bev(
+                None,
+                snapshot.get("local_bev_image"),
+                snapshot.get("lidar_points_local"),
+                previous_candidates=previous_candidates,
+                **options,
+            )
+        with self.lock:
+            robot_moving = bool(
+                getattr(self, "motion_ready", False)
+                and getattr(self, "is_moving", False)
+            )
+        candidate_hold_seconds = (
+            0.0
+            if robot_moving
+            else float(
+                getattr(
+                    self.args,
+                    "fused_candidate_hold_seconds",
+                    3.0,
+                )
+            )
+        )
+        with self.fusion_cache_lock:
+            stabilizer = getattr(
+                self,
+                "fused_candidate_stabilizer",
+                None,
+            )
+            if result.get("ready"):
+                if stabilizer is not None:
+                    result["candidates"] = stabilizer.update(
+                        result,
+                        result.get("candidates") or [],
+                        time.monotonic(),
+                        hold_seconds=candidate_hold_seconds,
+                    )
+                self.previous_fused_candidates = [
+                    dict(item)
+                    for item in result.get("candidates") or []
+                ]
+            else:
+                if stabilizer is not None:
+                    stabilizer.reset()
+                self.previous_fused_candidates = []
+        if not result["ready"]:
+            snapshot_missing = snapshot.get("missing_sources") or []
+            if snapshot_missing:
+                result["missing_sources"] = list(snapshot_missing)
+                result["image"] = render_fused_local_bev(result)
+            candidates = []
+            source = "fusion unavailable: %s" % (
+                ", ".join(result.get("missing_sources") or [])
+                or "insufficient current evidence"
+            )
+        else:
+            projected = project_panorama_candidates(
+                result["candidates"],
+                int(snapshot["panorama_image"].shape[1]),
+                int(snapshot["panorama_image"].shape[0]),
+                camera_height_m=options["camera_height_m"],
+                horizon_fraction=options["horizon_fraction"],
+                forward_offset_deg=options["forward_offset_deg"],
+                preserve_ids=True,
+            )
+            panorama_stamp_ns = int(
+                snapshot["source_stamps"]["panorama"]
+            )
+            candidates = []
+            for item in projected:
+                stored = dict(item)
+                stored["panorama_frame_stamp_ns"] = (
+                    panorama_stamp_ns
+                )
+                stored["fusion_source_stamps_ns"] = dict(
+                    snapshot["source_stamps"]
+                )
+                candidates.append(stored)
+            # Keep candidate numbers identical in the fused BEV and panorama.
+            result["candidates"] = [
+                dict(item) for item in candidates
+            ]
+            result["image"] = render_fused_local_bev(result)
+            source = "current panorama + LiDAR + local BEV fusion"
+
+        revision = (
+            result["ready"],
+            snapshot.get("source_key"),
+            tuple(result.get("missing_sources") or []),
+        )
+        meta = {
+            "ready": bool(result["ready"]),
+            "missing_sources": list(
+                result.get("missing_sources") or []
+            ),
+            "source_ages_s": dict(snapshot.get("ages_s") or {}),
+            "source_stamps_ns": dict(
+                snapshot.get("source_stamps") or {}
+            ),
+            "candidate_count": len(candidates),
+            "resolution_m": result.get("resolution_m"),
+            "stateless_current_frame": True,
+        }
+        return result, candidates, source, revision, meta
+
+    def snapshot_live_fused_selection(self):
+        """Build fused BEV, IDs, and panorama projection from one snapshot."""
+        snapshot = self.snapshot_live_fusion_sources()
+        (
+            result,
+            candidates,
+            source,
+            revision,
+            meta,
+        ) = self.build_fusion_outputs_from_snapshot(snapshot)
+        header = snapshot.get("panorama_header")
+        if header is None:
+            header = Header()
+            header.stamp = self.get_clock().now().to_msg()
+            header.frame_id = "base"
+        panorama_image = snapshot.get("panorama_image")
+        panorama_snapshot = None
+        if panorama_image is not None:
+            panorama_age_s = (
+                snapshot.get("ages_s") or {}
+            ).get("panorama")
+            if panorama_age_s is None:
+                panorama_age_s = max(
+                    0.0,
+                    (
+                        stamp_ns(self.get_clock().now().to_msg())
+                        - stamp_ns(header.stamp)
+                    )
+                    / 1e9,
+                )
+            panorama_snapshot = {
+                "image": panorama_image.copy(),
+                "header": header,
+                "age_s": max(0.0, float(panorama_age_s)),
+            }
+        candidates = [dict(item) for item in candidates]
+        with self.lock:
+            self.latest_panorama_candidates = [
+                dict(item) for item in candidates
+            ]
+            self.panorama_candidate_source = source
+            self.panorama_candidate_revision = revision
+            self.latest_fused_local_bev_image = result["image"].copy()
+            self.latest_fused_local_bev_header = header
+            self.latest_fused_local_bev_meta = dict(meta)
+            self.fused_local_bev_revision = revision
+        return {
+            "ready": bool(result.get("ready") and panorama_snapshot),
+            "image": result["image"].copy(),
+            "header": header,
+            "candidates": candidates,
+            "source": source,
+            "revision": revision,
+            "meta": dict(meta),
+            "missing_sources": list(
+                result.get("missing_sources") or []
+            ),
+            "panorama_snapshot": panorama_snapshot,
+        }
+
+    def refresh_panorama_candidates(self, force=False):
+        selection = self.snapshot_live_fused_selection()
+        return (
+            [dict(item) for item in selection["candidates"]],
+            selection["source"],
+        )
+
+    def snapshot_live_panorama_candidates(self):
+        # Rebuild immediately before a VLM request.  Candidates are never
+        # reused after any required source becomes stale.
+        return self.refresh_panorama_candidates(force=True)
+
+    def selected_candidate_for_panorama(
+        self,
+        image_width,
+        image_height,
+        panorama_frame_stamp_ns=None,
+    ):
+        """Project the accepted fused-BEV goal into the current panorama."""
+        with self.lock:
+            selected = (
+                None
+                if getattr(self, "selected_panorama_target", None) is None
+                else dict(self.selected_panorama_target)
+            )
+            odom = getattr(self, "latest_odom", None)
+        if selected is None:
+            return None
+        candidate_id = selected.get("candidate_id", "?")
+        if (
+            panorama_frame_stamp_ns is not None
+            and selected.get("panorama_frame_stamp_ns")
+            == panorama_frame_stamp_ns
+            and selected.get("panorama_x") is not None
+            and selected.get("panorama_y") is not None
+        ):
+            x_norm = min(
+                1.0, max(0.0, float(selected["panorama_x"]))
+            )
+            y_norm = min(
+                1.0, max(0.0, float(selected["panorama_y"]))
+            )
+            return {
+                "id": candidate_id,
+                "panorama_x": round(x_norm, 6),
+                "panorama_y": round(y_norm, 6),
+                "panorama_pixel": [
+                    int(round(x_norm * (image_width - 1))),
+                    int(round(y_norm * (image_height - 1))),
+                ],
+            }
+
+        forward_m = selected.get("forward_m")
+        left_m = selected.get("left_m")
+        target_xyz = selected.get("target_xyz")
+        if target_xyz is not None and odom is not None:
+            position = odom.pose.pose.position
+            local = world_xyz_to_robot_local(
+                np.asarray([target_xyz], dtype=np.float64),
+                float(position.x),
+                float(position.y),
+                yaw_from_quaternion(odom.pose.pose.orientation),
+            )
+            if local.size and math.hypot(
+                float(local[0, 0]),
+                float(local[0, 1]),
+            ) > 0.05:
+                forward_m = float(local[0, 0])
+                left_m = float(local[0, 1])
+        try:
+            forward_m = float(forward_m)
+            left_m = float(left_m)
+        except (TypeError, ValueError):
+            return None
+        projected = project_panorama_candidates(
+            [
+                {
+                    "id": candidate_id,
+                    "forward_m": forward_m,
+                    "left_m": left_m,
+                    "radius_m": math.hypot(forward_m, left_m),
+                }
+            ],
+            image_width,
+            image_height,
+            camera_height_m=getattr(
+                self.args,
+                "panorama_camera_height_m",
+                0.45,
+            ),
+            horizon_fraction=getattr(
+                self.args,
+                "panorama_horizon_fraction",
+                0.5,
+            ),
+            forward_offset_deg=getattr(
+                self.args,
+                "panorama_forward_offset_deg",
+                0.0,
+            ),
+            preserve_ids=True,
+        )
+        return projected[0] if projected else None
+
+    def publish_fused_local_bev(self, force=False):
+        with self.lock:
+            image = (
+                None
+                if self.latest_fused_local_bev_image is None
+                else self.latest_fused_local_bev_image.copy()
+            )
+            header = self.latest_fused_local_bev_header
+            revision = self.fused_local_bev_revision
+            selected = getattr(
+                self,
+                "selected_panorama_target",
+                None,
+            )
+            selected = (
+                None if selected is None else dict(selected)
+            )
+            odom = getattr(self, "latest_odom", None)
+            selected_key = (
+                None
+                if selected is None
+                else (
+                    selected.get("candidate_id"),
+                    tuple(selected.get("target_xyz") or ()),
+                )
+            )
+            if (
+                not force
+                and revision
+                == self.fused_local_bev_last_published_revision
+                and selected_key
+                == getattr(
+                    self,
+                    "fused_local_bev_last_selected_key",
+                    None,
+                )
+            ):
+                return False
+        if image is None:
+            return False
+        if selected is not None:
+            selected_pixel = selected.get(
+                "fused_bev_pixel"
+            )
+            target_xyz = selected.get("target_xyz")
+            if target_xyz is not None and odom is not None:
+                position = odom.pose.pose.position
+                local = world_xyz_to_robot_local(
+                    np.asarray([target_xyz], dtype=np.float64),
+                    float(position.x),
+                    float(position.y),
+                    yaw_from_quaternion(
+                        odom.pose.pose.orientation
+                    ),
+                )
+                if local.size:
+                    forward = float(local[0, 0])
+                    left = float(local[0, 1])
+                    size = int(image.shape[1])
+                    range_m = max(
+                        0.1,
+                        float(
+                            getattr(
+                                self.args,
+                                "bev_range_m",
+                                9.0,
+                            )
+                        ),
+                    )
+                    pixels_per_m = float(size) / range_m
+                    center = size // 2
+                    u = int(round(center - left * pixels_per_m))
+                    v = int(round(center - forward * pixels_per_m))
+                    selected_pixel = (
+                        [u, v]
+                        if 0 <= u < image.shape[1]
+                        and 0 <= v < image.shape[0]
+                        else None
+                    )
+            try:
+                u, v = int(selected_pixel[0]), int(selected_pixel[1])
+            except (
+                TypeError,
+                ValueError,
+                IndexError,
+            ):
+                u = v = None
+            if u is not None and v is not None:
+                selected_id = selected.get("candidate_id", "?")
+                radius = max(10, min(17, image.shape[1] // 42))
+                cv2.circle(
+                    image,
+                    (u, v),
+                    radius + 7,
+                    (16, 18, 22),
+                    -1,
+                    cv2.LINE_AA,
+                )
+                cv2.circle(
+                    image,
+                    (u, v),
+                    radius + 3,
+                    (0, 140, 255),
+                    4,
+                    cv2.LINE_AA,
+                )
+                cv2.circle(
+                    image,
+                    (u, v),
+                    radius,
+                    (245, 245, 245),
+                    2,
+                    cv2.LINE_AA,
+                )
+                label = "SELECTED #%s" % selected_id
+                label_x = max(
+                    5,
+                    min(
+                        image.shape[1] - 122,
+                        u - 44,
+                    ),
+                )
+                label_y = max(
+                    30,
+                    min(image.shape[0] - 12, v - radius - 8),
+                )
+                cv2.putText(
+                    image,
+                    label,
+                    (label_x, label_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    (0, 140, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+        if header is None:
+            header = Header()
+            header.stamp = self.get_clock().now().to_msg()
+            header.frame_id = "base"
+        self.fused_local_bev_pub.publish(
+            bgr_to_image_message(image, header)
+        )
+        with self.lock:
+            self.fused_local_bev_last_published_revision = revision
+            self.fused_local_bev_last_selected_key = selected_key
+        return True
+
+    def publish_panorama_candidate_overlay(self, force=False):
+        with self.lock:
+            compressed = (
+                None
+                if self.latest_panorama_compressed is None
+                else bytes(self.latest_panorama_compressed)
+            )
+            header = self.latest_panorama_compressed_header
+            candidates = [
+                dict(item) for item in self.latest_panorama_candidates
+            ]
+            candidate_revision = self.panorama_candidate_revision
+            selected = getattr(
+                self,
+                "selected_panorama_target",
+                None,
+            )
+            selected_key = (
+                None
+                if selected is None
+                else (
+                    selected.get("candidate_id"),
+                    selected.get("panorama_frame_stamp_ns"),
+                    tuple(selected.get("target_xyz") or ()),
+                )
+            )
+        if compressed is None or header is None:
+            return False
+        frame_stamp_ns = stamp_ns(header.stamp)
+        candidate_frame_stamps = {
+            int(item["panorama_frame_stamp_ns"])
+            for item in candidates
+            if item.get("panorama_frame_stamp_ns") is not None
+        }
+        if (
+            candidate_frame_stamps
+            and frame_stamp_ns not in candidate_frame_stamps
+        ):
+            return False
+        with self.lock:
+            if (
+                not force
+                and frame_stamp_ns
+                == self.panorama_overlay_last_frame_stamp_ns
+                and candidate_revision
+                == self.panorama_overlay_last_candidate_revision
+                and selected_key
+                == getattr(
+                    self,
+                    "panorama_overlay_last_selected_key",
+                    None,
+                )
+            ):
+                return False
+
+        image = cv2.imdecode(
+            np.frombuffer(compressed, dtype=np.uint8),
+            cv2.IMREAD_COLOR,
+        )
+        if image is None:
+            return False
+        target_width = int(
+            getattr(
+                self.args,
+                "panorama_candidate_overlay_width",
+                960,
+            )
+        )
+        if target_width > 0 and image.shape[1] > target_width:
+            scale = target_width / float(image.shape[1])
+            image = cv2.resize(
+                image,
+                (
+                    target_width,
+                    max(1, int(round(image.shape[0] * scale))),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        projected = project_panorama_candidates(
+            candidates,
+            image.shape[1],
+            image.shape[0],
+            camera_height_m=getattr(
+                self.args,
+                "panorama_camera_height_m",
+                0.45,
+            ),
+            horizon_fraction=getattr(
+                self.args,
+                "panorama_horizon_fraction",
+                0.5,
+            ),
+            forward_offset_deg=getattr(
+                self.args,
+                "panorama_forward_offset_deg",
+                0.0,
+            ),
+            preserve_ids=True,
+        ) if candidates else []
+        selected_candidate = self.selected_candidate_for_panorama(
+            image.shape[1],
+            image.shape[0],
+            frame_stamp_ns,
+        )
+        if selected_candidate is not None:
+            try:
+                selected_id = int(selected_candidate["id"])
+            except (KeyError, TypeError, ValueError):
+                selected_id = None
+            if selected_id is not None:
+                # The accepted target is rendered in orange.  A freshly
+                # regenerated candidate may reuse the same number at a
+                # different location after the robot moves; do not show
+                # two different cyan/orange points with the same label.
+                projected = [
+                    item
+                    for item in projected
+                    if int(item.get("id", -1)) != selected_id
+                ]
+        age_s = max(
+            0.0,
+            time.time() - frame_stamp_ns * 1e-9,
+        )
         annotated = annotate_panorama_for_vlm(
-            snapshot["image"],
+            image,
+            header.stamp,
+            age_s,
+            projected,
+            selected_candidate=selected_candidate,
+        )
+        self.panorama_candidate_overlay_pub.publish(
+            bgr_to_image_message(annotated, header)
+        )
+        with self.lock:
+            self.panorama_overlay_last_frame_stamp_ns = (
+                frame_stamp_ns
+            )
+            self.panorama_overlay_last_candidate_revision = (
+                candidate_revision
+            )
+            self.panorama_overlay_last_selected_key = selected_key
+        return True
+
+    def panorama_overlay_worker(self):
+        interval = max(
+            0.05,
+            float(
+                getattr(
+                    self.args,
+                    "panorama_candidate_overlay_interval",
+                    0.15,
+                )
+            ),
+        )
+        while not self.panorama_overlay_stop_event.is_set():
+            self.panorama_overlay_wake_event.wait(timeout=interval)
+            self.panorama_overlay_wake_event.clear()
+            if self.panorama_overlay_stop_event.is_set():
+                break
+            try:
+                self.refresh_panorama_candidates()
+                self.publish_fused_local_bev()
+                self.publish_panorama_candidate_overlay()
+            except Exception as exc:
+                now = time.monotonic()
+                if now - self.panorama_overlay_last_warning_at >= 5.0:
+                    self.get_logger().warning(
+                        "Live panorama candidate overlay failed: %s"
+                        % exc
+                    )
+                    self.panorama_overlay_last_warning_at = now
+
+    def append_vlm_panorama(
+        self,
+        query_images,
+        reference_stamp,
+        candidates=None,
+        panorama_snapshot=None,
+        preserve_candidate_ids=False,
+        selection_view=True,
+        selected_candidate=None,
+        candidate_label_prefix="",
+    ):
+        snapshot = (
+            panorama_snapshot
+            if panorama_snapshot is not None
+            else self.snapshot_vlm_panorama(reference_stamp)
+        )
+        if snapshot is None:
+            return "", []
+        target_width = int(self.args.panorama_vlm_image_width)
+        image = snapshot["image"]
+        if target_width > 0 and image.shape[1] > target_width:
+            scale = target_width / float(image.shape[1])
+            image = cv2.resize(
+                image,
+                (
+                    target_width,
+                    max(1, int(round(image.shape[0] * scale))),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        projected_candidates = []
+        if candidates:
+            projected_candidates = project_panorama_candidates(
+                candidates,
+                image.shape[1],
+                image.shape[0],
+                camera_height_m=getattr(
+                    self.args,
+                    "panorama_camera_height_m",
+                    0.45,
+                ),
+                horizon_fraction=getattr(
+                    self.args,
+                    "panorama_horizon_fraction",
+                    0.5,
+                ),
+                forward_offset_deg=getattr(
+                    self.args,
+                    "panorama_forward_offset_deg",
+                    0.0,
+                ),
+                preserve_ids=preserve_candidate_ids,
+            )
+        annotated = annotate_panorama_for_vlm(
+            image,
             snapshot["header"].stamp,
             snapshot["age_s"],
+            projected_candidates,
+            selected_candidate=selected_candidate,
+            candidate_label_prefix=candidate_label_prefix,
         )
         image_number = len(query_images) + 1
+        candidate_note = (
+            (
+                "; cyan P# numbered circles are current-frame "
+                "panorama candidates from fused local BEV; choose "
+                "route_source=panorama and the numeric candidate_id"
+                if candidate_label_prefix and not selection_view
+                else (
+                    "; cyan numbered circles are the exact same candidate "
+                    "IDs and physical positions shown in IMAGE 2 fused "
+                    "local BEV, projected onto this same panorama snapshot"
+                    if preserve_candidate_ids and not selection_view
+                    else (
+                        "; cyan numbered circles=one sparse representative "
+                        "per reachable region in the current panorama+"
+                        "LiDAR+local-BEV fusion, projected back to the "
+                        "panorama and sorted left-to-right"
+                    )
+                )
+            )
+            if projected_candidates
+            else ""
+        )
         query_images.append(
             {
                 "label": (
                     "IMAGE %d PANORAMA timestamp=%s age=%.2fs; "
                     "equirectangular 360-degree panorama centered on "
                     "robot forward; 25%%=left, 75%%=right, and the "
-                    "left/right edges wrap to the rear"
+                    "left/right edges wrap to the rear%s"
                 )
                 % (
                     image_number,
                     format_stamp(snapshot["header"].stamp),
                     snapshot["age_s"],
+                    candidate_note,
                 ),
                 "jpeg": self._encode_vlm_image(
                     annotated,
-                    self.args.panorama_vlm_image_width,
+                    target_width,
                 ),
             }
         )
+        if projected_candidates and selection_view:
+            return (
+                "\n主选点图像 IMAGE %d PANORAMA 是等距柱状 360 度全景图。"
+                "画面中心是机器人正前方，25%% 位置是左侧，75%% 位置是"
+                "右侧，左右边缘在机器人后方相接。青色带编号圆点来自"
+                "同一时刻的全景 RGB、当前双雷达点云和当前局部 BEV "
+                "融合地图：程序先从三者互补的当前可达区域中筛出稀疏"
+                "代表点，再把它们投影回全景。融合不累积历史，任何必需"
+                "数据源不是当前帧时代码都不会沿用旧候选。连续可探索"
+                "方向按固定 12 扇区聚合，候选之间保持空间间隔。圆点按"
+                "全景位置展示，但编号绑定方向扇区，可能不连续；必须"
+                "从真实存在的编号中选择 candidate_id，"
+                "不得选择未编号位置、墙面、玻璃、家具或障碍物；如果"
+                "没有任何编号点，应返回旋转或后退。\n"
+                % image_number
+            ), projected_candidates
+        if projected_candidates and not selection_view:
+            if candidate_label_prefix:
+                return (
+                    "\n候选图像 IMAGE %d PANORAMA 是当前帧等距柱状 "
+                    "360 度全景，画面中心为机械狗正前方，25%% 为左侧，"
+                    "75%% 为右侧，左右边缘在后方相接。青色 P# 编号点"
+                    "是当前全景、当前雷达点云和当前局部 BEV 融合得到"
+                    "的可达候选，已经过机器人连通性、走廊净空和稀疏"
+                    "间隔筛选；它们与 IMAGE 2 的 HSGM H 编号属于两个"
+                    "独立候选集合。选择全景候选时返回 "
+                    '{"route_source":"panorama","candidate_id":编号}，'
+                    "candidate_id 只填写数字，不填写 P。\n"
+                    % image_number
+                ), projected_candidates
+            return (
+                "\n补充图像 IMAGE %d PANORAMA 与刚刚用于选点的融合局部 "
+                "BEV 来自同一次当前帧快照，不是历史图。画面中心是机器人"
+                "正前方，25%% 位置是左侧，75%% 位置是右侧，左右边缘在"
+                "机器人后方相接。青色带编号圆点就是融合局部 BEV 中相同"
+                "编号候选点在该全景画面上的对应位置。该图用于观察候选"
+                "方向上的真实场景、通道和障碍，并验证 IMAGE 2 中的选择；"
+                "VLM 确认编号后，界面会在全景上用橙色 SELECTED 标出该"
+                "目标。本模式不得改为从全景像素选点，也不得输出图像"
+                "坐标。\n"
+                % image_number
+            ), projected_candidates
+        if candidates is not None and selection_view:
+            return (
+                "\n主选点图像 IMAGE %d PANORAMA 当前没有找到满足"
+                "同一时刻全景 RGB、双雷达点云和局部 BEV 融合可达性"
+                "及通道净空要求的候选区域。不要猜测未编号坐标；如果"
+                "看到通道被遮挡或当前朝向不合适，应返回原地旋转或"
+                "后退；如果画面或融合仍在刷新，也不得沿用历史候选。\n"
+                % image_number
+            ), []
+        if candidates is not None:
+            if candidate_label_prefix:
+                return (
+                    "\n候选图像 IMAGE %d PANORAMA 是当前帧全景，但当前"
+                    "没有满足机器人连通性、通道净空和稀疏间隔要求的"
+                    "全景候选点。因此本轮不得返回 route_source=panorama；"
+                    "如果 IMAGE 2 有合法 HSGM H 编号，可以改选 HSGM，"
+                    "否则返回旋转或后退。\n"
+                    % image_number
+                ), []
+            return (
+                "\n补充图像 IMAGE %d PANORAMA 与 IMAGE 2 融合局部 BEV "
+                "来自同一次当前帧快照。当前没有满足可达性和走廊净空"
+                "要求、可映射到全景的候选点，因此不得在 IMAGE 2 或 "
+                "IMAGE 3 上猜测目标，应返回旋转或后退。\n"
+                % image_number
+            ), []
         return (
             "\n补充图像 IMAGE %d PANORAMA 是等距柱状 360 度全景图。"
             "画面中心是机器人正前方，25%% 位置是左侧，75%% 位置是"
             "右侧，左右边缘在机器人后方相接。可用它观察前置相机和 "
-            "BEV 的盲区、机器人周围物体以及旁侧或后方通道；但它不能"
-            "替代 BEV 选择候选航点，也不能替代 CURRENT_FRONT 返回"
+            "BEV 的盲区、机器人周围物体以及旁侧或后方通道；它只提供"
+            "独立的全景视觉信息，不能替代 CURRENT_FRONT 返回"
             "前置相机像素坐标。\n" % image_number
-        )
+        ), []
 
     def hsgm_normalized_to_world(self, bev_x, bev_y, meta):
         map_left, map_top, map_size, _ = meta["map_rect"]
@@ -2482,9 +3842,17 @@ class VlmPixelShadow(Node):
             self.mission_completed = False
             self.bev_display_target = None
             self.hsgm_display_target = None
+            self.selected_panorama_target = None
         self.publish_rotation_command(0.0)
         self.publish_backup_command(0.0)
         self.publish_execution_pause(False)
+        wake_event = getattr(
+            self,
+            "panorama_overlay_wake_event",
+            None,
+        )
+        if wake_event is not None:
+            wake_event.set()
         markers = MarkerArray()
         clear = Marker()
         clear.action = Marker.DELETEALL
@@ -3038,7 +4406,7 @@ class VlmPixelShadow(Node):
                 ),
             },
         ]
-        panorama_rule = self.append_vlm_panorama(
+        panorama_rule, _ = self.append_vlm_panorama(
             query_images,
             header.stamp,
         )
@@ -3400,7 +4768,7 @@ class VlmPixelShadow(Node):
                 ),
             },
         ]
-        panorama_rule = self.append_vlm_panorama(
+        panorama_rule, _ = self.append_vlm_panorama(
             query_images,
             header.stamp,
         )
@@ -3494,12 +4862,29 @@ class VlmPixelShadow(Node):
         if now - self.last_query_at < self.args.interval:
             return
         with self.lock:
+            selection_mode = self.selection_mode
             if (
                 self.busy
                 or self.latest_image is None
                 or (
                     self.latest_bev_image is None
                     and self.latest_hsgm_image is None
+                )
+                or (
+                    selection_mode == "panorama"
+                    and self.latest_bev_image is None
+                    and self.latest_global_bev_image is None
+                )
+                or (
+                    selection_mode == "fused"
+                    and (
+                        self.latest_bev_image is None
+                        or (
+                            self.latest_panorama_compressed is None
+                            and self.latest_panorama_image is None
+                        )
+                        or self.latest_odom is None
+                    )
                 )
                 or self.latest_camera_info is None
                 or self.latest_cloud is None
@@ -3558,10 +4943,16 @@ class VlmPixelShadow(Node):
                     "VLM floor target locked at %s; use the RViz "
                     "reselect button to select a new target"
                     % (
-                        "front pixel (%d,%d)" % tuple(result["pixel"])
-                        if result.get("pixel")
-                        else "BEV normalized (%.3f,%.3f)"
-                        % tuple(result["bev_pixel_normalized"])
+                        "panorama pixel (%d,%d)"
+                        % tuple(result["panorama_pixel"])
+                        if result.get("panorama_pixel")
+                        else (
+                            "front pixel (%d,%d)"
+                            % tuple(result["pixel"])
+                            if result.get("pixel")
+                            else "BEV normalized (%.3f,%.3f)"
+                            % tuple(result["bev_pixel_normalized"])
+                        )
                     )
                 )
                 if self.goal_pub is not None:
@@ -3722,13 +5113,22 @@ class VlmPixelShadow(Node):
             mode = str(
                 payload.get("mode", "")
             ).strip().lower()
-            if mode not in ("front", "bev"):
+            if mode not in (
+                "front",
+                "bev",
+                "panorama",
+                "fused",
+                "agent",
+            ):
                 self.status_pub.publish(
                     String(
                         data=json.dumps(
                             {
                                 "ok": False,
-                                "error": "选点方式只能是 front 或 bev",
+                                "error": (
+                                    "选点方式只能是 front、bev、panorama、"
+                                    "fused 或 agent"
+                                ),
                                 "approval_required": False,
                             },
                             ensure_ascii=False,
@@ -4054,14 +5454,135 @@ class VlmPixelShadow(Node):
             selection_mode = self.selection_mode
             latest_odom = self.latest_odom
             semantic_objects = bev_snapshot["semantic_objects"]
-        if bev_image is not None and bev_header is not None:
+        if selection_mode == "fused":
+            # Current-frame fusion must not inherit the cross-frame global
+            # semantic object list from HSGM.
+            semantic_objects = (
+                bev_snapshot.get("local_semantic_objects") or []
+            )
+        fused_selection = None
+        agent_panorama_selection = None
+        if selection_mode == "fused":
+            # Start each selection with a clean canvas.  The new target is
+            # highlighted only after the VLM returns a valid candidate.
+            with self.lock:
+                self.selected_panorama_target = None
+            wake_event = getattr(
+                self,
+                "panorama_overlay_wake_event",
+                None,
+            )
+            if wake_event is not None:
+                wake_event.set()
+            fused_selection = self.snapshot_live_fused_selection()
+            if (
+                not fused_selection["ready"]
+                or fused_selection["image"] is None
+                or fused_selection["panorama_snapshot"] is None
+            ):
+                raise RuntimeError(
+                    "fused local BEV selection requires fresh current "
+                    "panorama, local BEV, LiDAR and localization data: %s"
+                    % (
+                        ", ".join(
+                            fused_selection["missing_sources"]
+                        )
+                        or "source snapshot unavailable"
+                    )
+                )
+        elif selection_mode == "agent":
+            # The Agent always tries to present both independent candidate
+            # sources.  Missing local-fusion evidence removes only the
+            # panorama option; HSGM remains usable when it is fresh.
+            agent_panorama_selection = (
+                self.snapshot_live_fused_selection()
+            )
+        if selection_mode == "fused":
+            bev_candidates = list(fused_selection["candidates"])
+            annotated_bev = fused_selection["image"].copy()
+            if (
+                self.args.bev_image_width > 0
+                and annotated_bev.shape[1]
+                > self.args.bev_image_width
+            ):
+                scale = (
+                    self.args.bev_image_width
+                    / annotated_bev.shape[1]
+                )
+                annotated_bev = cv2.resize(
+                    annotated_bev,
+                    (
+                        self.args.bev_image_width,
+                        max(
+                            1,
+                            int(
+                                round(
+                                    annotated_bev.shape[0] * scale
+                                )
+                            ),
+                        ),
+                    ),
+                    interpolation=cv2.INTER_AREA,
+                )
+            bev_header = fused_selection["header"]
+            bev_age = max(
+                0.0,
+                (current_ns - stamp_ns(bev_header.stamp)) / 1e9,
+            )
+            bev_label = (
+                "IMAGE 2 FUSED LOCAL BEV timestamp=%s age=%.2fs; "
+                "robot-centered current-frame top-down map; forward=up; "
+                "stateless fusion of current panorama RGB, LiDAR and "
+                "local BEV with no history; green=traversable, "
+                "red=blocked, cyan numbered circles=safe sparse "
+                "candidate waypoints, magenta arrow+dot=robot position "
+                "and heading. Candidate IDs are identical to IMAGE 3"
+            )
+            self.get_logger().info(
+                "Current-frame fused local BEV candidates: %d (%s)"
+                % (
+                    len(bev_candidates),
+                    fused_selection["source"] or "none",
+                )
+            )
+            encoded_bev = cv2.imencode(
+                ".jpg",
+                annotated_bev,
+                [
+                    cv2.IMWRITE_JPEG_QUALITY,
+                    self.args.vlm_jpeg_quality,
+                ],
+            )[1].tobytes()
+            query_images.append(
+                {
+                    "label": bev_label
+                    % (
+                        format_stamp(bev_header.stamp),
+                        bev_age,
+                    ),
+                    "jpeg": encoded_bev,
+                }
+            )
+            frame_lines.append(
+                "FUSED LOCAL BEV: %s (%.2fs before current)"
+                % (format_stamp(bev_header.stamp), bev_age)
+            )
+        elif bev_image is not None and bev_header is not None:
             bev_age = max(
                 0.0,
                 (current_ns - stamp_ns(bev_header.stamp)) / 1e9,
             )
             if using_hsgm:
                 bev_candidates = list(hsgm_candidates)
-                annotated_bev = bev_image
+                annotated_bev = (
+                    annotate_hsgm_candidate_prefixes(
+                        bev_image,
+                        bev_candidates,
+                        prefix="H",
+                    )
+                    if selection_mode == "agent"
+                    else bev_image
+                )
                 annotated_bev = cv2.resize(
                     annotated_bev,
                     (
@@ -4079,15 +5600,28 @@ class VlmPixelShadow(Node):
                     ),
                     interpolation=cv2.INTER_AREA,
                 )
-                bev_label = (
-                    "IMAGE 2 HSGM GLOBAL BEV timestamp=%s age=%.2fs; "
-                    "world-aligned global top-down map; light gray="
-                    "walkable; black=obstacle; white hatch=unknown; "
-                    "cyan numbered circles=valid candidate waypoints; "
-                    "blue arrow+dot=robot position and heading; "
-                    "colored diamonds with S# and class text="
-                    "cross-frame global semantic objects"
-                )
+                if selection_mode == "agent":
+                    bev_label = (
+                        "IMAGE 2 HSGM GLOBAL BEV timestamp=%s "
+                        "age=%.2fs; world-aligned global top-down "
+                        "map; light gray=walkable; black=obstacle; "
+                        "white hatch=unknown; cyan H# numbered circles="
+                        "independently selectable HSGM candidates "
+                        "(return the integer after H); blue arrow+dot="
+                        "robot position and heading; colored diamonds "
+                        "with S# and class text=cross-frame global "
+                        "semantic objects"
+                    )
+                else:
+                    bev_label = (
+                        "IMAGE 2 HSGM GLOBAL BEV timestamp=%s age=%.2fs; "
+                        "world-aligned global top-down map; light gray="
+                        "walkable; black=obstacle; white hatch=unknown; "
+                        "cyan numbered circles=valid candidate waypoints; "
+                        "blue arrow+dot=robot position and heading; "
+                        "colored diamonds with S# and class text="
+                        "cross-frame global semantic objects"
+                    )
             else:
                 if (
                     self.args.bev_image_width > 0
@@ -4125,20 +5659,30 @@ class VlmPixelShadow(Node):
                         annotated_bev,
                         bev_candidates,
                     )
-                bev_label = (
-                    "IMAGE 2 BEV timestamp=%s age=%.2fs "
-                    "robot-centered top-down; forward=up; "
-                    "light grid=normalized coordinates; "
-                    "cyan numbered circles=valid candidate targets; "
-                    "teal fill=walkable road; yellow outline=road "
-                    "boundary; dark red=obstacle; magenta "
-                    "arrow+dot=robot position and heading; colored "
-                    "numbered circles and text labels=high-confidence "
-                    "YOLO semantic object instances"
-                )
-            if selection_mode == "bev":
+                if selection_mode == "agent":
+                    bev_label = (
+                        "IMAGE 2 LOCAL BEV timestamp=%s age=%.2fs; "
+                        "HSGM GLOBAL BEV is unavailable in this frame, "
+                        "so there is NO selectable HSGM candidate set; "
+                        "this image is spatial context only; "
+                        "role=current local top-down context; "
+                        "magenta arrow+dot=robot position and heading"
+                    )
+                else:
+                    bev_label = (
+                        "IMAGE 2 BEV timestamp=%s age=%.2fs "
+                        "robot-centered top-down; forward=up; "
+                        "light grid=normalized coordinates; "
+                        "cyan numbered circles=valid candidate targets; "
+                        "teal fill=walkable road; yellow outline=road "
+                        "boundary; dark red=obstacle; magenta "
+                        "arrow+dot=robot position and heading; colored "
+                        "numbered circles and text labels=high-confidence "
+                        "YOLO semantic object instances"
+                    )
+            if selection_mode in ("bev", "agent"):
                 self.get_logger().info(
-                    "%s candidates generated: %d"
+                    "%s candidates available: %d"
                     % (
                         "HSGM BEV" if using_hsgm else "Local BEV",
                         len(bev_candidates),
@@ -4170,10 +5714,81 @@ class VlmPixelShadow(Node):
                     bev_age,
                 )
             )
-        panorama_rule = self.append_vlm_panorama(
-            query_images,
-            header.stamp,
-        )
+        panorama_input_candidates = []
+        panorama_snapshot = None
+        if selection_mode == "fused":
+            panorama_input_candidates = [
+                dict(item) for item in fused_selection["candidates"]
+            ]
+            panorama_snapshot = fused_selection["panorama_snapshot"]
+        elif selection_mode == "agent":
+            if (
+                agent_panorama_selection is not None
+                and agent_panorama_selection.get("ready")
+                and agent_panorama_selection.get(
+                    "panorama_snapshot"
+                )
+                is not None
+            ):
+                panorama_input_candidates = [
+                    dict(item)
+                    for item in agent_panorama_selection[
+                        "candidates"
+                    ]
+                ]
+                panorama_snapshot = (
+                    agent_panorama_selection[
+                        "panorama_snapshot"
+                    ]
+                )
+        elif selection_mode == "panorama":
+            (
+                panorama_input_candidates,
+                candidate_source,
+            ) = self.snapshot_live_panorama_candidates()
+            self.get_logger().info(
+                "Current-frame fused BEV candidates: %d (%s)"
+                % (
+                    len(panorama_input_candidates),
+                    candidate_source or "none",
+                )
+            )
+        panorama_rule = ""
+        panorama_candidates = []
+        if (
+            selection_mode != "agent"
+            or panorama_snapshot is not None
+        ):
+            panorama_rule, panorama_candidates = (
+                self.append_vlm_panorama(
+                    query_images,
+                    header.stamp,
+                    panorama_input_candidates,
+                    panorama_snapshot=panorama_snapshot,
+                    preserve_candidate_ids=(
+                        selection_mode
+                        in ("panorama", "fused", "agent")
+                    ),
+                    selection_view=(
+                        selection_mode == "panorama"
+                    ),
+                    candidate_label_prefix=(
+                        "P"
+                        if selection_mode == "agent"
+                        else ""
+                    ),
+                )
+            )
+        if (
+            selection_mode in ("panorama", "fused")
+            and not panorama_rule
+        ):
+            raise RuntimeError(
+                "%s selection mode requires a fresh panorama frame"
+                % selection_mode
+            )
+        if panorama_rule:
+            frame_lines.append("PANORAMA image")
         if len(query_images) not in (2, 3):
             raise RuntimeError(
                 "VLM requires CURRENT_FRONT and BEV, with an optional "
@@ -4201,7 +5816,7 @@ class VlmPixelShadow(Node):
         )
         semantic_block = (
             self.hsgm_semantic_prompt_block(semantic_objects)
-            if using_hsgm
+            if using_hsgm and selection_mode != "fused"
             else self.semantic_prompt_block(semantic_objects)
         )
         subtask_active = current_subtask is not None
@@ -4244,7 +5859,150 @@ class VlmPixelShadow(Node):
                 "当前没有用户自然语言导航指令，请选择安全的可通行方向；"
                 "mission_complete 必须返回 false。\n"
             )
-        if selection_mode == "bev":
+        if selection_mode == "agent":
+            hsgm_ids = (
+                [int(item["id"]) for item in bev_candidates]
+                if using_hsgm
+                else []
+            )
+            panorama_ids = [
+                int(item["id"])
+                for item in panorama_candidates
+            ]
+            if hsgm_ids:
+                hsgm_availability = (
+                    "当前可选的 HSGM 候选编号是 %s，图中显示为 H#。"
+                    % ", ".join("H%d" % value for value in hsgm_ids)
+                )
+            elif using_hsgm:
+                hsgm_availability = (
+                    "当前 HSGM 全局 BEV 没有满足安全条件的 H 候选点。"
+                )
+            else:
+                hsgm_availability = (
+                    "当前帧没有可用的 HSGM 全局候选，不得返回 "
+                    "route_source=hsgm。"
+                )
+            if panorama_ids:
+                panorama_availability = (
+                    "当前可选的当前帧全景候选编号是 %s，图中显示为 P#。"
+                    % ", ".join(
+                        "P%d" % value for value in panorama_ids
+                    )
+                )
+            elif panorama_snapshot is not None:
+                panorama_availability = (
+                    "当前全景画面没有满足连通性、净空和间隔要求的 "
+                    "P 候选点。"
+                )
+            else:
+                panorama_availability = (
+                    "当前帧全景候选不可用，不得返回 "
+                    "route_source=panorama。"
+                )
+            selection_rule = (
+                "你是机械狗的自主导航 Agent。用户自然语言指令是最高层的"
+                "任务目标；请根据当前前置相机、HSGM 全局 BEV 和当前全景"
+                "画面自主决定下一步要走的候选点。系统同时提供两个独立"
+                "候选集合，不存在预设的来源优先级，由你根据任务语义和"
+                "场景自己选择：1) IMAGE 2 HSGM 全局 BEV 中青色 H# 是全局"
+                "地图上的安全候选，适合需要全局道路拓扑、远端房间、分支"
+                "方向和跨帧语义物体位置的任务；HSGM 中 S# 和类别文字是"
+                "物体语义。2) IMAGE 3 当前帧全景中的青色 P# 是把当前"
+                "全景、局部雷达和局部 BEV 融合候选投影到 360 度全景的"
+                "点，适合根据当前视野、机器人周围真实通道和近景遮挡"
+                "判断方向。两套编号互不相通，必须同时返回 route_source "
+                "和 candidate_id：选 HSGM 时 route_source 为 "
+                '"hsgm"；选全景时 route_source 为 "panorama"。'
+                "candidate_id 只能填写 H 或 P 后面的整数，不能填写 H3、"
+                "P3、像素坐标或世界坐标。选择时先判断用户指令和当前"
+                "子任务要求，再比较两套候选：如果指令包含椅子、门、"
+                "设备等目标物体，结合 HSGM 的类别和全局位置与当前"
+                "全景的真实场景，选择能稳定朝目标推进且位于道路中间"
+                "的安全点。不要为了使用某个来源而偏离用户指令，也不要"
+                "因为另一个来源更近就走进与指令相反的方向。只能选择"
+                "实际存在的候选；如果没有合法候选，不要编造，应返回"
+                "旋转、后退或在确实到达目标时停止。%s%s"
+                % (
+                    hsgm_availability,
+                    panorama_availability,
+                )
+            )
+            candidate_json = (
+                '{"walkable":true,"route_source":"hsgm",'
+                '"candidate_id":3,"action":"none",'
+                '"backup_required":false,"mission_complete":false,'
+                '"confidence":0.8,"reason":"20字内中文原因"}'
+            )
+            output_note = (
+                "有候选点时只返回实际存在的 route_source 和对应的"
+                "数字 candidate_id；不要返回像素、BEV 坐标或世界坐标。"
+            )
+        elif selection_mode == "fused":
+            selection_rule = (
+                "任务：把 IMAGE 2 融合局部 BEV 作为唯一选点主视图，"
+                "结合 CURRENT_FRONT 和 IMAGE 3 全景画面，为机械狗选择"
+                "下一步要到达的道路候选点。IMAGE 2 是由同一时刻的全部"
+                "当前全景 RGB、当前局部雷达点云和当前局部 BEV 融合得到"
+                "的无历史地图，不读取全局 BEV、历史子图或旧候选。图中"
+                "绿色是可通行区域，红色是障碍，青色带编号圆点是在当前"
+                "融合自由区内经过机器人连通性、通道宽度和障碍净空检查"
+                "后聚合出的稀疏可达候选，洋红色箭头和圆点是机械狗位置"
+                "与朝向，图上方是前进方向。IMAGE 3 是把 IMAGE 2 中"
+                "完全相同编号、完全相同物理位置的候选投影到同一次快照"
+                "的全景画面上，用于看清每个编号对应的通道、门和障碍，"
+                "不是第二个独立候选集合。必须从 IMAGE 2 中实际存在的"
+                "青色编号里选择一个并返回 candidate_id。编号绑定固定"
+                "方向扇区，某方向暂时不可用时其他编号不会重排，因此编号"
+                "可以不连续。程序会自动把该"
+                "编号映射到 IMAGE 3 全景并用橙色 SELECTED 标记。应结合"
+                "全景和前置相机里的场景语义选择最符合用户指令的安全"
+                "方向，避免道路边缘、墙、门框、家具腿和其他障碍。如果"
+                "没有青色编号，不要猜测未编号位置，应返回原地旋转或"
+                "后退。candidate_id=3 只是 JSON 格式示例，不得默认照抄。"
+            )
+            candidate_json = (
+                '{"walkable":true,"candidate_id":3,'
+                '"action":"none","backup_required":false,'
+                '"mission_complete":false,'
+                '"confidence":0.8,"reason":"20字内中文原因"}'
+            )
+            output_note = (
+                "有候选点时只返回 IMAGE 2 融合局部 BEV 中实际存在的"
+                " candidate_id；不要返回 BEV 像素坐标、全景像素坐标"
+                "或世界坐标。"
+            )
+        elif selection_mode == "panorama":
+            selection_rule = (
+                "任务：把 IMAGE 3 PANORAMA 作为选点主视图，结合 "
+                "CURRENT_FRONT 和 BEV 为机械狗选择下一步要到达的道路点。"
+                "全景图覆盖机器人周围 360 度，画面中心是正前方，"
+                "25% 是左侧，75% 是右侧，左右边缘是后方。青色带编号"
+                "圆点是由同一时刻的全景 RGB、当前局部雷达点云和当前"
+                "局部 BEV 融合生成的可达候选点，不是单张 RGB 猜测，"
+                "也不使用全局 BEV、历史子图或旧候选。程序先从融合自由"
+                "区验证机器人连通性、通道宽度和障碍净空，再按连续方向"
+                "聚合为稀疏代表点并投影回全景；全景可见地面补足稀疏"
+                "激光，激光或局部 BEV 障碍禁止通行。点与点之间保持"
+                "距离，不密集铺满。必须从图中实际存在的青色编号中选择"
+                "一个并返回 candidate_id。"
+                "选择时应根据全景画面里的通道、门和语义物体判断哪个"
+                "可走方向最符合用户指令；不得选择未编号位置、道路边缘、"
+                "家具或障碍物遮挡的位置。如果没有看到任何编号候选点，"
+                "不要猜测，应返回原地旋转或后退。candidate_id=3 只是"
+                "JSON格式示例，不得默认照抄。"
+            )
+            candidate_json = (
+                '{"walkable":true,"candidate_id":3,'
+                '"action":"none","backup_required":false,'
+                '"mission_complete":false,'
+                '"confidence":0.8,"reason":"20字内中文原因"}'
+            )
+            output_note = (
+                "有候选点时只返回 PANORAMA 中实际存在的 candidate_id，"
+                "不要返回全景像素坐标、BEV 坐标或世界坐标。"
+            )
+        elif selection_mode == "bev":
             if using_hsgm:
                 selection_rule = (
                     "任务：把 IMAGE 2 的 HSGM 全局 BEV 作为选点主视图，"
@@ -4318,7 +6076,46 @@ class VlmPixelShadow(Node):
             query_image,
             [cv2.IMWRITE_JPEG_QUALITY, 90],
         )
-        if using_hsgm:
+        if selection_mode == "agent":
+            if using_hsgm:
+                bev_intro = (
+                    "图2 HSGM GLOBAL BEV 是固定世界方向的全局俯视图；"
+                    "青色 H# 是可由 Agent 选择的全局安全候选，浅灰为"
+                    "可通行、黑色为障碍、白色斜纹为未知，彩色菱形和"
+                    "S# 文字是全局语义物体位置与类别。"
+                )
+                bev_scene_explanation = (
+                    "HSGM 图含义：H# 后的数字才是 candidate_id；"
+                    "route_source=hsgm 时只能选择 IMAGE 2 中实际存在的"
+                    " H 编号。黄色 TARGET 表示当前已选中的全局目标。"
+                )
+            else:
+                bev_intro = (
+                    "图2 是当前局部 BEV 辅助画面；本帧 HSGM 全局候选"
+                    "不可用，图中没有可返回的 H 候选。"
+                )
+                bev_scene_explanation = (
+                    "本帧不得返回 route_source=hsgm；如果 IMAGE 3 有"
+                    " P 候选，应从全景候选中选择。"
+                )
+        elif selection_mode == "fused":
+            bev_intro = (
+                "图2 FUSED LOCAL BEV 是由同一时刻当前全景 RGB、当前"
+                "局部雷达点云和当前局部 BEV 生成的无历史局部俯视图；"
+                "绿色为可通行区域，红色为障碍，青色带编号圆点为经过"
+                "连通性和净空检查的稀疏候选，洋红色箭头为机械狗位置"
+                "和朝向。"
+            )
+            bev_scene_explanation = (
+                "FUSED LOCAL BEV 含义：绿色和浅绿色是当前帧融合确认的"
+                "可通行区域；红色是稳定障碍；深色为未知，不能作为目标；"
+                "洋红色箭头和圆点是机械狗位置与朝向；青色编号圆点是"
+                "当前融合地图中的安全候选。图2与图3来自同一次快照，"
+                "编号一一对应；VLM 确认后，图2与图3会用橙色 SELECTED "
+                "标出同一目标。不要使用全局地图或历史道路覆盖当前"
+                "融合结果。"
+            )
+        elif using_hsgm:
             bev_intro = (
                 "图2 HSGM GLOBAL BEV 是固定世界方向的全局分层俯视图；"
                 "浅灰色为可通行区域，黑色为障碍，白色斜纹为未知区域，"
@@ -4351,12 +6148,12 @@ class VlmPixelShadow(Node):
             selection_rule
         ) + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
-            "如果没有任何可靠候选点，不要猜测坐标。若 BEV 显示青绿色道路在"
+            "如果没有任何可靠候选点，不要猜测坐标。若主选点图显示道路在"
             "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
             "返回 false，direction 只能为 left 或 right，rotate_deg 填写"
-            "旋转角度的正数幅值（0到90度），优先一次转向 BEV 中与当前"
+            "旋转角度的正数幅值（0到90度），优先一次转向主选点图中与当前"
             "位置连通的道路方向。若正前方被墙、门框、家具等近距离封死，"
-            "且 BEV 也显示周围没有可走方向或空间不足以转身，应建议后退："
+            "且地图也显示周围没有可走方向或空间不足以转身，应建议后退："
             "action 返回 backup，backup_required 返回 true，并根据前方阻挡"
             "程度给出0.1到0.3米的后退距离 backup_distance_m；机器人后方"
             "净空会由雷达再次限制。"
@@ -4386,7 +6183,13 @@ class VlmPixelShadow(Node):
         started = time.monotonic()
         decision = query_json(self.args, prompt, query_images)
         elapsed_ms = (time.monotonic() - started) * 1000.0
-        if selection_mode == "bev":
+        candidate_selection = selection_mode in (
+            "bev",
+            "panorama",
+            "fused",
+            "agent",
+        )
+        if candidate_selection:
             pre_action = str(decision.get("action", "none")).strip().lower()
             pre_walkable_value = decision.get("walkable", False)
             if isinstance(pre_walkable_value, str):
@@ -4399,21 +6202,58 @@ class VlmPixelShadow(Node):
                 pre_walkable = bool(pre_walkable_value)
             retry_reason = None
             if pre_action in ("", "none") and pre_walkable:
-                candidate_id = decision.get("candidate_id")
-                valid_ids = {int(item["id"]) for item in bev_candidates}
-                if candidate_id is not None:
+                route_source = ""
+                if selection_mode == "agent":
+                    route_source, candidate_id = (
+                        parse_agent_candidate_choice(decision)
+                    )
+                    active_candidates = (
+                        bev_candidates
+                        if route_source == "hsgm"
+                        else (
+                            panorama_candidates
+                            if route_source == "panorama"
+                            else []
+                        )
+                    )
+                    if route_source not in (
+                        "hsgm",
+                        "panorama",
+                    ):
+                        retry_reason = (
+                            "没有返回合法的 route_source"
+                        )
+                else:
+                    candidate_id = decision.get("candidate_id")
+                    active_candidates = (
+                        panorama_candidates
+                        if selection_mode == "panorama"
+                        else bev_candidates
+                    )
+                valid_ids = {
+                    int(item["id"]) for item in active_candidates
+                }
+                if retry_reason is None and candidate_id is not None:
                     try:
                         candidate_id = int(candidate_id)
                     except (TypeError, ValueError):
                         candidate_id = -1
                     if candidate_id not in valid_ids:
                         retry_reason = (
-                            "candidate_id=%s 不存在" % candidate_id
+                            "%s候选 candidate_id=%s 不存在"
+                            % (
+                                (
+                                    route_source + " "
+                                    if selection_mode == "agent"
+                                    else ""
+                                ),
+                                candidate_id,
+                            )
                         )
-                elif (
-                    not using_hsgm
-                    and
-                    "bev_x" in decision
+                elif retry_reason is None and (
+                    selection_mode == "bev"
+                    and not using_hsgm
+                    and "bev_x" in decision
                     and "bev_y" in decision
                     and bev_image is not None
                 ):
@@ -4434,20 +6274,41 @@ class VlmPixelShadow(Node):
                             )
                     except (TypeError, ValueError) as exc:
                         retry_reason = "坐标格式无效: %s" % exc
-                else:
+                elif retry_reason is None:
                     retry_reason = "没有返回 candidate_id"
             if retry_reason is not None:
                 self.get_logger().warning(
-                    "Rejecting BEV target outside green road: %s; "
-                    "requesting one correction" % retry_reason
+                    "Rejecting %s target: %s; requesting one correction"
+                    % (selection_mode, retry_reason)
                 )
+                if selection_mode == "agent":
+                    image_number = (
+                        "IMAGE 2 的 HSGM H# 或 IMAGE 3 的 P#"
+                    )
+                    selection_clause = (
+                        "必须返回 route_source=hsgm 或 panorama，"
+                        "candidate_id 只填写对应 H/P 后面的整数。"
+                    )
+                else:
+                    image_number = (
+                        "IMAGE 3 PANORAMA"
+                        if selection_mode == "panorama"
+                        else "IMAGE 2"
+                    )
+                    selection_clause = (
+                        "必须选择一个实际存在的 candidate_id。"
+                    )
                 correction_prompt = prompt + (
-                    "\n上一次返回的 BEV 选点无效：%s。请重新观察 "
-                    "IMAGE 2 中带编号的青色候选圆点，必须选择一个实际"
-                    "存在的 candidate_id，不要照抄示例编号，也不要返回"
-                    "未编号位置、黑色障碍、黄色边界或白色未知区域。"
+                    "\n上一次返回的选点无效：%s。请重新观察 "
+                    "%s 中带编号的青色候选圆点。%s不要照抄示例编号，也不要返回"
+                    "未编号位置、道路边缘、障碍物或未知区域。"
                     "如果没有编号候选点，返回旋转或后退。严格按原 JSON "
-                    "格式输出。\n" % retry_reason
+                    "格式输出。\n"
+                    % (
+                        retry_reason,
+                        image_number,
+                        selection_clause,
+                    )
                 )
                 retry_started = time.monotonic()
                 decision = query_json(
@@ -4514,6 +6375,7 @@ class VlmPixelShadow(Node):
             with self.lock:
                 self.bev_display_target = None
                 self.hsgm_display_target = None
+                self.selected_panorama_target = None
             requested = decision.get(
                 "backup_distance_m",
                 decision.get("distance_m", self.args.backup_distance),
@@ -4548,6 +6410,7 @@ class VlmPixelShadow(Node):
             with self.lock:
                 self.bev_display_target = None
                 self.hsgm_display_target = None
+                self.selected_panorama_target = None
             angle = decision.get(
                 "rotate_deg",
                 decision.get("rotation_deg", 30.0),
@@ -4582,8 +6445,219 @@ class VlmPixelShadow(Node):
                 "elapsed_ms": round(elapsed_ms, 1),
             }
 
-        if selection_mode == "bev":
-            candidate_id = decision.get("candidate_id")
+        target_mode = selection_mode
+        agent_route_source = ""
+        if selection_mode == "agent":
+            agent_route_source, agent_candidate_id = (
+                parse_agent_candidate_choice(decision)
+            )
+            if agent_route_source == "hsgm":
+                target_mode = "bev"
+            elif agent_route_source == "panorama":
+                target_mode = "panorama"
+            else:
+                raise RuntimeError(
+                    "Agent returned invalid route_source"
+                )
+
+        if target_mode in ("panorama", "fused"):
+            using_fused_selection = target_mode == "fused"
+            active_candidates = (
+                bev_candidates
+                if using_fused_selection
+                else panorama_candidates
+            )
+            candidate_id = (
+                agent_candidate_id
+                if selection_mode == "agent"
+                else decision.get("candidate_id")
+            )
+            if candidate_id is None:
+                raise RuntimeError(
+                    "%s selection requires candidate_id"
+                    % target_mode
+                )
+            try:
+                candidate_id = int(candidate_id)
+            except (TypeError, ValueError):
+                candidate_id = -1
+            selected_candidate = next(
+                (
+                    item
+                    for item in active_candidates
+                    if int(item["id"]) == candidate_id
+                ),
+                None,
+            )
+            if selected_candidate is None:
+                raise RuntimeError(
+                    "VLM selected nonexistent %s candidate_id=%s"
+                    % (target_mode, candidate_id)
+                )
+            panorama_time = selected_candidate.get(
+                "panorama_frame_stamp_ns"
+            )
+            target, debug = self.panorama_target_to_world(
+                float(selected_candidate["forward_m"]),
+                float(selected_candidate["left_m"]),
+                panorama_time,
+            )
+            target_slant_range = float(
+                np.linalg.norm(target - np.asarray(debug["robot_origin"]))
+            )
+            panorama_pixel = selected_candidate["panorama_pixel"]
+            panorama_normalized = [
+                round(float(selected_candidate["panorama_x"]), 5),
+                round(float(selected_candidate["panorama_y"]), 5),
+            ]
+            target_xyz = [
+                round(float(value), 4) for value in target
+            ]
+            target_source = (
+                "fused_local_bev_waypoint"
+                if using_fused_selection
+                else (
+                    "agent_panorama_waypoint"
+                    if selection_mode == "agent"
+                    else "panorama_rgb_waypoint"
+                )
+            )
+            selected_state = {
+                "candidate_id": candidate_id,
+                "forward_m": float(selected_candidate["forward_m"]),
+                "left_m": float(selected_candidate["left_m"]),
+                "panorama_x": panorama_normalized[0],
+                "panorama_y": panorama_normalized[1],
+                "panorama_pixel": [
+                    int(panorama_pixel[0]),
+                    int(panorama_pixel[1]),
+                ],
+                "panorama_frame_stamp_ns": panorama_time,
+                "fusion_source_stamps_ns": dict(
+                    selected_candidate.get(
+                        "fusion_source_stamps_ns",
+                    )
+                    or {}
+                ),
+                "fused_bev_pixel": list(
+                    selected_candidate.get("fused_bev_pixel")
+                    or []
+                ),
+                "target_xyz": list(target_xyz),
+                "target_source": target_source,
+            }
+            with self.lock:
+                self.bev_display_target = None
+                self.hsgm_display_target = None
+                self.selected_panorama_target = dict(selected_state)
+            wake_event = getattr(
+                self,
+                "panorama_overlay_wake_event",
+                None,
+            )
+            if wake_event is not None:
+                wake_event.set()
+            if selection_mode == "agent":
+                self.get_logger().info(
+                    "Navigation agent selected route_source=panorama "
+                    "candidate_id=%d"
+                    % candidate_id
+                )
+            return {
+                "ok": True,
+                "walkable": True,
+                "action": "none",
+                "goal_publishing": False,
+                "panorama_pixel": [
+                    int(panorama_pixel[0]),
+                    int(panorama_pixel[1]),
+                ],
+                "panorama_pixel_normalized": panorama_normalized,
+                "candidate_id": candidate_id,
+                "coordinate_space": (
+                    "fused_local_bev_selection"
+                    if using_fused_selection
+                    else (
+                        "agent_panorama_selection"
+                        if selection_mode == "agent"
+                        else "fused_local_bev_panorama_projection"
+                    )
+                ),
+                "agent_mode": selection_mode == "agent",
+                "route_source": (
+                    agent_route_source
+                    if selection_mode == "agent"
+                    else ""
+                ),
+                "selected_map_source": (
+                    "fused_local_bev"
+                    if using_fused_selection
+                    else "panorama"
+                ),
+                "fused_bev_selected": using_fused_selection,
+                "fused_bev_pixel": list(
+                    selected_candidate.get("fused_bev_pixel")
+                    or []
+                ),
+                "fused_bev_pixel_normalized": [
+                    selected_candidate.get("fused_bev_x"),
+                    selected_candidate.get("fused_bev_y"),
+                ],
+                "panorama_frame_stamp_ns": panorama_time,
+                "fusion_source_stamps_ns": dict(
+                    selected_candidate.get(
+                        "fusion_source_stamps_ns",
+                    )
+                    or {}
+                ),
+                "target_xyz": list(target_xyz),
+                "robot_origin": debug["robot_origin"],
+                "range_origin": self.args.distance_frame,
+                "target_source": target_source,
+                "target_distance_m": debug["target_distance_m"],
+                "target_slant_range_m": round(
+                    target_slant_range,
+                    3,
+                ),
+                "panorama_forward_m": selected_candidate[
+                    "forward_m"
+                ],
+                "panorama_left_m": selected_candidate["left_m"],
+                "panorama_bearing_deg": selected_candidate[
+                    "bearing_deg"
+                ],
+                "panorama_radius_m": selected_candidate["radius_m"],
+                "panorama_visual_margin_m": selected_candidate.get(
+                    "visual_margin_m",
+                    0.0,
+                ),
+                "panorama_visual_ground_support": selected_candidate.get(
+                    "visual_ground_support",
+                    selected_candidate.get(
+                        "panorama_visual_support",
+                        0.0,
+                    ),
+                ),
+                "tf_latest": debug["tf_latest"],
+                "confidence": max(
+                    0.0,
+                    min(
+                        1.0,
+                        float(decision.get("confidence", 0.0)),
+                    ),
+                ),
+                "reason": str(
+                    decision.get("reason", "")
+                )[:80],
+                "elapsed_ms": round(elapsed_ms, 1),
+            }
+
+        if target_mode == "bev":
+            candidate_id = (
+                agent_candidate_id
+                if selection_mode == "agent"
+                else decision.get("candidate_id")
+            )
             if using_hsgm:
                 if candidate_id is None:
                     raise RuntimeError(
@@ -4681,6 +6755,13 @@ class VlmPixelShadow(Node):
                         float(target[0]),
                         float(target[1]),
                     )
+                    self.selected_panorama_target = None
+                if selection_mode == "agent":
+                    self.get_logger().info(
+                        "Navigation agent selected route_source=hsgm "
+                        "candidate_id=%d"
+                        % candidate_id
+                    )
                 return {
                     "ok": True,
                     "walkable": True,
@@ -4695,6 +6776,13 @@ class VlmPixelShadow(Node):
                         round(float(selected_candidate["bev_y"]), 5),
                     ],
                     "candidate_id": candidate_id,
+                    "agent_mode": selection_mode == "agent",
+                    "route_source": (
+                        agent_route_source
+                        if selection_mode == "agent"
+                        else ""
+                    ),
+                    "selected_map_source": "hsgm",
                     "coordinate_space": "hsgm_global_world_aligned",
                     "target_xyz": [
                         round(float(value), 4) for value in target
@@ -5032,6 +7120,89 @@ class VlmPixelShadow(Node):
             "bev_forward_m": round(forward, 3),
             "bev_left_m": round(left, 3),
             "tf_latest": tf_latest,
+            "robot_origin": [
+                round(float(value), 4) for value in origin
+            ],
+            "target_distance_m": round(horizontal_range, 3),
+        }
+
+    def panorama_target_to_world(
+        self,
+        forward_m,
+        left_m,
+        panorama_header,
+    ):
+        """Lift an RGB-derived panoramic ground point into the world frame."""
+        forward = float(forward_m)
+        left = float(left_m)
+        if not (
+            math.isfinite(forward)
+            and math.isfinite(left)
+        ):
+            raise RuntimeError(
+                "panorama candidate has invalid local coordinates"
+            )
+        if panorama_header is None:
+            query_time = Time()
+        elif hasattr(panorama_header, "stamp"):
+            query_time = Time.from_msg(panorama_header.stamp)
+        else:
+            query_time = Time(
+                nanoseconds=int(panorama_header)
+            )
+        transform, tf_latest = self.lookup_transform(
+            self.args.distance_frame,
+            query_time,
+        )
+        rotation = quaternion_matrix(transform.transform.rotation)
+        origin = np.array(
+            [
+                transform.transform.translation.x,
+                transform.transform.translation.y,
+                transform.transform.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        world_target = (
+            origin
+            + rotation
+            @ np.array([forward, left, 0.0], dtype=np.float64)
+        )
+        ground_source = "ground_plane"
+        try:
+            normal, offset, _ = self.ground_plane()
+            if abs(float(normal[2])) > 1e-4:
+                world_target[2] = -(
+                    offset
+                    + normal[0] * world_target[0]
+                    + normal[1] * world_target[1]
+                ) / normal[2]
+            else:
+                world_target[2] = origin[2]
+                ground_source = "robot_origin"
+        except Exception:
+            world_target[2] = origin[2]
+            ground_source = "robot_origin"
+
+        horizontal_range = math.hypot(forward, left)
+        if horizontal_range < max(
+            self.args.min_target_range,
+            0.2,
+        ):
+            raise RuntimeError(
+                "selected panorama point is too close: %.3f m"
+                % horizontal_range
+            )
+        if horizontal_range > self.args.max_target_distance:
+            raise RuntimeError(
+                "selected panorama point is too far: %.3f m > %.3f m"
+                % (horizontal_range, self.args.max_target_distance)
+            )
+        return world_target, {
+            "panorama_forward_m": round(forward, 3),
+            "panorama_left_m": round(left, 3),
+            "tf_latest": tf_latest,
+            "ground_source": ground_source,
             "robot_origin": [
                 round(float(value), 4) for value in origin
             ],
@@ -5553,7 +7724,25 @@ class VlmPixelShadow(Node):
         else:
             distance = float(result.get("target_distance_m", 0.0))
             message = "WAYPOINT OUT OF VIEW  %.2f m" % distance
-            if result.get("bev_pixel_normalized"):
+            if result.get("target_source") == "fused_local_bev_waypoint":
+                message = (
+                    "VLM: FUSED LOCAL BEV #%s -> PANORAMA "
+                    "%.2f m - APPROVE"
+                    % (
+                        result.get("candidate_id", "?"),
+                        distance,
+                    )
+                )
+            elif result.get("target_source") in (
+                "panorama_waypoint",
+                "panorama_rgb_waypoint",
+                "agent_panorama_waypoint",
+            ):
+                message = (
+                    "VLM: PANORAMA WAYPOINT %.2f m - APPROVE"
+                    % distance
+                )
+            elif result.get("bev_pixel_normalized"):
                 message = "VLM: BEV WAYPOINT %.2f m - APPROVE" % distance
             elif result.get("pixel") is None:
                 message = "WAYPOINT BEHIND CAMERA  %.2f m" % distance
@@ -6002,6 +8191,133 @@ def main():
         help="maximum panorama image width sent to the VLM",
     )
     parser.add_argument(
+        "--panorama-candidate-overlay-topic",
+        default="/go2/panorama/vlm_candidate_overlay",
+        help="live annotated panorama topic for RViz",
+    )
+    parser.add_argument(
+        "--fused-local-bev-topic",
+        default="/vlm_pixel_shadow/fused_local_bev",
+        help="current-frame panorama+LiDAR+local-BEV fused map topic",
+    )
+    parser.add_argument(
+        "--fused-local-bev-size",
+        type=int,
+        default=320,
+        help="square output size of the fused local BEV",
+    )
+    parser.add_argument(
+        "--fused-source-max-age",
+        type=float,
+        default=0.85,
+        help=(
+            "maximum age for panorama, local BEV, LiDAR and localization "
+            "sources to participate in the current fusion"
+        ),
+    )
+    parser.add_argument(
+        "--fused-cloud-coordinate-frame",
+        choices=("world", "body"),
+        default="body",
+        help=(
+            "coordinate frame of /LIO/clouds_lidar point values; FAST-LIO "
+            "cloud_registered_body and the deployed bridge use body"
+        ),
+    )
+    parser.add_argument(
+        "--fused-candidate-clearance-m",
+        type=float,
+        default=0.24,
+        help="required clearance for a fused-BEV reachable candidate",
+    )
+    parser.add_argument(
+        "--fused-candidate-hold-seconds",
+        type=float,
+        default=3.0,
+        help=(
+            "maximum stationary hold time for a direction candidate while "
+            "current obstacle checks remain clear"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-candidate-overlay-width",
+        type=int,
+        default=960,
+        help="width of the live panorama candidate overlay",
+    )
+    parser.add_argument(
+        "--panorama-candidate-overlay-interval",
+        type=float,
+        default=0.15,
+        help="maximum seconds between live overlay cache checks",
+    )
+    parser.add_argument(
+        "--panorama-candidate-min-range-m",
+        type=float,
+        default=1.2,
+        help="nearest valid panorama road candidate range",
+    )
+    parser.add_argument(
+        "--panorama-candidate-max-range-m",
+        type=float,
+        default=4.5,
+        help="farthest valid panorama road candidate range",
+    )
+    parser.add_argument(
+        "--panorama-max-candidates",
+        type=int,
+        default=12,
+        help="maximum number of aggregated fused-BEV candidates",
+    )
+    parser.add_argument(
+        "--panorama-candidate-clearance-m",
+        type=float,
+        default=0.35,
+        help=(
+            "visual ground-depth margin kept before an observed obstacle "
+            "when placing an RGB panorama candidate"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-candidate-min-region-deg",
+        type=float,
+        default=8.0,
+        help="minimum angular width of a fused reachable region",
+    )
+    parser.add_argument(
+        "--panorama-candidate-max-region-deg",
+        type=float,
+        default=60.0,
+        help=(
+            "maximum width represented by one candidate before a broad "
+            "open region is split"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-candidate-min-spacing-m",
+        type=float,
+        default=0.8,
+        help="minimum horizontal spacing between RGB panorama candidates",
+    )
+    parser.add_argument(
+        "--panorama-camera-height-m",
+        type=float,
+        default=0.45,
+        help="panorama camera height above the ground plane",
+    )
+    parser.add_argument(
+        "--panorama-horizon-fraction",
+        type=float,
+        default=0.60,
+        help="vertical image fraction corresponding to the horizon",
+    )
+    parser.add_argument(
+        "--panorama-forward-offset-deg",
+        type=float,
+        default=0.0,
+        help="panorama image-center bearing offset from robot forward",
+    )
+    parser.add_argument(
         "--bev-range-m",
         type=float,
         default=9.0,
@@ -6139,6 +8455,34 @@ def main():
         or args.bev_image_width <= 0
         or args.panorama_max_age <= 0.0
         or args.panorama_vlm_image_width <= 0
+        or args.panorama_candidate_overlay_width <= 0
+        or args.panorama_candidate_overlay_interval <= 0.0
+        or args.fused_local_bev_size < 64
+        or args.fused_source_max_age <= 0.0
+        or args.fused_candidate_clearance_m < 0.0
+        or args.fused_candidate_hold_seconds < 0.0
+        or args.panorama_candidate_min_range_m <= 0.0
+        or (
+            args.panorama_candidate_max_range_m
+            <= args.panorama_candidate_min_range_m
+        )
+        or (
+            args.panorama_candidate_max_range_m
+            > args.max_target_distance
+        )
+        or args.panorama_max_candidates < 4
+        or args.panorama_max_candidates > 48
+        or args.panorama_candidate_clearance_m <= 0.0
+        or args.panorama_candidate_min_region_deg <= 0.0
+        or (
+            args.panorama_candidate_max_region_deg
+            < args.panorama_candidate_min_region_deg
+        )
+        or args.panorama_candidate_max_region_deg > 180.0
+        or args.panorama_candidate_min_spacing_m < 0.0
+        or args.panorama_camera_height_m <= 0.0
+        or not 0.1 <= args.panorama_horizon_fraction <= 0.9
+        or abs(args.panorama_forward_offset_deg) > 180.0
         or args.bev_range_m <= 0.1
         or args.hsgm_output_size < 512
         or args.hsgm_vlm_image_width <= 0

@@ -97,11 +97,14 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   selection_mode_combo_ = new QComboBox(this);
   selection_mode_combo_->addItem("前视相机", "front");
   selection_mode_combo_->addItem("BEV 俯视图", "bev");
-  selection_mode_combo_->setCurrentIndex(1);
-  selection_mode_combo_->setMaximumWidth(116);
+  selection_mode_combo_->addItem("全景相机", "panorama");
+  selection_mode_combo_->addItem("融合局部 BEV", "fused");
+  selection_mode_combo_->addItem("自主决策（HSGM/全景）", "agent");
+  selection_mode_combo_->setCurrentIndex(4);
+  selection_mode_combo_->setMaximumWidth(188);
   instruction_input_ = new QLineEdit(this);
   instruction_input_->setPlaceholderText(
-    "例如：沿走廊向前，到右侧房间门口停下");
+    "例如：沿走廊向前，到有编号椅子的房间门口停下");
   instruction_input_->setMaxLength(200);
   instruction_row->addWidget(mode_label);
   instruction_row->addWidget(selection_mode_combo_);
@@ -1088,10 +1091,19 @@ void VlmApprovalPanel::selectionModeChanged(int index)
   Json::StreamWriterBuilder builder;
   builder["indentation"] = "";
   publishCommand(Json::writeString(builder, payload));
-  status_label_->setText(
-    mode == "bev"
-    ? "选点方式已切换为 BEV 俯视图。"
-    : "选点方式已切换为前视相机。");
+  if (mode == "bev") {
+    status_label_->setText("选点方式已切换为 BEV 俯视图。");
+  } else if (mode == "panorama") {
+    status_label_->setText("选点方式已切换为全景相机。");
+  } else if (mode == "fused") {
+    status_label_->setText(
+      "选点方式已切换为融合局部 BEV；VLM 选中的编号会同步投影到全景相机。");
+  } else if (mode == "agent") {
+    status_label_->setText(
+      "已切换为自主导航 Agent：每轮由 VLM 自行选择 HSGM 全局候选或全景候选。");
+  } else {
+    status_label_->setText("选点方式已切换为前视相机。");
+  }
 }
 
 void VlmApprovalPanel::startCruise()
@@ -1982,6 +1994,21 @@ void VlmApprovalPanel::refreshStatus()
               << std::abs(angle) << "°\n";
     } else {
       display << "等待审批，狗保持停止。\n";
+    }
+    const std::string selected_source =
+      root.get("selected_map_source", "").asString();
+    if (selected_source == "hsgm") {
+      display << "选点来源: HSGM 全局 BEV";
+      if (root.isMember("candidate_id")) {
+        display << " #" << root["candidate_id"].asInt();
+      }
+      display << "\n";
+    } else if (selected_source == "panorama") {
+      display << "选点来源: 当前全景候选";
+      if (root.isMember("candidate_id")) {
+        display << " #" << root["candidate_id"].asInt();
+      }
+      display << "\n";
     }
     if (root.isMember("pixel") && root["pixel"].isArray()) {
       display << "像素: [";
