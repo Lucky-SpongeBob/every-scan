@@ -33,6 +33,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     annotate_hsgm_candidate_prefixes,
     annotate_panorama_for_vlm,
     parse_agent_candidate_choice,
+    parse_instruction_decomposition,
 )
 
 
@@ -922,3 +923,68 @@ def test_panorama_rgb_candidate_restores_world_goal_from_pose():
     assert debug["target_distance_m"] == 2.236
     assert debug["panorama_forward_m"] == 2.0
     assert debug["panorama_left_m"] == 1.0
+
+
+def test_single_target_instruction_skips_decomposition():
+    result = parse_instruction_decomposition(
+        {
+            "decompose": False,
+            "reason": "单一目标，不需要拆分",
+            "subtasks": [],
+        }
+    )
+
+    assert result["decompose"] is False
+    assert result["subtasks"] == []
+    assert result["reason"] == "单一目标，不需要拆分"
+
+
+def test_multi_stage_instruction_is_decomposed_and_normalized():
+    result = parse_instruction_decomposition(
+        {
+            "decompose": True,
+            "reason": "包含门口和走廊两个阶段",
+            "subtasks": [
+                {
+                    "task": "先走到白色大门",
+                    "success": "大门进入近景且已停稳",
+                },
+                {
+                    "task": "穿过门口后进入右侧走廊",
+                    "success": "机器人位于右侧走廊内",
+                },
+            ],
+        }
+    )
+
+    assert result["decompose"] is True
+    assert [item["id"] for item in result["subtasks"]] == [1, 2]
+    assert result["subtasks"][1]["task"] == "穿过门口后进入右侧走廊"
+
+
+def test_decomposition_safely_falls_back_to_direct_execution():
+    explicit_no = parse_instruction_decomposition(
+        {
+            "decompose": "false",
+            "subtasks": [
+                {"task": "不应被使用的拆分一"},
+                {"task": "不应被使用的拆分二"},
+            ],
+        }
+    )
+    only_one = parse_instruction_decomposition(
+        {
+            "decompose": True,
+            "subtasks": [
+                {
+                    "task": "找到白色的大门",
+                    "success": "已到达大门附近",
+                }
+            ],
+        }
+    )
+
+    assert explicit_no["decompose"] is False
+    assert explicit_no["subtasks"] == []
+    assert only_one["decompose"] is False
+    assert only_one["subtasks"] == []

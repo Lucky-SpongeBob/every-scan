@@ -226,9 +226,16 @@ validated `P#` candidates. The VLM chooses between the two candidate sets
 without a fixed source priority and returns
 `{"route_source":"hsgm"|"panorama","candidate_id":N}`. The node validates that
 the selected ID exists in that exact candidate set before converting it to a
-world goal. Entering a natural-language instruction and clicking
-`开始指令导航` uses this Agent loop for each bounded step, then verifies the
-subtask after the robot stops. Manual VLM selection still waits for the RViz
+world goal. Before starting navigation, the VLM first decides whether an
+instruction benefits from decomposition. One-target or single-goal commands
+such as `找到白色的大门` remain intact and enter the direct Agent loop: every
+step uses the complete instruction plus the current HSGM and panorama evidence
+to choose the next move, and VLM can finish the mission directly when the
+target is reached. Instructions with two or more explicit stages are
+decomposed into a small ordered task list, and each subtask is verified after
+the robot stops. Invalid or single-item decompositions fall back to direct
+execution instead of blocking navigation. Clicking `开始指令导航` uses the
+corresponding Agent loop; manual VLM selection still waits for the RViz
 approval button, and every final goal continues through SCAN-Planner.
 
 The fusion combines complementary evidence conservatively:

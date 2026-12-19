@@ -1056,7 +1056,7 @@ void VlmApprovalPanel::decomposeInstruction()
 {
   const QString instruction = instruction_input_->text().trimmed();
   if (instruction.isEmpty()) {
-    status_label_->setText("请先输入需要分解的自然语言导航指令。");
+    status_label_->setText("请先输入需要分析的自然语言导航指令。");
     return;
   }
 
@@ -1070,9 +1070,9 @@ void VlmApprovalPanel::decomposeInstruction()
   instruction_display_ = instruction.toStdString();
   instruction_status_label_->setText(
     QString("当前指令：") + instruction);
-  subtask_output_->setPlainText("正在让 VLM 分解指令，请稍候…");
+  subtask_output_->setPlainText("正在判断指令是否需要分解，请稍候…");
   status_label_->setText(
-    "正在分解指令。本阶段只输出子任务，不会启动机械狗。");
+    "正在判断指令是否需要分解；本阶段不会启动机械狗。");
   instruction_decompose_button_->setEnabled(false);
 }
 
@@ -1540,7 +1540,7 @@ void VlmApprovalPanel::startInstructionNavigation()
   instruction_status_label_->setText(
     QString("当前指令：") + instruction);
   status_label_->setText(
-    "已提交指令导航，VLM 将结合前视相机和 BEV 逐步规划中间点。");
+    "已提交指令导航，VLM 将先判断是否需要分解，再结合当前画面逐步规划。");
   instruction_input_->setEnabled(false);
   instruction_start_button_->setEnabled(false);
   instruction_stop_button_->setEnabled(true);
@@ -1792,20 +1792,37 @@ void VlmApprovalPanel::refreshInstructionTasks()
   }
   instruction_decompose_button_->setEnabled(!busy);
   if (busy) {
-    subtask_output_->setPlainText("正在让 VLM 分解指令，请稍候…");
+    subtask_output_->setPlainText("正在判断指令是否需要分解，请稍候…");
     return;
   }
   if (!root.get("ok", false).asBool()) {
     subtask_output_->setPlainText(
-      QString("分解失败：")
+      QString("指令分析失败：")
       + QString::fromStdString(
         root.get("error", "unknown error").asString()));
     return;
   }
 
   const Json::Value tasks = root["subtasks"];
-  if (!tasks.isArray() || tasks.empty()) {
-    subtask_output_->setPlainText("VLM 未返回子任务。");
+  const bool decomposed = root.isMember("decompose")
+    ? root["decompose"].asBool()
+    : (tasks.isArray() && tasks.size() >= 2);
+  if (!decomposed) {
+    const std::string reason = root.get(
+      "reason",
+      "单一目标，不需要拆分").asString();
+    subtask_output_->setPlainText(
+      QString("该指令无需拆分为子任务。\n"
+              "处理方式：直接按完整指令进入 VLM 自主导航。\n"
+              "原因：")
+      + QString::fromStdString(reason));
+    status_label_->setText(
+      "指令无需分解；开始导航时将直接由 VLM 根据当前画面决策。");
+    return;
+  }
+  if (!tasks.isArray() || tasks.size() < 2) {
+    subtask_output_->setPlainText(
+      "VLM 未形成两个以上有效子任务，将改按完整指令直接执行。");
     return;
   }
   QStringList lines;

@@ -680,6 +680,118 @@ def parse_agent_candidate_choice(decision):
     return source, candidate_id
 
 
+def parse_instruction_decomposition(decision):
+    """Normalize whether an instruction benefits from task decomposition."""
+    if not isinstance(decision, dict):
+        return {
+            "decompose": False,
+            "subtasks": [],
+            "reason": "分解结果格式无效，改按完整指令直接执行",
+        }
+
+    flag_value = None
+    for key in (
+        "decompose",
+        "needs_decomposition",
+        "should_decompose",
+        "requires_decomposition",
+    ):
+        if key in decision:
+            flag_value = decision[key]
+            break
+    decompose_requested = None
+    if isinstance(flag_value, bool):
+        decompose_requested = flag_value
+    elif isinstance(flag_value, (int, float)) and math.isfinite(
+        float(flag_value)
+    ):
+        decompose_requested = bool(flag_value)
+    elif flag_value is not None:
+        normalized = str(flag_value).strip().lower()
+        if normalized in {
+            "true",
+            "yes",
+            "1",
+            "需要",
+            "是",
+        }:
+            decompose_requested = True
+        elif normalized in {
+            "false",
+            "no",
+            "0",
+            "不需要",
+            "否",
+        }:
+            decompose_requested = False
+
+    raw_tasks = decision.get(
+        "subtasks",
+        decision.get("tasks", []),
+    )
+    tasks = []
+    if isinstance(raw_tasks, list):
+        for item in raw_tasks[:8]:
+            if isinstance(item, dict):
+                task = str(
+                    item.get(
+                        "task",
+                        item.get("description", ""),
+                    )
+                ).strip()
+                success = str(
+                    item.get(
+                        "success",
+                        item.get("completion", ""),
+                    )
+                ).strip()
+            else:
+                task = str(item).strip()
+                success = ""
+            if not task:
+                continue
+            tasks.append(
+                {
+                    "id": len(tasks) + 1,
+                    "task": task[:160],
+                    "success": success[:120],
+                }
+            )
+
+    reason = str(
+        decision.get(
+            "reason",
+            decision.get("decomposition_reason", ""),
+        )
+    ).strip()[:120]
+    if decompose_requested is False:
+        return {
+            "decompose": False,
+            "subtasks": [],
+            "reason": reason or "单一目标，不需要拆分",
+        }
+    if decompose_requested is True and len(tasks) < 2:
+        return {
+            "decompose": False,
+            "subtasks": [],
+            "reason": (
+                reason
+                or "未形成两个以上明确阶段，改按完整指令直接执行"
+            ),
+        }
+    if len(tasks) >= 2:
+        return {
+            "decompose": True,
+            "subtasks": tasks,
+            "reason": reason or "包含多个可独立完成和验证的阶段",
+        }
+    return {
+        "decompose": False,
+        "subtasks": [],
+        "reason": reason or "单一目标，不需要拆分",
+    }
+
+
 def annotate_bev_for_vlm(image):
     annotated = image.copy()
     height, width = annotated.shape[:2]
@@ -1017,6 +1129,9 @@ class VlmPixelShadow(Node):
         self.mission_completed = False
         self.instruction_tasks = []
         self.instruction_tasks_instruction = ""
+        self.instruction_decomposition_required = None
+        self.instruction_decomposition_reason = ""
+        self.instruction_decomposition_instruction = ""
         self.decomposition_busy = False
         self.subtask_index = -1
         self.subtask_start_pose = None
@@ -3907,7 +4022,8 @@ class VlmPixelShadow(Node):
                     % len(subtasks)
                     if subtasks
                     else (
-                        "指令导航已启动，等待机械狗停稳"
+                        "无需拆分子任务，"
+                        "将直接按完整指令导航，等待机械狗停稳"
                         if instruction
                         else "自动执行已启动，等待机械狗停稳"
                     )
@@ -4576,6 +4692,9 @@ class VlmPixelShadow(Node):
                 self.busy = True
                 self.instruction_tasks = []
                 self.instruction_tasks_instruction = instruction
+                self.instruction_decomposition_required = None
+                self.instruction_decomposition_reason = ""
+                self.instruction_decomposition_instruction = instruction
         if error is not None:
             self.publish_instruction_tasks(
                 {
@@ -4598,7 +4717,8 @@ class VlmPixelShadow(Node):
             }
         )
         self.get_logger().info(
-            "Decomposing navigation instruction: %s" % instruction
+            "Judging whether navigation instruction needs decomposition: %s"
+            % instruction
         )
         threading.Thread(
             target=self.instruction_decomposition_worker,
@@ -4613,22 +4733,42 @@ class VlmPixelShadow(Node):
         then_start_navigation,
     ):
         try:
-            tasks, elapsed_ms = self.decompose_instruction(instruction)
+            decomposition = self.decompose_instruction(instruction)
+            decomposed = bool(decomposition.get("decompose"))
+            tasks = (
+                list(decomposition.get("subtasks") or [])
+                if decomposed
+                else []
+            )
+            elapsed_ms = decomposition.get("elapsed_ms", 0.0)
+            reason = str(decomposition.get("reason", "")).strip()
             with self.lock:
                 self.instruction_tasks = tasks
                 self.instruction_tasks_instruction = instruction
+                self.instruction_decomposition_required = decomposed
+                self.instruction_decomposition_reason = reason
+                self.instruction_decomposition_instruction = instruction
             self.publish_instruction_tasks(
                 {
                     "ok": True,
                     "busy": False,
+                    "decompose": decomposed,
                     "instruction": instruction,
                     "subtasks": tasks,
                     "elapsed_ms": elapsed_ms,
+                    "reason": reason,
                 }
             )
-            self.get_logger().info(
-                "Instruction decomposed into %d subtasks" % len(tasks)
-            )
+            if decomposed:
+                self.get_logger().info(
+                    "Instruction decomposed into %d subtasks"
+                    % len(tasks)
+                )
+            else:
+                self.get_logger().info(
+                    "Instruction needs no decomposition; the Agent will "
+                    "use the complete instruction directly"
+                )
             if then_start_navigation:
                 self.start_auto_mode(
                     instruction=instruction,
@@ -4777,15 +4917,23 @@ class VlmPixelShadow(Node):
             "下面按顺序附上图像：CURRENT_FRONT 是机械狗当前前置相机画面，"
             "%s\n"
             "用户的长指令是：%s\n"
-            "请只做任务分解，不要选择运动目标，不要执行导航。"
-            "结合当前前视画面和 BEV 道路结构，把用户指令分解为按执行顺序"
-            "排列的最少必要子任务，通常为2到6个；简单指令可以只有一个。"
-            "每个子任务都应当是一个短距离、可执行的导航动作或明确的中间"
-            "目标，例如“沿当前通道前进到前方门口附近”。"
+            "请先判断这条指令是否真的需要分解成多个阶段；本阶段不要"
+            "选择运动目标，也不要执行导航。\n"
+            "以下情况不要分解：查找、前往或靠近一个具体目标等单一目标，"
+            "例如“找到白色的大门”“靠近饮水机”“走到有编号的椅子旁边”。"
+            "这类指令应直接由 Agent 根据每一轮的当前画面决定下一步怎么走，"
+            "不要为了凑子任务而拆开。\n"
+            "只有指令明确包含两个以上不同阶段、目标或空间顺序时才分解，"
+            "例如“先去某处，再转弯进入另一区域”“经过门口后继续到走廊"
+            "尽头”。分解后保留最少必要步骤，通常为2到6个，每个步骤都必须"
+            "是短距离可执行动作或明确中间目标，并给出可观察的完成条件。"
             "必须保持原指令的空间关系、转向关系和最终目的，不得增加用户"
-            "没有要求的新目的地。每个子任务都要给出可观察的完成条件。"
-            "严格只输出JSON："
-            '{"subtasks":[{"id":1,"task":"子任务描述",'
+            "没有要求的新目的地。\n"
+            "严格只输出JSON。无需分解时："
+            '{"decompose":false,"reason":"单一目标，不需要拆分",'
+            '"subtasks":[]}。需要分解时：'
+            '{"decompose":true,"reason":"包含多个可验证阶段",'
+            '"subtasks":[{"id":1,"task":"子任务描述",'
             '"success":"完成条件"}]}'
             % (bev_scene_text, instruction[:240])
         ) + semantic_block
@@ -4797,42 +4945,9 @@ class VlmPixelShadow(Node):
             max_tokens=640,
         )
         elapsed_ms = (time.monotonic() - started) * 1000.0
-        raw_tasks = decision.get(
-            "subtasks",
-            decision.get("tasks", []),
-        )
-        if not isinstance(raw_tasks, list):
-            raise RuntimeError("VLM task decomposition did not return a list")
-        tasks = []
-        for item in raw_tasks[:8]:
-            if isinstance(item, dict):
-                task = str(
-                    item.get(
-                        "task",
-                        item.get("description", ""),
-                    )
-                ).strip()
-                success = str(
-                    item.get(
-                        "success",
-                        item.get("completion", ""),
-                    )
-                ).strip()
-            else:
-                task = str(item).strip()
-                success = ""
-            if not task:
-                continue
-            tasks.append(
-                {
-                    "id": len(tasks) + 1,
-                    "task": task[:160],
-                    "success": success[:120],
-                }
-            )
-        if not tasks:
-            raise RuntimeError("VLM returned no subtasks")
-        return tasks, round(elapsed_ms, 1)
+        result = parse_instruction_decomposition(decision)
+        result["elapsed_ms"] = round(elapsed_ms, 1)
+        return result
 
     def maybe_query(self):
         with self.lock:
@@ -5196,12 +5311,21 @@ class VlmPixelShadow(Node):
                 )
                 return
             with self.lock:
+                decomposition_known = (
+                    self.instruction_decomposition_instruction
+                    == instruction
+                    and self.instruction_decomposition_required
+                    is not None
+                )
                 cached_tasks = (
                     [dict(task) for task in self.instruction_tasks]
-                    if self.instruction_tasks_instruction == instruction
+                    if (
+                        decomposition_known
+                        and self.instruction_decomposition_required
+                    )
                     else []
                 )
-            if cached_tasks:
+            if decomposition_known:
                 self.start_auto_mode(
                     instruction=instruction,
                     subtasks=cached_tasks,
@@ -5843,11 +5967,15 @@ class VlmPixelShadow(Node):
             instruction_block = (
                 "用户自然语言导航指令：%s\n"
                 "自指令开始已移动 %.2f 米，净旋转 %+.1f 度。\n"
-                "这是一个分步导航任务：每一步只选择一个朝指令目标推进的"
-                "短程中间点，持续朝正确区域、方向或物体前进，不要偏离指令。"
-                "只有当 CURRENT_FRONT 和 BEV 明确表明已经到达指令目标，"
-                "或指令要求立即停止时，才返回 mission_complete=true、"
-                "action=stop。仅仅暂时看不到候选点不算完成，此时应旋转或后退。\n"
+                "这条指令没有拆分为固定子任务，由你结合本轮的当前前置"
+                "画面、全景和 HSGM 地图，自行判断下一步该朝哪里走。每轮"
+                "只选择一个朝完整指令目标推进的短程中间点，持续朝正确"
+                "区域、方向或物体前进，不要偏离指令，也不要自行增加用户"
+                "没有要求的目的地。只有当 CURRENT_FRONT、全景或 HSGM 明确"
+                "表明已经到达目标且距离足以安全停靠，或指令要求立即停止"
+                "时，才返回 mission_complete=true、action=stop。仅仅暂时"
+                "看不到目标或候选点不算完成，此时应旋转、后退或选择其他"
+                "安全候选继续接近。\n"
                 % (
                     navigation_instruction[:240],
                     mission_distance,
