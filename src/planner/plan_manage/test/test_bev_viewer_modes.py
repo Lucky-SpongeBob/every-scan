@@ -38,13 +38,27 @@ def test_m_toggles_between_fused_local_and_hsgm_global():
     view.close()
 
 
-def test_number_keys_keep_legacy_bev_modes_available():
+def test_only_fused_hsgm_and_geometric_global_modes_remain():
     app = _application()
     view = BevView()
     view.show()
     app.processEvents()
 
+    assert view.modes == (
+        "fused_local",
+        "hsgm",
+        "global_geometry",
+    )
+    assert "global" not in view.modes
+    assert "local" not in view.modes
+
     QTest.keyClick(view, Qt.Key_3)
+    assert view.view_mode == "global_geometry"
+
+    QTest.keyClick(view, Qt.Key_4)
+    assert view.view_mode == "global_geometry"
+
+    QTest.keyClick(view, Qt.Key_5)
     assert view.view_mode == "global_geometry"
 
     QTest.keyClick(view, Qt.Key_1)

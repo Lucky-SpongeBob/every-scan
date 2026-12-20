@@ -118,20 +118,36 @@ compressed once per frame and limited to 1 Hz because a raw frame is about
 use global `--compress` only on a severely bandwidth-limited link.
 `start_scan_stack.sh` starts and stops both ends automatically.
 
+Campus access uses the root-owned NetworkManager profile `go2-uplink` on
+`wlan1` with persistent autoconnect enabled. `configure_go2_campus.sh`
+installs the Go2 portal timer; the optional account saved by
+`run_project.sh --configure-campus` remains in a mode-`0600` file on Go2.
+Every project launch calls `ensure_go2_campus_login.sh`. It first verifies the
+uplink and attempts the saved automatic login. If the portal is still
+unauthenticated, it opens a temporary loopback-only SSH SOCKS5 tunnel to Go2
+and launches the real campus login page in an isolated Firefox/Chrome profile
+(Firefox uses remote DNS through SOCKS5 and disables direct fallback). This
+keeps the workstation system proxy unchanged and makes the login request come
+from Go2's `wlan1`. The launcher polls Go2's real portal state and continues
+automatically after login. `SCAN_CAMPUS_LOGIN_TIMEOUT` defaults to `900 s`;
+set `SCAN_CAMPUS_ENSURE=0` only when deliberately starting without campus
+access.
+
 The Go2 native `/gnss` string is forwarded over the same TCP bridge.
 `gps_status_node.py` accepts JSON, NMEA GGA/RMC/GLL, or standard
 `sensor_msgs/msg/NavSatFix` input and publishes `/go2/gps/fix` plus
 `/go2/gps/status`. The RViz panel shows live latitude, longitude, altitude,
 satellite count, update age, and accumulated displacement.
-When satellite fixes are unavailable, `maps/indoor_anchor.env` can define
-`SCAN_ANCHOR_LAT`, `SCAN_ANCHOR_LON`, `SCAN_ANCHOR_X`, `SCAN_ANCHOR_Y`, and
-`SCAN_ANCHOR_MAP_YAW_DEG`. `SCAN_ANCHOR_ACCURACY_M` records the anchor's
-absolute uncertainty. The node then converts LiDAR odometry from that desktop
-anchor into estimated indoor latitude/longitude and shows the distance from the
-fixed anchor. Moving the desktop later does not change this saved anchor.
-Override the file path with `SCAN_INDOOR_ANCHOR_FILE`.
+Only real GNSS/NavSatFix input is accepted. The former anchor-based indoor
+coordinate extrapolation, its odometry subscription, configuration file and
+RViz indicator have been removed. When no valid satellite fix is available,
+the panel reports the real GNSS waiting/timeout state and does not display
+invented latitude/longitude coordinates.
 
-The local and global BEV maps use Cartographer-style log-odds occupancy grids.
+The backend local and global occupancy maps use Cartographer-style log-odds
+occupancy grids. They are no longer displayed as standalone `Local BEV` or
+`Global BEV` views; they remain internal evidence required by the fused local
+BEV and HSGM Global BEV, so removing the old views does not disrupt either map.
 Each fused LiDAR scan supplies hit updates for elevated obstacles and miss
 updates along free-space rays plus observed ground returns. Probabilities are
 clamped, allowing later free rays to clear temporary obstacles. The local BEV
@@ -146,8 +162,8 @@ ROS-free mapping logic and `test_cartographer_bev_map.py` covers ray insertion,
 overlap preservation, completed-submap history, confidence-gated updates and
 stale-obstacle clearing.
 
-The global BEV viewer supports two-stage target navigation. Clicking a green
-road cell publishes `/bev_map/clicked_goal`; the panel then offers
+The HSGM/Geometric global viewer supports two-stage target navigation.
+Clicking a walkable cell publishes `/bev_map/clicked_goal`; the panel then offers
 `BEV 全局规划`. That runs A* over the current global BEV road mask, publishes
 `/bev_map/global_plan`, and draws a blue route in the BEV image. RViz also
 shows it through the `BEV Global Plan` display. Only the subsequent
@@ -172,10 +188,16 @@ the robot pose. `person` instances are excluded from this HSGM Global BEV
 layer, its candidate clearance, and its metadata; other semantic objects remain
 visible. The VLM uses this view as its primary BEV input when available.
 `/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
-matching **Geometric Global BEV** without semantic labels, relying directly on
-the global BEV node rather than the VLM node. The BEV Viewer opens in
-Geometric Global BEV mode by default; press `M` to cycle through Geometric Global
-BEV, HSGM, legacy global, and local views.
+matching **Geometric Global BEV** without semantic labels. It is rendered by
+the VLM node from the current global occupancy and projects only the current
+fused-local BEV candidates into world coordinates. Candidate IDs are preserved,
+off-map points are omitted, and Geometric Global BEV no longer auto-samples its
+own candidate set while H candidates remain specific to HSGM Global BEV.
+The BEV Viewer opens in
+Fused Local BEV mode; press `M` to switch between Fused Local BEV and HSGM
+Global BEV, and use number keys `1`–`3` for Fused Local BEV, HSGM Global BEV,
+and Geometric Global BEV. The old standalone `Global BEV` and `Local BEV`
+modes, subscriptions, and redundant Local-BEV display topic have been removed.
 
 The workstation pulls the Go2 front camera directly from
 `http://192.168.77.18:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
@@ -200,7 +222,7 @@ compressed frame and decodes it on demand. Timing metadata is published on
 When the panorama is no more than three seconds
 older than the current front-camera frame, the VLM can use it as either
 surrounding context or the active waypoint-selection view. The RViz
-`选点方式` selector supports `前视相机`, `BEV 俯视图`, `全景相机`,
+`选点方式` selector supports `前视相机`, `HSGM 全局 BEV`, `全景相机`,
 `融合局部 BEV`, and the default `自主决策（HSGM/全景）` Agent mode.
 In panorama mode, the VLM node builds a new, stateless local BEV from the
 current panorama RGB, current dual-LiDAR cloud, and current local BEV image.
@@ -208,8 +230,9 @@ No previous fused map or candidate is reused. The map is available on
 `/vlm_pixel_shadow/fused_local_bev`. The standalone `bev_viewer.py` window
 displays it in one image canvas together with `/bev_map/hsgm_image`: it starts
 with the fused local BEV, `M` switches to HSGM Global BEV, and another `M`
-switches back. Number keys `1`–`5` retain access to the earlier fused, HSGM,
-geometric global, global, and local BEV views. The calibrated equirectangular
+switches back. Number keys `1`–`3` select Fused Local BEV, HSGM Global BEV,
+and Geometric Global BEV; legacy Global BEV and Local BEV views are not
+available. The calibrated equirectangular
 image is sampled on an azimuth/range
 ground-plane grid. Its adaptive near-ground appearance model detects
 continuous low-texture floor while rejecting tinted glass, textured objects,
@@ -317,9 +340,15 @@ When the campus network cannot open new TCP connections directly to A4000, the
 stack maintains dedicated SSH tunnels. On the workstation, A4000 stitch input
 `19996` maps to `127.0.0.1:9998` and the panorama stream `19997` maps to
 `127.0.0.1:9997`. A reverse Go2 tunnel maps its local `127.0.0.1:19998` to the
-workstation stitch input. The Insta360 sender and panorama relay both use the
-tunnel endpoints, so project restarts automatically restore the link. Configure
-or disable the tunnels with `SCAN_PANORAMA_INGEST_TUNNEL_ENABLE`,
+workstation stitch input. While A4000 is streaming, `configure_go2_panorama_sender.sh`
+preserves the working sender path. If the stream is unavailable, it probes both
+paths from Go2 and configures the `insta360-camera-net` sender to use the
+direct A4000 address when available, otherwise the `127.0.0.1:19998` reverse
+tunnel.
+Both `start_scan_stack.sh` and `restart_rviz.sh` run this selection before
+starting the panorama relay. Reconfiguring preserves the previous container as
+a stopped backup and rolls back if the replacement cannot start. Configure or
+disable the tunnels with `SCAN_PANORAMA_INGEST_TUNNEL_ENABLE`,
 `SCAN_PANORAMA_INGEST_TUNNEL_PORT`, `SCAN_PANORAMA_STREAM_TUNNEL_PORT`, and
 `SCAN_PANORAMA_A4000_SSH_TARGET`.
 

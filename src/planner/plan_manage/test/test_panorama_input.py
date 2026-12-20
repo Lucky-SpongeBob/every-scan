@@ -32,6 +32,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     VlmPixelShadow,
     annotate_hsgm_candidate_prefixes,
     annotate_panorama_for_vlm,
+    fused_candidates_to_world,
     parse_agent_candidate_choice,
     parse_instruction_decomposition,
 )
@@ -988,3 +989,37 @@ def test_decomposition_safely_falls_back_to_direct_execution():
     assert explicit_no["subtasks"] == []
     assert only_one["decompose"] is False
     assert only_one["subtasks"] == []
+
+
+def test_fused_candidates_project_to_world_with_stable_ids():
+    world = fused_candidates_to_world(
+        [
+            {
+                "id": 5,
+                "forward_m": 2.0,
+                "left_m": 0.0,
+                "sampling_sector": 4,
+            },
+            {
+                "id": 9,
+                "forward_m": 0.0,
+                "left_m": 1.0,
+                "sampling_sector": 8,
+            },
+        ],
+        (8.0, 1.0, np.pi / 2.0),
+    )
+
+    assert [item["id"] for item in world] == [5, 9]
+    assert np.allclose(
+        [world[0]["world_x"], world[0]["world_y"]],
+        [8.0, 3.0],
+    )
+    assert np.allclose(
+        [world[1]["world_x"], world[1]["world_y"]],
+        [7.0, 1.0],
+    )
+    assert all(
+        item["candidate_source"] == "fused_local_bev"
+        for item in world
+    )

@@ -175,3 +175,46 @@ def test_geometry_only_render_omits_all_semantic_labels():
     assert np.array_equal(with_semantics_ignored, empty)
     assert meta_a == meta_b
     assert meta_a["semantic_objects"] == []
+
+
+def test_geometry_render_uses_only_supplied_fused_candidates():
+    image, meta = _synthetic_global_bev()
+    fused_candidates = [
+        {
+            "id": 7,
+            "world_x": -5.0,
+            "world_y": 1.2,
+            "candidate_source": "fused_local_bev",
+        },
+        {
+            "id": 2,
+            "world_x": -3.5,
+            "world_y": -1.0,
+            "candidate_source": "fused_local_bev",
+        },
+    ]
+
+    rendered, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=fused_candidates,
+        build_candidates=False,
+        include_semantics=False,
+    )
+    empty, empty_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+    )
+
+    assert [item["id"] for item in output_meta["candidates"]] == [7, 2]
+    assert all(
+        item["candidate_source"] == "fused_local_bev"
+        for item in output_meta["candidates"]
+    )
+    assert empty_meta["candidates"] == []
+    assert not np.array_equal(rendered, empty)

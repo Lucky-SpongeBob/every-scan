@@ -792,6 +792,63 @@ def parse_instruction_decomposition(decision):
     }
 
 
+def fused_candidates_to_world(candidates, robot_pose):
+    """Project fused-local candidate IDs into the world-aligned global frame."""
+    if robot_pose is None:
+        return []
+    try:
+        robot_x, robot_y, robot_yaw = (
+            float(value) for value in robot_pose[:3]
+        )
+    except (TypeError, ValueError):
+        return []
+    if not all(
+        math.isfinite(value)
+        for value in (robot_x, robot_y, robot_yaw)
+    ):
+        return []
+    cos_yaw = math.cos(robot_yaw)
+    sin_yaw = math.sin(robot_yaw)
+    world_candidates = []
+    for item in candidates or []:
+        try:
+            candidate_id = int(item["id"])
+            forward_m = float(item["forward_m"])
+            left_m = float(item["left_m"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (
+            math.isfinite(forward_m)
+            and math.isfinite(left_m)
+        ):
+            continue
+        dx = forward_m * cos_yaw - left_m * sin_yaw
+        dy = forward_m * sin_yaw + left_m * cos_yaw
+        world_candidates.append(
+            {
+                "id": candidate_id,
+                "world_x": round(robot_x + dx, 4),
+                "world_y": round(robot_y + dy, 4),
+                "world_z": 0.0,
+                "forward_m": round(forward_m, 3),
+                "left_m": round(left_m, 3),
+                "radius_m": round(
+                    math.hypot(forward_m, left_m),
+                    3,
+                ),
+                "bearing_deg": round(
+                    math.degrees(
+                        math.atan2(left_m, forward_m)
+                    ),
+                    2,
+                ),
+                "sampling_sector": item.get("sampling_sector"),
+                "candidate_source": "fused_local_bev",
+            }
+        )
+    return world_candidates
+
+
 def annotate_bev_for_vlm(image):
     annotated = image.copy()
     height, width = annotated.shape[:2]
@@ -816,53 +873,6 @@ def annotate_bev_for_vlm(image):
             cv2.LINE_AA,
         )
     return cv2.addWeighted(annotated, 0.82, overlay, 0.18, 0.0)
-
-
-def annotate_bev_target(image, target):
-    annotated = image.copy()
-    if target is None:
-        return annotated
-    bev_x = min(1.0, max(0.0, float(target.get("bev_x", 0.5))))
-    bev_y = min(1.0, max(0.0, float(target.get("bev_y", 0.5))))
-    height, width = annotated.shape[:2]
-    u = int(round(bev_x * (width - 1)))
-    v = int(round(bev_y * (height - 1)))
-    cv2.circle(
-        annotated,
-        (u, v),
-        19,
-        (20, 20, 20),
-        7,
-        cv2.LINE_AA,
-    )
-    cv2.circle(
-        annotated,
-        (u, v),
-        19,
-        (255, 255, 0),
-        3,
-        cv2.LINE_AA,
-    )
-    cv2.drawMarker(
-        annotated,
-        (u, v),
-        (255, 255, 0),
-        cv2.MARKER_CROSS,
-        28,
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        annotated,
-        "VLM BEV TARGET (%.3f, %.3f)" % (bev_x, bev_y),
-        (12, max(24, v - 28)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
-        (255, 255, 0),
-        2,
-        cv2.LINE_AA,
-    )
-    return annotated
 
 
 def bev_road_support(image, bev_x, bev_y, radius=4):
@@ -1025,6 +1035,7 @@ class VlmPixelShadow(Node):
         self.fused_local_bev_revision = None
         self.fused_local_bev_last_published_revision = None
         self.fused_local_bev_last_selected_key = None
+        self.latest_fused_global_candidates = []
         self.previous_fused_candidates = []
         fused_required_clearance = float(
             getattr(
@@ -1235,11 +1246,6 @@ class VlmPixelShadow(Node):
             args.semantic_objects_topic,
             status_qos,
         )
-        self.bev_target_image_pub = self.create_publisher(
-            Image,
-            "/vlm_pixel_shadow/bev_target_image",
-            image_qos,
-        )
         self.hsgm_image_pub = self.create_publisher(
             Image,
             args.hsgm_image_topic,
@@ -1248,6 +1254,16 @@ class VlmPixelShadow(Node):
         self.hsgm_meta_pub = self.create_publisher(
             String,
             args.hsgm_meta_topic,
+            status_qos,
+        )
+        self.hsgm_geometry_image_pub = self.create_publisher(
+            Image,
+            args.hsgm_geometry_image_topic,
+            image_qos,
+        )
+        self.hsgm_geometry_meta_pub = self.create_publisher(
+            String,
+            args.hsgm_geometry_meta_topic,
             status_qos,
         )
         self.status_pub = self.create_publisher(
@@ -1569,6 +1585,16 @@ class VlmPixelShadow(Node):
 
         now_header = self.get_clock().now().to_msg()
         now_ns = stamp_ns(now_header)
+        robot_pose = None
+        try:
+            position = odom.pose.pose.position
+            robot_pose = (
+                float(position.x),
+                float(position.y),
+                yaw_from_quaternion(odom.pose.pose.orientation),
+            )
+        except (AttributeError, TypeError, ValueError):
+            robot_pose = None
         source_items = {
             "panorama": compressed_header or raw_panorama_header,
             "local_bev": local_bev_header,
@@ -1622,6 +1648,7 @@ class VlmPixelShadow(Node):
             "lidar_points_local": None,
             "cloud_header": cloud_header,
             "odom_header": odom_header,
+            "robot_pose": robot_pose,
         }
         if missing:
             return snapshot
@@ -1977,9 +2004,20 @@ class VlmPixelShadow(Node):
                 "age_s": max(0.0, float(panorama_age_s)),
             }
         candidates = [dict(item) for item in candidates]
+        global_candidates = (
+            fused_candidates_to_world(
+                candidates,
+                snapshot.get("robot_pose"),
+            )
+            if result.get("ready")
+            else []
+        )
         with self.lock:
             self.latest_panorama_candidates = [
                 dict(item) for item in candidates
+            ]
+            self.latest_fused_global_candidates = [
+                dict(item) for item in global_candidates
             ]
             self.panorama_candidate_source = source
             self.panorama_candidate_revision = revision
@@ -2416,6 +2454,7 @@ class VlmPixelShadow(Node):
                 self.refresh_panorama_candidates()
                 self.publish_fused_local_bev()
                 self.publish_panorama_candidate_overlay()
+                self.render_hsgm_view()
             except Exception as exc:
                 now = time.monotonic()
                 if now - self.panorama_overlay_last_warning_at >= 5.0:
@@ -3109,6 +3148,10 @@ class VlmPixelShadow(Node):
                     if self.hsgm_display_target is None
                     else list(self.hsgm_display_target)
                 )
+                fused_global_candidates = [
+                    dict(item)
+                    for item in self.latest_fused_global_candidates
+                ]
                 odom = self.latest_odom
             if global_image is None or global_meta is None:
                 return
@@ -3181,6 +3224,37 @@ class VlmPixelShadow(Node):
                     data=json.dumps(meta, ensure_ascii=False)
                 )
             )
+            geometry_image, geometry_meta, _ = render_hsgm_bev(
+                global_image,
+                global_meta,
+                [],
+                output_size=self.args.hsgm_output_size,
+                candidates=fused_global_candidates,
+                build_candidates=False,
+                include_semantics=False,
+                title_text="GEOMETRIC GLOBAL BEV",
+            )
+            if geometry_image is None or geometry_meta is None:
+                return
+            geometry_meta["stamp"] = meta["stamp"]
+            geometry_meta["coordinate_space"] = (
+                "world_aligned_global_bev_geometry"
+            )
+            geometry_meta["candidate_source"] = "fused_local_bev"
+            self.hsgm_geometry_image_pub.publish(
+                bgr_to_image_message(
+                    geometry_image,
+                    image_header,
+                )
+            )
+            self.hsgm_geometry_meta_pub.publish(
+                String(
+                    data=json.dumps(
+                        geometry_meta,
+                        ensure_ascii=False,
+                    )
+                )
+            )
         finally:
             self.hsgm_render_lock.release()
 
@@ -3195,25 +3269,6 @@ class VlmPixelShadow(Node):
         with self.lock:
             self.latest_bev_image = image
             self.latest_bev_header = message.header
-            target = (
-                None
-                if self.bev_display_target is None
-                else dict(self.bev_display_target)
-            )
-            semantic_objects = [
-                dict(item)
-                for item in self.semantic_objects
-                if time.monotonic() - self.semantic_objects_updated_at
-                <= self.args.semantic_object_hold_after
-            ]
-        annotated = draw_semantic_objects_on_bev(
-            image,
-            semantic_objects,
-        )
-        annotated = annotate_bev_target(annotated, target)
-        self.bev_target_image_pub.publish(
-            bgr_to_image_message(annotated, message.header)
-        )
 
     def odom_callback(self, message):
         now = time.monotonic()
@@ -5578,6 +5633,11 @@ class VlmPixelShadow(Node):
             selection_mode = self.selection_mode
             latest_odom = self.latest_odom
             semantic_objects = bev_snapshot["semantic_objects"]
+        if selection_mode == "bev" and not using_hsgm:
+            raise RuntimeError(
+                "HSGM Global BEV is unavailable; legacy Local BEV "
+                "selection has been removed"
+            )
         if selection_mode == "fused":
             # Current-frame fusion must not inherit the cross-frame global
             # semantic object list from HSGM.
@@ -6131,42 +6191,23 @@ class VlmPixelShadow(Node):
                 "不要返回全景像素坐标、BEV 坐标或世界坐标。"
             )
         elif selection_mode == "bev":
-            if using_hsgm:
-                selection_rule = (
-                    "任务：把 IMAGE 2 的 HSGM 全局 BEV 作为选点主视图，"
-                    "结合 CURRENT_FRONT 为机械狗选择下一步要到达的位置。"
-                    "HSGM BEV 是固定世界方向俯视图，不是以机械狗为中心"
-                    "旋转的图；蓝色箭头表示机械狗当前位置和朝向。"
-                    "浅灰色是可通行区域，黑色是障碍物，白色斜纹区域是"
-                    "未知、不可作为目标。彩色菱形和 S 编号表示物体类别"
-                    "与全局位置，选路时应避开这些物体。"
-                    "青色带编号圆点是程序从全局可通行区域采样、经过连通性"
-                    "和障碍净空检查的安全候选航点。必须从图中实际存在的"
-                    "编号中选择一个，并返回 candidate_id；候选点已经在"
-                    "地图和避障约束内，不要因为颜色风格或朝向变化而拒绝"
-                    "所有候选。不得选择未编号位置、黑色障碍或白色斜纹未知"
-                    "区域。如果没有看到任何青色编号候选点，不要猜测，应"
-                    "返回原地旋转或后退。candidate_id=3 只是JSON格式示例，"
-                    "不得默认照抄。"
-                )
-            else:
-                selection_rule = (
-                    "任务：结合 CURRENT_FRONT 和 BEV，在 BEV 上为机械狗选择"
-                    "下一步要到达的道路位置点。BEV 是选点主视图，用于判断"
-                    "道路连通性、边界和整体方向；CURRENT_FRONT 仅用于辅助"
-                    "理解近景障碍和场景语义。候选点必须满足：1) 位于 BEV "
-                    "青绿色可通行道路内，并与机械狗洋红色位置连通；2) 远离"
-                    "黄色道路边界和暗红色障碍区域；3) 尽量靠近通道中心。"
-                    "BEV 使用归一化坐标：左上角(0,0)，右下角(1,1)，"
-                    "x向右增大，y向下增大；机械狗在(0.5,0.5)，上方为前进"
-                    "方向。x<0.5为左侧，x>0.5为右侧，y<0.5为前方，"
-                    "y>0.5为后方。图中浅灰色网格对应0.25、0.50、0.75。"
-                    "图中带编号的青色圆点是程序生成的安全候选点，位于青绿色"
-                    "道路内部。必须从这些编号中选择一个，并返回 candidate_id。"
-                    "不得选择未编号位置、黑色背景、黄色边界或暗红色障碍区域。"
-                    "如果没有看到任何编号候选点，不要猜测坐标，应返回旋转或"
-                    "后退指令。candidate_id=3 只是JSON格式示例，不得默认照抄。"
-                )
+            selection_rule = (
+                "任务：把 IMAGE 2 的 HSGM 全局 BEV 作为选点主视图，"
+                "结合 CURRENT_FRONT 为机械狗选择下一步要到达的位置。"
+                "HSGM BEV 是固定世界方向俯视图，不是以机械狗为中心"
+                "旋转的图；蓝色箭头表示机械狗当前位置和朝向。"
+                "浅灰色是可通行区域，黑色是障碍物，白色斜纹区域是"
+                "未知、不可作为目标。彩色菱形和 S 编号表示物体类别"
+                "与全局位置，选路时应避开这些物体。"
+                "青色带编号圆点是程序从全局可通行区域采样、经过连通性"
+                "和障碍净空检查的安全候选航点。必须从图中实际存在的"
+                "编号中选择一个，并返回 candidate_id；候选点已经在"
+                "地图和避障约束内，不要因为颜色风格或朝向变化而拒绝"
+                "所有候选。不得选择未编号位置、黑色障碍或白色斜纹未知"
+                "区域。如果没有看到任何青色编号候选点，不要猜测，应"
+                "返回原地旋转或后退。candidate_id=3 只是JSON格式示例，"
+                "不得默认照抄。"
+            )
             candidate_json = (
                 '{"walkable":true,"candidate_id":3,'
                 '"action":"none","backup_required":false,'
@@ -8466,6 +8507,14 @@ def main():
     parser.add_argument(
         "--hsgm-meta-topic",
         default="/bev_map/hsgm_meta",
+    )
+    parser.add_argument(
+        "--hsgm-geometry-image-topic",
+        default="/bev_map/hsgm_geometry_image",
+    )
+    parser.add_argument(
+        "--hsgm-geometry-meta-topic",
+        default="/bev_map/hsgm_geometry_meta",
     )
     parser.add_argument(
         "--hsgm-output-size",

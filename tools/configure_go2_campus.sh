@@ -10,6 +10,7 @@ source "$SCRIPT_DIR/go2_target_lib.sh"
 
 REMOTE_HOME=${SCAN_REMOTE_HOME:-/home/unitree}
 FORCE_CONFIGURE=0
+DEPLOY_ONLY=0
 
 die() {
   printf '错误: %s\n' "$*" >&2
@@ -21,12 +22,16 @@ while (($#)); do
     --configure)
       FORCE_CONFIGURE=1
       ;;
+    --deploy-only)
+      DEPLOY_ONLY=1
+      ;;
     -h|--help)
       cat <<'EOF'
-用法: configure_go2_campus.sh [--configure]
+用法: configure_go2_campus.sh [--configure] [--deploy-only]
 
 部署 Go2 校园网自动认证脚本和 systemd 用户定时器。
 已有凭据时直接复用；--configure 会要求重新输入账号和密码。
+--deploy-only 只部署服务，不在这里等待自动认证结果。
 EOF
       exit 0
       ;;
@@ -56,7 +61,8 @@ ssh "${ssh_options[@]}" "$GO2_HOST" true >/dev/null || \
 
 config_path="$REMOTE_HOME/.config/bjtu-campus-portal.conf"
 need_credentials=$FORCE_CONFIGURE
-if ! ssh "${ssh_options[@]}" "$GO2_HOST" test -s "$config_path"; then
+if (( FORCE_CONFIGURE == 0 && DEPLOY_ONLY == 0 )) &&
+  ! ssh "${ssh_options[@]}" "$GO2_HOST" test -s "$config_path"; then
   need_credentials=1
 fi
 
@@ -96,8 +102,13 @@ ssh "${ssh_options[@]}" "$GO2_HOST" \
 autoconnect=$(ssh "${ssh_options[@]}" "$GO2_HOST" \
   'nmcli -g connection.autoconnect connection show go2-uplink 2>/dev/null || true')
 if [[ "$autoconnect" != "yes" ]]; then
-  printf '警告: Go2 的 go2-uplink 未设置自动连接；请在 Go2 上执行:\n' >&2
-  printf '  nmcli connection modify go2-uplink connection.autoconnect yes\n' >&2
+  if ssh "${ssh_options[@]}" "$GO2_HOST" \
+    'nmcli connection modify go2-uplink connection.autoconnect yes' \
+    >/dev/null 2>&1; then
+    printf '已启用 Go2 go2-uplink 开机自动连接。\n'
+  else
+    printf '警告: unitree 用户无权修改 go2-uplink 自动连接；认证脚本仍会尽力拉起，但系统级开机连接由 NetworkManager 配置决定。\n' >&2
+  fi
 fi
 
 linger=$(ssh "${ssh_options[@]}" "$GO2_HOST" \
@@ -117,6 +128,11 @@ ssh "${ssh_options[@]}" "$GO2_HOST" '
   systemctl --user enable --now bjtu-campus-portal.timer >/dev/null
   systemctl --user restart bjtu-campus-portal.timer
 '
+
+if (( DEPLOY_ONLY == 1 )); then
+  printf '校园网自动认证服务已部署。\n'
+  exit 0
+fi
 
 printf '验证校园网自动认证...\n'
 ssh "${ssh_options[@]}" "$GO2_HOST" \

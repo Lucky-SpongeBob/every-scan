@@ -439,6 +439,38 @@ def _draw_text_box(image, text, origin, color, scale=0.38):
     )
 
 
+def _candidate_canvas_center(candidate, layout):
+    if not isinstance(candidate, dict):
+        return None
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    pixel = None
+    try:
+        pixel = (
+            float(candidate["canvas_u"]),
+            float(candidate["canvas_v"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        try:
+            pixel = world_to_hsgm_pixel(
+                float(candidate["world_x"]),
+                float(candidate["world_y"]),
+                layout,
+            )
+        except (KeyError, TypeError, ValueError):
+            pixel = None
+    if pixel is None:
+        return None
+    u, v = float(pixel[0]), float(pixel[1])
+    if not (
+        math.isfinite(u)
+        and math.isfinite(v)
+        and map_left <= u < map_left + map_size
+        and map_top <= v < map_top + map_size
+    ):
+        return None
+    return u, v
+
+
 def annotate_hsgm(
     image,
     layout,
@@ -511,8 +543,11 @@ def annotate_hsgm(
         )
 
     for candidate in candidates or []:
-        u = int(candidate["canvas_u"])
-        v = int(candidate["canvas_v"])
+        center = _candidate_canvas_center(candidate, layout)
+        if center is None:
+            continue
+        u = int(round(center[0]))
+        v = int(round(center[1]))
         cv2.circle(annotated, (u, v), 15, (18, 20, 24), -1, cv2.LINE_AA)
         cv2.circle(
             annotated,
@@ -723,7 +758,11 @@ def render_hsgm_bev(
             layout,
             semantic_objects,
         )
-    candidates = list(candidates or [])
+    candidates = [
+        candidate
+        for candidate in list(candidates or [])
+        if _candidate_canvas_center(candidate, layout) is not None
+    ]
     image = annotate_hsgm(
         base,
         layout,

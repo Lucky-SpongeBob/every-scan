@@ -40,6 +40,7 @@ BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
 BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
 BRIDGE_CLIENT_TOPICS=${SCAN_BRIDGE_TOPICS:-rviz}
 GO2_STACK_MODE=${SCAN_GO2_STACK_MODE:-auto}
+CAMPUS_ENSURE=${SCAN_CAMPUS_ENSURE:-1}
 GO2_RESIDENT_UNITS=(
   go2-livox.service
   go2-l1.service
@@ -66,14 +67,6 @@ L1_SWITCH_COMMAND="env -i $(
     "$REMOTE_L1_PYTHON" \
     "$REMOTE_ROOT/tools/enable_go2_l1.py"
 )"
-INDOOR_ANCHOR_FILE=${SCAN_INDOOR_ANCHOR_FILE:-$LOCAL_WS/maps/indoor_anchor.env}
-if [[ -f "$INDOOR_ANCHOR_FILE" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$INDOOR_ANCHOR_FILE"
-  set +a
-fi
-
 export ROS_DOMAIN_ID
 
 CLEANUP_ON_FAILURE=0
@@ -106,6 +99,11 @@ case "$VLM_ENABLE" in
   1|true|on) VLM_ENABLED=1 ;;
   0|false|off) VLM_ENABLED=0 ;;
   *) die "SCAN_VLM_ENABLE 只能是 1/0: $VLM_ENABLE" ;;
+esac
+case "$CAMPUS_ENSURE" in
+  1|true|on) CAMPUS_ENSURE_ENABLED=1 ;;
+  0|false|off) CAMPUS_ENSURE_ENABLED=0 ;;
+  *) die "SCAN_CAMPUS_ENSURE 只能是 1/0: $CAMPUS_ENSURE" ;;
 esac
 cleanup_on_exit() {
   local rc=$?
@@ -516,8 +514,9 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
   SCAN_BRIDGE_ALLOW_CLIENT=...         可选客户端白名单，以逗号分隔；默认允许所有客户端
   SCAN_BRIDGE_TOPICS=rviz              客户端话题配置：rviz/relocalization/all/none/逗号列表
-  SCAN_INDOOR_ANCHOR_FILE=...          室内经纬度锚点文件，默认 maps/indoor_anchor.env
   SCAN_GO2_STACK_MODE=auto             auto/resident/managed，Go2 节点由谁管理
+  SCAN_CAMPUS_ENSURE=1                 1/0，自动连接校园网；失败时打开登录页并等待
+  SCAN_CAMPUS_LOGIN_TIMEOUT=900        等待手动完成校园网登录的最长秒数
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
   GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.76.1
 EOF
@@ -560,6 +559,12 @@ if (( restart == 1 )); then
   "$STOP_SCRIPT" --stop-go2
 elif local_rviz_running || { (( resident_go2 == 0 )) && remote_stack_running; }; then
   die "检测到已有服务。先运行 stop_scan_stack.sh，或使用 --restart"
+fi
+
+if (( CAMPUS_ENSURE_ENABLED == 1 )); then
+  printf '检查 Go2 校园网连接与认证...\n'
+  "$SCRIPT_DIR/ensure_go2_campus_login.sh" || \
+    die "校园网未认证；无法继续启动项目"
 fi
 
 check_local_workspace
@@ -698,15 +703,17 @@ if (( PANORAMA_ENABLED == 1 )); then
   if (( PANORAMA_INGEST_TUNNEL_ENABLED == 1 )); then
     panorama_ingest_tunnel_start "$LOCAL_LOG_DIR"
     if panorama_ingest_tunnel_running; then
-      printf '校园网全景直连已就绪: Go2 wlan1 -> A4000 %s:%s；工作站 -> A4000 %s:%s\n' \
+      printf '全景采集双隧道已就绪: Go2 反向输入 -> 工作站 -> A4000 %s:%s；A4000 输出 %s:%s\n' \
         "$PANORAMA_A4000_HOST" \
         "$PANORAMA_INGEST_TUNNEL_SERVER_PORT" \
         "$PANORAMA_HOST" \
         "$PANORAMA_PORT"
     else
-      printf '警告: Go2 校园网全景直连未建立；请确认 go2-uplink 已登录并能访问 %s:%s\n' \
-        "$PANORAMA_A4000_HOST" "$PANORAMA_INGEST_TUNNEL_SERVER_PORT" >&2
+      printf '警告: 全景采集双隧道未建立；将仅在校园网直连可用时发送画面。\n' >&2
     fi
+  fi
+  if ! "$SCRIPT_DIR/configure_go2_panorama_sender.sh" --auto; then
+    printf '警告: 无法配置 Insta360 发送端；全景画面可能不会刷新。\n' >&2
   fi
   panorama_camera_start \
     "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"

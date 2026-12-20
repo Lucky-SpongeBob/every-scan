@@ -96,7 +96,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   auto * mode_label = new QLabel("选点方式：", this);
   selection_mode_combo_ = new QComboBox(this);
   selection_mode_combo_->addItem("前视相机", "front");
-  selection_mode_combo_->addItem("BEV 俯视图", "bev");
+  selection_mode_combo_->addItem("HSGM 全局 BEV", "bev");
   selection_mode_combo_->addItem("全景相机", "panorama");
   selection_mode_combo_->addItem("融合局部 BEV", "fused");
   selection_mode_combo_->addItem("自主决策（HSGM/全景）", "agent");
@@ -159,7 +159,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   cruise_row->addWidget(cruise_clear_button_);
   layout->addLayout(cruise_row);
 
-  bev_click_label_ = new QLabel("Global BEV 点击目标：无", this);
+  bev_click_label_ = new QLabel("HSGM/几何 BEV 点击目标：无", this);
   bev_click_label_->setWordWrap(true);
   layout->addWidget(bev_click_label_);
   bev_waypoint_split_checkbox_ = new QCheckBox(
@@ -639,38 +639,26 @@ void VlmApprovalPanel::refreshGpsStatus()
   QString text;
   std::string style_class;
   if (ok) {
-    const bool indoor_anchor =
-      root.get("source", "").asString() == "slam_anchor";
     const double latitude = root.get("lat", 0.0).asDouble();
     const double longitude = root.get("lon", 0.0).asDouble();
-    const int coordinate_decimals = indoor_anchor ? 5 : 6;
     const QString lat_hemisphere = latitude >= 0.0 ? "N" : "S";
     const QString lon_hemisphere = longitude >= 0.0 ? "E" : "W";
     text = QString(
       "%1 | %2°%3, %4°%5")
-      .arg(indoor_anchor ? "室内推算" : "GPS")
-      .arg(std::abs(latitude), 0, 'f', coordinate_decimals)
+      .arg("GPS")
+      .arg(std::abs(latitude), 0, 'f', 6)
       .arg(lat_hemisphere)
-      .arg(std::abs(longitude), 0, 'f', coordinate_decimals)
+      .arg(std::abs(longitude), 0, 'f', 6)
       .arg(lon_hemisphere);
     QStringList details;
-    if (root.isMember("distance_from_anchor_m")) {
-      details << QString("距锚点 %1m")
-        .arg(root["distance_from_anchor_m"].asDouble(), 0, 'f', 2);
-    }
     const int satellites = root.get("satellites", 0).asInt();
     if (satellites > 0) {
       details << QString("卫星 %1").arg(satellites);
     }
     details << QString("%1s前").arg(age_s, 0, 'f', 1);
     text += " | " + details.join(" | ");
-    style_class = indoor_anchor ? "indoor" : "fix";
-    if (root.isMember("anchor_source")) {
-      gps_label_->setToolTip(QString::fromStdString(
-        root["anchor_source"].asString()));
-    } else {
-      gps_label_->setToolTip(QString());
-    }
+    style_class = "fix";
+    gps_label_->setToolTip(QString());
   } else {
     const QString message = QString::fromStdString(
       root.get("message", "等待卫星定位").asString());
@@ -690,10 +678,6 @@ void VlmApprovalPanel::refreshGpsStatus()
   if (style_class == "fix") {
     gps_label_->setStyleSheet(
       "QLabel { background-color: #1f7a5a; color: white; "
-      "font-weight: bold; padding: 5px; }");
-  } else if (style_class == "indoor") {
-    gps_label_->setStyleSheet(
-      "QLabel { background-color: #2f5f8f; color: white; "
       "font-weight: bold; padding: 5px; }");
   } else if (style_class == "waiting") {
     gps_label_->setStyleSheet(
@@ -883,7 +867,7 @@ void VlmApprovalPanel::bevClickCallback(
     message->header.frame_id != "map")
   {
     status_label_->setText(
-      "Global BEV 点击目标坐标系不是 world/map，已拒绝。");
+      "全局 BEV 点击目标坐标系不是 world/map，已拒绝。");
     return;
   }
   const double world_x = message->pose.position.x;
@@ -922,7 +906,7 @@ void VlmApprovalPanel::bevClickCallback(
   }
   publishBevGoalMarker(world_x, world_y);
   status_label_->setText(
-    QString("已收到 Global BEV 点击目标 [%1, %2]，请点击“BEV 全局规划”。")
+    QString("已收到 HSGM/几何 BEV 点击目标 [%1, %2]，请点击“BEV 全局规划”。")
       .arg(world_x, 0, 'f', 3)
       .arg(world_y, 0, 'f', 3));
   refreshBevClickStatus();
@@ -1092,7 +1076,7 @@ void VlmApprovalPanel::selectionModeChanged(int index)
   builder["indentation"] = "";
   publishCommand(Json::writeString(builder, payload));
   if (mode == "bev") {
-    status_label_->setText("选点方式已切换为 BEV 俯视图。");
+    status_label_->setText("选点方式已切换为 HSGM 全局 BEV。");
   } else if (mode == "panorama") {
     status_label_->setText("选点方式已切换为全景相机。");
   } else if (mode == "fused") {
@@ -1406,7 +1390,7 @@ void VlmApprovalPanel::clearBevClick()
   }
   clearBevGoalMarker();
   refreshBevClickStatus();
-  status_label_->setText("已取消 Global BEV 点击目标。");
+  status_label_->setText("已取消 HSGM/几何 BEV 点击目标。");
 }
 
 void VlmApprovalPanel::requestBevPlan()
@@ -1904,7 +1888,7 @@ void VlmApprovalPanel::refreshBevClickStatus()
     world_y = pending_bev_y_;
   }
   if (has_target) {
-    QString text = QString("Global BEV 点击目标：世界坐标 [%1, %2]")
+    QString text = QString("HSGM/几何 BEV 点击目标：世界坐标 [%1, %2]")
         .arg(world_x, 0, 'f', 3)
         .arg(world_y, 0, 'f', 3);
     if (planning) {
@@ -1919,7 +1903,7 @@ void VlmApprovalPanel::refreshBevClickStatus()
     }
     bev_click_label_->setText(text);
   } else {
-    bev_click_label_->setText("Global BEV 点击目标：无");
+    bev_click_label_->setText("HSGM/几何 BEV 点击目标：无");
   }
   if (has_target) {
     if (planning) {

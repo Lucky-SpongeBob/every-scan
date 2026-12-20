@@ -10,7 +10,6 @@ import cv2
 import numpy as np
 import rclpy
 from bev_astar import plan_bev_path
-from hsgm_bev import render_hsgm_bev
 from geometry_msgs.msg import Point, PoseStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
@@ -107,16 +106,6 @@ class BevMapNode(Node):
         )
         self.global_meta_pub = self.create_publisher(
             String, args.global_meta_topic, 10
-        )
-        self.hsgm_geometry_image_pub = self.create_publisher(
-            Image,
-            args.hsgm_geometry_image_topic,
-            image_qos,
-        )
-        self.hsgm_geometry_meta_pub = self.create_publisher(
-            String,
-            args.hsgm_geometry_meta_topic,
-            10,
         )
         self.grid_pub = self.create_publisher(
             OccupancyGrid, args.grid_topic, image_qos
@@ -958,38 +947,6 @@ class BevMapNode(Node):
         self.global_meta_pub.publish(
             String(data=json.dumps(global_meta, ensure_ascii=False))
         )
-        geometry_image, geometry_meta, _ = render_hsgm_bev(
-            image,
-            global_meta,
-            [],
-            output_size=self.args.hsgm_output_size,
-            include_semantics=False,
-        )
-        if geometry_image is not None and geometry_meta is not None:
-            geometry_meta["stamp"] = global_meta["stamp"]
-            geometry_meta["coordinate_space"] = (
-                "world_aligned_global_bev_geometry"
-            )
-            geometry_message = Image()
-            geometry_message.header = message.header
-            geometry_message.height = int(geometry_image.shape[0])
-            geometry_message.width = int(geometry_image.shape[1])
-            geometry_message.encoding = "bgr8"
-            geometry_message.is_bigendian = 0
-            geometry_message.step = geometry_message.width * 3
-            geometry_message._data = np.ascontiguousarray(
-                geometry_image
-            ).tobytes()
-            self.hsgm_geometry_image_pub.publish(geometry_message)
-            self.hsgm_geometry_meta_pub.publish(
-                String(
-                    data=json.dumps(
-                        geometry_meta,
-                        ensure_ascii=False,
-                    )
-                )
-            )
-
     def render(self):
         with self.lock:
             cloud = self.latest_cloud
@@ -1267,19 +1224,6 @@ def main():
         "--global-meta-topic",
         default="/bev_map/global_meta",
     )
-    parser.add_argument(
-        "--hsgm-geometry-image-topic",
-        default="/bev_map/hsgm_geometry_image",
-    )
-    parser.add_argument(
-        "--hsgm-geometry-meta-topic",
-        default="/bev_map/hsgm_geometry_meta",
-    )
-    parser.add_argument(
-        "--hsgm-output-size",
-        type=int,
-        default=768,
-    )
     parser.add_argument("--grid-topic", default="/bev_map/occupancy")
     parser.add_argument("--marker-topic", default="/bev_map/markers")
     parser.add_argument("--zoom-topic", default="/bev_map/zoom")
@@ -1349,7 +1293,6 @@ def main():
         or args.stable_yaw_deg <= 0.0
         or args.global_map_size_m <= 10.0
         or args.global_resolution_m <= 0.0
-        or args.hsgm_output_size < 512
         or args.global_update_distance_m <= 0.0
         or args.global_update_yaw_deg <= 0.0
         or args.global_render_interval <= 0.0

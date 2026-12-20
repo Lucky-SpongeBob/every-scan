@@ -130,6 +130,9 @@ if (( PANORAMA_ENABLED == 1 )); then
   if (( PANORAMA_INGEST_TUNNEL_ENABLED == 1 )); then
     panorama_ingest_tunnel_start "$LOCAL_LOG_DIR"
   fi
+  if ! "$SCRIPT_DIR/configure_go2_panorama_sender.sh" --auto; then
+    printf '警告: 无法配置 Insta360 发送端；全景画面可能不会刷新。\n' >&2
+  fi
   panorama_camera_start \
     "$LOCAL_WS" "$PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
 fi

@@ -5,18 +5,26 @@ set -Eeuo pipefail
 
 CONFIG_FILE=${BJTU_CAMPUS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/bjtu-campus-portal.conf}
 INTERFACE=${BJTU_CAMPUS_INTERFACE:-wlan1}
+CONNECTION=${BJTU_CAMPUS_CONNECTION:-go2-uplink}
 CHECK_URL=${BJTU_CAMPUS_CHECK_URL:-http://connectivitycheck.gstatic.com/generate_204}
 PORTAL_URL=${BJTU_CAMPUS_PORTAL_URL:-http://login.bjtu.edu.cn/drcom/login}
 FORCE_LOGIN=0
+MODE=auto
 
 case "${1:-}" in
   --force)
     FORCE_LOGIN=1
     ;;
-  ""|--check)
+  --check)
+    MODE=check
+    ;;
+  --login-url)
+    MODE=login-url
+    ;;
+  "")
     ;;
   *)
-    printf '用法: %s [--force]\n' "$0" >&2
+    printf '用法: %s [--check|--login-url|--force]\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -30,16 +38,44 @@ ip_bin=/usr/sbin/ip
 [[ -x "$ip_bin" ]] || ip_bin=$(command -v ip || true)
 [[ -n "$ip_bin" ]] || die "找不到 ip 命令"
 
-# NetworkManager may need a minute after boot before wlan1 has an IPv4
-# address. Keep waiting so the boot-time timer does not fail permanently.
-for _ in {1..30}; do
-  if "$ip_bin" -4 -o addr show dev "$INTERFACE" 2>/dev/null | grep -q 'inet '; then
-    break
+ipv4_ready() {
+  "$ip_bin" -4 -o addr show dev "$INTERFACE" 2>/dev/null |
+    grep -q 'inet '
+}
+
+wait_for_ipv4() {
+  for _ in {1..20}; do
+    if ipv4_ready; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The root-owned go2-uplink profile has persistent autoconnect enabled.
+# NetworkManager normally activates it during boot. The best-effort command
+# below handles a profile that is already known but not active; older nmcli
+# versions do not support "connection up --wait", so bound it externally.
+if ! ipv4_ready; then
+  nmcli_bin=$(command -v nmcli || true)
+  if [[ -n "$nmcli_bin" ]]; then
+    active_connection=$(
+      "$nmcli_bin" -g GENERAL.CONNECTION device show "$INTERFACE" \
+        2>/dev/null || true
+    )
+    if [[ "$active_connection" != "$CONNECTION" ]]; then
+      timeout 20 "$nmcli_bin" connection up "$CONNECTION" \
+        ifname "$INTERFACE" >/dev/null 2>&1 || true
+    fi
   fi
-  sleep 2
-done
-"$ip_bin" -4 -o addr show dev "$INTERFACE" 2>/dev/null | grep -q 'inet ' || \
-  die "$INTERFACE 未获取 IPv4 地址"
+  if ! wait_for_ipv4 && [[ -n "$nmcli_bin" ]]; then
+    timeout 20 "$nmcli_bin" connection up "$CONNECTION" \
+      ifname "$INTERFACE" >/dev/null 2>&1 || true
+    wait_for_ipv4 || true
+  fi
+fi
+ipv4_ready || die "$INTERFACE 未获取 IPv4 地址"
 
 curl_options=(
   --interface "$INTERFACE"
@@ -71,8 +107,53 @@ probe_network() {
   return 2
 }
 
+print_login_url() {
+  local body
+  body=$(curl "${curl_options[@]}" "$CHECK_URL" 2>/dev/null) || return 2
+  printf '%s' "$body" | /usr/bin/python3 -c '
+import html
+import re
+import sys
+
+raw = html.unescape(sys.stdin.read())
+match = re.search(
+    r"(?:location\.href|href)\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]",
+    raw,
+    re.I,
+)
+if not match:
+    raise SystemExit(1)
+url = match.group(1).strip()
+if not url.startswith(("http://", "https://")):
+    raise SystemExit(1)
+print(url)
+' || return 2
+}
+
 probe_state=0
 probe_network || probe_state=$?
+if [[ "$MODE" == "check" ]]; then
+  if (( probe_state == 0 )); then
+    printf '校园网已在线\n'
+    exit 0
+  fi
+  if (( probe_state == 1 )); then
+    printf '校园网尚未认证\n'
+    exit 1
+  fi
+  die "无法识别校园网门户状态，请检查 $INTERFACE 和网关"
+fi
+if [[ "$MODE" == "login-url" ]]; then
+  if (( probe_state == 0 )); then
+    printf '校园网已经在线，无需打开登录页\n'
+    exit 0
+  fi
+  if (( probe_state == 2 )); then
+    die "无法识别校园网门户状态，请检查 $INTERFACE 和网关"
+  fi
+  print_login_url || die "校园网认证页地址解析失败"
+  exit 0
+fi
 if (( probe_state == 0 && FORCE_LOGIN == 0 )); then
   printf '校园网已在线\n'
   exit 0

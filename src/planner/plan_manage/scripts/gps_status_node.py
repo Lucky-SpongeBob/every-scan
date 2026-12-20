@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Normalize Go2 GNSS input into NavSatFix and a UI status topic."""
+"""Normalize real Go2 GNSS input into NavSatFix and a UI status topic.
+
+No indoor dead-reckoning or anchor-based coordinate extrapolation is
+performed.  When a real satellite fix is unavailable the node reports that
+state instead of inventing a latitude/longitude pair.
+"""
 
 import json
 import math
-import os
 import re
 import threading
 import time
 
 import rclpy
-from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import NavSatFix, NavSatStatus
@@ -226,32 +229,6 @@ class GpsStatusNode(Node):
         self.last_reason = "等待 Go2 GNSS 数据"
         self.origin = None
         self.sequence = 0
-        self.anchor_lat = _number(os.environ.get("SCAN_ANCHOR_LAT"))
-        self.anchor_lon = _number(os.environ.get("SCAN_ANCHOR_LON"))
-        self.anchor_x = _number(os.environ.get("SCAN_ANCHOR_X"))
-        self.anchor_y = _number(os.environ.get("SCAN_ANCHOR_Y"))
-        self.anchor_yaw = math.radians(
-            _number(os.environ.get("SCAN_ANCHOR_MAP_YAW_DEG")) or 0.0
-        )
-        self.anchor_source = os.environ.get(
-            "SCAN_ANCHOR_SOURCE", "地图基准点"
-        )
-        self.anchor_accuracy = _number(
-            os.environ.get("SCAN_ANCHOR_ACCURACY_M")
-        )
-        if self.anchor_accuracy is None:
-            self.anchor_accuracy = 500.0
-        self.anchor_configured = all(
-            value is not None
-            for value in (
-                self.anchor_lat,
-                self.anchor_lon,
-                self.anchor_x,
-                self.anchor_y,
-            )
-        )
-        self.anchor_fix = None
-        self.anchor_received_at = 0.0
 
         sensor_qos = QoSProfile(
             depth=10,
@@ -273,9 +250,6 @@ class GpsStatusNode(Node):
         self.create_subscription(NavSatFix, "/gps/fix", self.on_navsat, sensor_qos)
         self.create_subscription(
             NavSatFix, "/gnss/fix", self.on_navsat, sensor_qos
-        )
-        self.create_subscription(
-            Odometry, "/LIO/odom_vehicle", self.on_odom, sensor_qos
         )
         self.create_timer(0.2, self.publish_status)
         self.publish_start_marker()
@@ -413,47 +387,15 @@ class GpsStatusNode(Node):
         message.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
         self.fix_pub.publish(message)
 
-    def on_odom(self, message):
-        if not self.anchor_configured:
-            return
-        dx = float(message.pose.pose.position.x) - self.anchor_x
-        dy = float(message.pose.pose.position.y) - self.anchor_y
-        east = dx * math.cos(self.anchor_yaw) + dy * math.sin(self.anchor_yaw)
-        north = -dx * math.sin(self.anchor_yaw) + dy * math.cos(self.anchor_yaw)
-        radius = 6378137.0
-        latitude = self.anchor_lat + math.degrees(north / radius)
-        longitude = self.anchor_lon + math.degrees(
-            east / (radius * math.cos(math.radians(self.anchor_lat)))
-        )
-        with self.lock:
-            self.anchor_fix = {
-                "lat": latitude,
-                "lon": longitude,
-                "distance": math.hypot(dx, dy),
-                "source": "slam_anchor",
-            }
-            self.anchor_received_at = time.monotonic()
-
     def publish_status(self):
         now = time.monotonic()
         with self.lock:
             fix = dict(self.fix) if self.fix is not None else None
             age = now - self.fix_received_at if fix is not None else None
-            anchor_fix = (
-                dict(self.anchor_fix)
-                if self.anchor_fix is not None
-                else None
-            )
-            anchor_age = (
-                now - self.anchor_received_at
-                if anchor_fix is not None
-                else None
-            )
             have_input = self.have_input
             reason = self.last_reason
             origin = self.origin
             sequence = self.sequence
-            anchor_source = self.anchor_source
         if fix is not None and age is not None and age <= 10.0:
             travel = 0.0
             if origin is not None:
@@ -474,24 +416,6 @@ class GpsStatusNode(Node):
                 "source": fix.get("source", "unknown"),
                 "age_s": round(age, 2),
                 "travel_m": round(travel, 2),
-                "sequence": sequence,
-            }
-        elif anchor_fix is not None and anchor_age is not None and anchor_age <= 2.0:
-            data = {
-                "ok": True,
-                "state": "indoor_anchor",
-                "lat": anchor_fix["lat"],
-                "lon": anchor_fix["lon"],
-                "alt": None,
-                "quality": 0,
-                "satellites": 0,
-                "source": anchor_fix["source"],
-                "age_s": round(anchor_age, 2),
-                "distance_from_anchor_m": round(
-                    anchor_fix["distance"], 2
-                ),
-                "anchor_source": anchor_source,
-                "accuracy_m": round(self.anchor_accuracy, 1),
                 "sequence": sequence,
             }
         else:
