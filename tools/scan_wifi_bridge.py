@@ -74,7 +74,6 @@ UPLINK = [
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
-    Topic("/gnss", "std_msgs/msg/String", String, "sensor", 0.10),
     Topic(
         BATTERY_TOPIC,
         "std_msgs/msg/Float32",

@@ -133,21 +133,10 @@ automatically after login. `SCAN_CAMPUS_LOGIN_TIMEOUT` defaults to `900 s`;
 set `SCAN_CAMPUS_ENSURE=0` only when deliberately starting without campus
 access.
 
-The Go2 native `/gnss` string is forwarded over the same TCP bridge.
-`gps_status_node.py` accepts JSON, NMEA GGA/RMC/GLL, or standard
-`sensor_msgs/msg/NavSatFix` input and publishes `/go2/gps/fix` plus
-`/go2/gps/status`. The RViz panel shows live latitude, longitude, altitude,
-satellite count, update age, and accumulated displacement.
-Only real GNSS/NavSatFix input is accepted. The former anchor-based indoor
-coordinate extrapolation, its odometry subscription, configuration file and
-RViz indicator have been removed. When no valid satellite fix is available,
-the panel reports the real GNSS waiting/timeout state and does not display
-invented latitude/longitude coordinates.
-
 The backend local and global occupancy maps use Cartographer-style log-odds
 occupancy grids. They are no longer displayed as standalone `Local BEV` or
 `Global BEV` views; they remain internal evidence required by the fused local
-BEV and HSGM Global BEV, so removing the old views does not disrupt either map.
+BEV and Semantic-Geometric Global BEV, so removing the old views does not disrupt either map.
 Each fused LiDAR scan supplies hit updates for elevated obstacles and miss
 updates along free-space rays plus observed ground returns. Probabilities are
 clamped, allowing later free rays to clear temporary obstacles. The local BEV
@@ -162,7 +151,7 @@ ROS-free mapping logic and `test_cartographer_bev_map.py` covers ray insertion,
 overlap preservation, completed-submap history, confidence-gated updates and
 stale-obstacle clearing.
 
-The HSGM/Geometric global viewer supports two-stage target navigation.
+The Semantic-Geometric/Geometric global viewer supports two-stage target navigation.
 Clicking a walkable cell publishes `/bev_map/clicked_goal`; the panel then offers
 `BEV 全局规划`. That runs A* over the current global BEV road mask, publishes
 `/bev_map/global_plan`, and draws a blue route in the BEV image. RViz also
@@ -178,13 +167,13 @@ A*/B-spline trajectory for each intermediate waypoint.
 The RViz panel option `按前沿航点拆分执行` is enabled by default. Clear it to
 send only the final BEV goal directly to SCAN-Planner.
 
-An HSGM-style global semantic-geometric BEV is generated from
+A Semantic-Geometric Global BEV is generated from
 `/bev_map/global_image` and `/bev_map/global_meta`. It is published on
 `/bev_map/hsgm_image` with JSON metadata on `/bev_map/hsgm_meta`. The map uses
 light gray for traversable space, black for obstacles, hatched white for
 unknown space, colored numbered diamonds for accumulated semantic objects,
 numbered cyan circles for reachable candidate waypoints, and a blue arrow for
-the robot pose. `person` instances are excluded from this HSGM Global BEV
+the robot pose. `person` instances are excluded from this Semantic-Geometric Global BEV
 layer, its candidate clearance, and its metadata; other semantic objects remain
 visible. The VLM uses this view as its primary BEV input when available.
 `/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
@@ -192,10 +181,29 @@ matching **Geometric Global BEV** without semantic labels. It is rendered by
 the VLM node from the current global occupancy and projects only the current
 fused-local BEV candidates into world coordinates. Candidate IDs are preserved,
 off-map points are omitted, and Geometric Global BEV no longer auto-samples its
-own candidate set while H candidates remain specific to HSGM Global BEV.
+own candidate set while H candidates remain specific to Semantic-Geometric Global BEV.
+Geometric Global BEV displays the robot's actual session trajectory from
+`/LIO/odom_vehicle` rather than joining approved goals with straight lines.
+Odometry samples are recorded after at least `0.08 m` of movement, capped at
+`4096` points, and marked as disconnected when an adjacent odometry sample
+jumps more than `0.35 m` or arrives more than one second after the previous
+sample. The renderer therefore does not draw through an obstacle across a
+localization jump or missing data gap. The purple `HISTORY`
+line is built only from connected measured samples, and
+`trajectory_segment_count` reports the number of continuous pieces. Its
+metadata fields are `trajectory`, `trajectory_count`,
+`trajectory_in_view_count`, `trajectory_length_m`, and
+`trajectory_segment_count`.
+
+Approved navigation goals remain in a separate session-only
+`spatial_memory` capped at 512 goals. They are still used for robot-relative
+VLM context and duplicate-goal suppression, but are no longer connected or
+drawn as the geometric trajectory. Both actual trajectory and goal memory are
+cleared when the VLM node restarts; neither is written to disk or used to
+modify fused-local, semantic-geometric, or occupancy maps.
 The BEV Viewer opens in
-Fused Local BEV mode; press `M` to switch between Fused Local BEV and HSGM
-Global BEV, and use number keys `1`–`3` for Fused Local BEV, HSGM Global BEV,
+Fused Local BEV mode; press `M` to switch between Fused Local BEV and
+Semantic-Geometric Global BEV, and use number keys `1`–`3` for Fused Local BEV, Semantic-Geometric Global BEV,
 and Geometric Global BEV. The old standalone `Global BEV` and `Local BEV`
 modes, subscriptions, and redundant Local-BEV display topic have been removed.
 
@@ -215,22 +223,29 @@ the C++ `image_transport republish` node decodes them to
 `/go2/panorama/image_raw` for RViz. The RViz panorama display must use
 `Reliable` QoS to match the raw publisher on ROS Foxy. The VLM caches only the
 compressed frame and decodes it on demand. Timing metadata is published on
-`/go2/panorama/meta`. The Go2 sender uses the latency guard from
+`/go2/panorama/meta`. The relay discards cached frames whose A4000 source age
+exceeds `SCAN_PANORAMA_MAX_SOURCE_AGE` (default `5.0` seconds), so a stale
+frame available while the Insta360 camera is initially off cannot remain in
+RViz and be mistaken for a live panorama. A read timeout or three consecutive
+stale frames switches the relay from the direct A4000 address to the existing
+`127.0.0.1:19997` SSH tunnel and retries after `0.5` seconds. Set the fallback
+with `SCAN_PANORAMA_FALLBACK_HOST` and `SCAN_PANORAMA_FALLBACK_PORT`. The Go2
+sender uses the latency guard from
 `tools/patches/supermap_camera_queue_latency.patch`, bounding queued packets to
 500 ms or 2 MB so navigation traffic is not starved during congestion.
 
 When the panorama is no more than three seconds
 older than the current front-camera frame, the VLM can use it as either
 surrounding context or the active waypoint-selection view. The RViz
-`选点方式` selector supports `前视相机`, `HSGM 全局 BEV`, `全景相机`,
-`融合局部 BEV`, and the default `自主决策（HSGM/全景）` Agent mode.
+`选点方式` selector supports `前视相机`, `Semantic-Geometric Global BEV`, `全景相机`,
+`融合局部 BEV`, and the default `自主决策（Semantic-Geometric/全景）` Agent mode.
 In panorama mode, the VLM node builds a new, stateless local BEV from the
 current panorama RGB, current dual-LiDAR cloud, and current local BEV image.
 No previous fused map or candidate is reused. The map is available on
 `/vlm_pixel_shadow/fused_local_bev`. The standalone `bev_viewer.py` window
 displays it in one image canvas together with `/bev_map/hsgm_image`: it starts
-with the fused local BEV, `M` switches to HSGM Global BEV, and another `M`
-switches back. Number keys `1`–`3` select Fused Local BEV, HSGM Global BEV,
+with the fused local BEV, `M` switches to Semantic-Geometric Global BEV, and another `M`
+switches back. Number keys `1`–`3` select Fused Local BEV, Semantic-Geometric Global BEV,
 and Geometric Global BEV; legacy Global BEV and Local BEV views are not
 available. The calibrated equirectangular
 image is sampled on an azimuth/range
@@ -271,24 +286,74 @@ The fusion combines complementary evidence conservatively:
 - The current local-BEV obstacle skeleton supplies the stable displayed
   obstacle structure.
 - Every current LiDAR obstacle return, including isolated thin returns, stays
-  in a separate safety mask and blocks candidates and clearance checks even
-  when it is not shown as a flashing red obstacle block.
+  in SCAN's path-safety mask. Candidate generation samples the stable road
+  component; the candidate layer treats at least six high returns in one local
+  neighborhood as a confirmed obstacle. Isolated one- or two-return spikes
+  therefore cannot make the VLM overlay blink while the stable local-BEV
+  obstacle and confirmed point cluster remain hard safety evidence.
 
 The fused free space is restricted to the component connected to the robot.
 Like the HSGM candidate generator, the fused map samples the connected safe
 component in 12 surrounding direction sectors. Each sector keeps several
 spatially separated range alternatives so an adjacent direction is not lost
 merely because its single highest-scoring point is too close to another
-candidate. A greedy pass then enforces 0.24 m clearance and 0.8 m world-space
-spacing. A previously selected sector can use a 0.20 m retained-clearance
-hysteresis only while the current frame still marks that connected region
-safe. While stationary, a retained point that is still confirmed by the
-current connected component and clearance stays in place instead of changing
-with score noise. If current support disappears, it has at most
-`SCAN_FUSED_CANDIDATE_HOLD_SECONDS=3.0` of grace; a current obstacle or safety
-hazard removes it immediately and motion disables the hold. This covers
-reachable routes around corners and behind the robot without requiring every
-point on a straight ray from the robot to be clear.
+candidate. A greedy pass then enforces 0.45 m clearance and 0.8 m world-space
+spacing within a default 3.0 m maximum range. A previously selected sector
+can use a 0.41 m retained-clearance hysteresis only while the current frame
+still marks that connected region safe.
+
+Candidate stabilization separates stable obstacles from transient road
+segmentation changes. A stable obstacle removes a point immediately. A
+confirmed point cluster, clearance dip or momentary loss of road connectivity
+must persist for at least three frames and 0.9 seconds, with the total support
+grace capped at 1.2 seconds; a sustained change is then removed. A new point
+also uses a rolling window of the latest eight safety observations and needs
+at least 60 percent current support plus a safe current frame, preventing a
+single safe gap from flashing a blocked point back. While stationary, a new
+candidate must be confirmed on two consecutive current-map frames, and an
+established candidate keeps its original pixel and metric position while the
+current map still supports it, so a one-to-two-pixel score fluctuation cannot
+move it. Motion disables the hold and follows the latest frame immediately.
+This remains a current-frame check: no historical fused map is retained.
+A second world-space gate projects every candidate into Geometric Global BEV.
+Current local fusion owns the complete 0.45 m robot clearance. The global map
+is projected back into the local grid before sampling, at a default 0.10 m
+known-obstacle tolerance, and each reachable direction sector is re-sampled
+inside the local/global safe intersection. A fork therefore keeps its safe
+left and right branch even when the first local score maximum lies close to a
+historical global obstacle contour. Candidates outside the global view are
+omitted. Global unknown cells remain eligible as frontiers because
+current-frame fused evidence still establishes local reachability. A missing,
+stale or mismatched
+global image/metadata pair fails closed for primary fused candidates and
+removes them until both are available again. Because the publisher sends the
+image and metadata as two separate topics, the VLM node caches the latest pair
+whose timestamps match exactly. During the short update interval it uses that
+last synchronized pair rather than falsely clearing candidates; the pair still
+obeys the 3.0-second freshness limit. The default 3.0 m range limit keeps
+each target comfortably below SCAN's 5 m planning horizon, reducing the chance
+that a long initial A* route is aborted and reversed after a new LiDAR frame.
+To avoid an empty panorama when the road is still usable, candidate supply has
+three layers. Primary candidates come from the current fusion and global
+obstacle gate. Missing direction sectors are then filled from fresh HSGM
+Global BEV candidates, converted from world into the robot-local frame and
+checked once more against current local obstacle masks. If both sources are
+empty while the panorama is fresh, strictly thresholded panorama-ground
+candidates provide an emergency visual fallback. IDs remain tied to the fixed
+direction sector, primary points are never overwritten, and all candidates
+keep the configured spacing. Image labels and VLM prompts identify
+`SEMANTIC-GEOMETRIC GLOBAL FALLBACK` and `PANORAMA-GROUND EMERGENCY` points explicitly so
+the emergency fallback is not presented as complete geometric proof.
+Stabilization is applied to the final composed set after these three sources
+are merged, so switching between them cannot flash a missing sector. The
+stabilized result is checked against Geometric Global BEV once more; a point
+rejected by that final gate is also discarded from the stabilizer cache.
+For a narrow fork, the node removes a robot-sized disk from the current stable
+reachable component and groups candidates by the remaining connected branches.
+Each physically separate branch keeps one highest-priority candidate, so a
+wide left branch does not receive two nearby sector points. An open room stays
+a single annulus after removing the disk and preserves its full-direction
+candidate set.
 A distance transform verifies corridor width and obstacle clearance.
 Continuous reachable bearing intervals are aggregated into sparse regions
 rather than placing dense points around the robot. The candidates are then
@@ -300,11 +365,13 @@ TF and still requires RViz approval and SCAN-Planner collision checking.
 
 This is a spatial/frame-local stability scheme; it does not create a temporal
 map history. Each required source must be no older than
-`SCAN_FUSED_SOURCE_MAX_AGE` (default `0.85` s). If panorama, local BEV, LiDAR,
-or localization becomes stale, the candidate list is cleared and the fused
-display shows which current source is missing. Retained points never reuse an
-old fused map: every point must still be safe in the current component and
-obstacle masks. The background worker republishes the fused map and annotated
+`SCAN_FUSED_SOURCE_MAX_AGE` (default `0.85` s). If local BEV, LiDAR, or
+localization becomes stale, primary fused candidates are cleared and the
+fused display shows which current source is missing. A fresh panorama is
+still decoded independently so HSGM or panorama-ground fallback directions
+can remain visible. Retained primary points never reuse an old fused map:
+every point must still be safe in the current component and obstacle masks.
+The background worker republishes the fused map and annotated
 panorama as current sources change; a manual VLM request rebuilds immediately
 from the same current sources.
 The overlay is 960 pixels wide by default
@@ -322,7 +389,9 @@ required fused-corridor depth margin), `SCAN_PANORAMA_CANDIDATE_MIN_REGION`
 `SCAN_PANORAMA_CANDIDATE_MIN_SPACING` (default `0.8` m). Current-frame fusion
 uses `SCAN_FUSED_LOCAL_BEV_SIZE=320`,
 `SCAN_FUSED_SOURCE_MAX_AGE=0.85`, and
-`SCAN_FUSED_CANDIDATE_CLEARANCE=0.24`; the output topic is configurable with
+`SCAN_FUSED_CANDIDATE_CLEARANCE=0.45`,
+`SCAN_FUSED_CANDIDATE_MAX_RANGE=3.0`, and
+`SCAN_FUSED_GLOBAL_MAP_MAX_AGE=3.0`; the output topic is configurable with
 `SCAN_FUSED_LOCAL_BEV_TOPIC`. `/LIO/clouds_lidar` uses FAST-LIO
 `cloud_registered_body` robot-local coordinates by default; set
 `SCAN_FUSED_CLOUD_COORDINATE_FRAME=world` only for a replay source whose point
@@ -395,6 +464,14 @@ Object detection starts by default with the full stack. Disable it with
 For pixel-to-world validation, start the VLM shadow node with
 `./tools/start_vlm_pixel_shadow.sh`. The VLM makes one low-reasoning request,
 returns a normalized floor pixel, and the node locks that point in the world.
+When thinking is enabled, the model's exported
+`reasoning_content`, final response, and parsed decision are written to the
+node log and published on `/vlm_pixel_shadow/vlm_reasoning`; the RViz approval
+panel shows them in its `VLM 思考过程与决策` section. Thinking is disabled by
+default so its tokens cannot crowd out the final JSON. Set
+`SCAN_VLM_ENABLE_THINKING=1` to enable it, optionally with
+`SCAN_VLM_THINKING_MAX_TOKENS` (default `1024`) to raise the shared completion
+budget.
 Selection is manual by default: startup does not call the VLM. Click
 `VLM 选点 / 重选` in the RViz approval panel to request one selection. Set
 `SCAN_VLM_AUTO_SELECT=1` only when the previous automatic query loop is

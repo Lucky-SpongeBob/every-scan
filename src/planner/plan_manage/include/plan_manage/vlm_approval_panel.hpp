@@ -61,10 +61,10 @@ private:
   void updateMotionLabel();
   void refreshAutoStatus();
   void refreshInstructionTasks();
+  void refreshVlmReasoning();
   void refreshCruiseStatus();
   void refreshBevClickStatus();
   void refreshBattery();
-  void refreshGpsStatus();
   void refreshBevPlanStatus();
   void setTaskStatusLabel(
     const QString & text, const std::string & style_class);
@@ -93,7 +93,6 @@ private:
 
   QLabel * motion_label_{nullptr};
   QLabel * auto_label_{nullptr};
-  QLabel * gps_label_{nullptr};
   QProgressBar * battery_bar_{nullptr};
   QLabel * status_label_{nullptr};
   QPushButton * approve_button_{nullptr};
@@ -107,6 +106,7 @@ private:
   QPushButton * instruction_stop_button_{nullptr};
   QPushButton * instruction_decompose_button_{nullptr};
   QTextEdit * subtask_output_{nullptr};
+  QTextEdit * vlm_reasoning_output_{nullptr};
   QLabel * subtask_progress_label_{nullptr};
   QLabel * cruise_label_{nullptr};
   QPushButton * cruise_start_button_{nullptr};
@@ -133,10 +133,11 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr auto_status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
     instruction_tasks_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
+    vlm_reasoning_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cruise_status_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr battery_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr gps_status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
     bev_plan_status_sub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr
@@ -149,17 +150,19 @@ private:
   std::mutex motion_mutex_;
   std::mutex auto_status_mutex_;
   std::mutex instruction_tasks_mutex_;
+  std::mutex vlm_reasoning_mutex_;
   std::mutex cruise_status_mutex_;
   std::mutex bev_click_mutex_;
   std::mutex bev_plan_mutex_;
   std::mutex bev_path_mutex_;
   std::mutex battery_mutex_;
-  std::mutex gps_status_mutex_;
   std::mutex bev_nav_mutex_;
   std::string latest_status_;
   std::string latest_auto_status_;
   std::string latest_instruction_tasks_;
   std::string last_rendered_instruction_tasks_;
+  std::string latest_vlm_reasoning_;
+  std::string last_rendered_vlm_reasoning_;
   std::string latest_cruise_status_;
   bool has_pending_bev_click_{false};
   double pending_bev_x_{0.0};
@@ -176,8 +179,6 @@ private:
   bool has_battery_{false};
   double battery_percent_{0.0};
   std::chrono::steady_clock::time_point last_battery_time_;
-  std::string latest_gps_status_;
-  std::chrono::steady_clock::time_point last_gps_status_time_;
   bool bev_navigation_active_{false};
   bool bev_navigation_completed_{false};
   bool bev_waypoint_active_{false};
@@ -204,7 +205,6 @@ private:
   std::string motion_style_class_;
   std::string auto_style_class_;
   std::string battery_style_class_;
-  std::string gps_style_class_;
   bool approve_is_rotation_{false};
   bool approve_is_backup_{false};
 };

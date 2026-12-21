@@ -13,6 +13,7 @@ from local_bev_fusion import (  # noqa: E402
     FusedCandidateStabilizer,
     LOCAL_BEV_FREE_BGR,
     LOCAL_BEV_OBSTACLE_BGR,
+    aggregate_candidates_by_branch,
     build_local_bev_candidates,
     build_fused_local_bev,
     rasterize_lidar_evidence,
@@ -253,6 +254,7 @@ def test_single_lidar_return_is_safety_hazard_but_not_flashing_obstacle_core():
     u, v = _forward_pixel(256, 9.0, 2.0)
 
     assert evidence["obstacle_hazard"][v, u]
+    assert not evidence["obstacle_cluster"][v, u]
     assert not evidence["obstacle"][v, u]
 
     clustered = np.vstack(
@@ -266,6 +268,7 @@ def test_single_lidar_return_is_safety_hazard_but_not_flashing_obstacle_core():
         size=256,
         range_m=9.0,
     )
+    assert clustered_evidence["obstacle_cluster"][v, u]
     assert clustered_evidence["obstacle"][v, u]
 
 
@@ -539,10 +542,16 @@ def test_candidate_stabilizer_holds_noise_but_drops_current_obstacle():
         min_spacing_m=0.8,
         retained_clearance_m=0.20,
     )
-    initial = stabilizer.update(
+    first_proposal = stabilizer.update(
         result,
         result["candidates"],
         now_s=10.0,
+    )
+    assert first_proposal == []
+    initial = stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=10.05,
     )
     assert initial
     assert not any(item["stabilized"] for item in initial)
@@ -577,30 +586,386 @@ def test_candidate_stabilizer_holds_noise_but_drops_current_obstacle():
     assert all(item["stabilized"] for item in still_supported)
 
     blocked_result = dict(result)
-    blocked_result["safety_obstacle_mask"] = result[
-        "safety_obstacle_mask"
+    blocked_result["candidate_obstacle_mask"] = result[
+        "candidate_obstacle_mask"
     ].copy()
     u, v = still_supported[0]["fused_bev_pixel"]
-    blocked_result["safety_obstacle_mask"][v, u] = True
-    after_obstacle = stabilizer.update(
+    blocked_result["candidate_obstacle_mask"][v, u] = True
+    first_hazard_frame = stabilizer.update(
         blocked_result,
         [],
         now_s=12.1,
     )
+    second_hazard_frame = stabilizer.update(
+        blocked_result,
+        [],
+        now_s=12.2,
+    )
+    third_quick_hazard = stabilizer.update(
+        blocked_result,
+        [],
+        now_s=12.3,
+    )
+    confirmed_hazard = stabilizer.update(
+        blocked_result,
+        [],
+        now_s=12.9,
+    )
+    assert still_supported[0]["id"] in {
+        item["id"] for item in first_hazard_frame
+    }
+    assert still_supported[0]["id"] in {
+        item["id"] for item in second_hazard_frame
+    }
+    assert all(
+        next(
+            item
+            for item in frame
+            if item["id"] == still_supported[0]["id"]
+        )["support_grace"]
+        for frame in (
+            first_hazard_frame,
+            second_hazard_frame,
+        )
+    )
+    assert still_supported[0]["id"] in {
+        item["id"] for item in third_quick_hazard
+    }
     assert still_supported[0]["id"] not in {
-        item["id"] for item in after_obstacle
+        item["id"] for item in confirmed_hazard
     }
 
     unsupported_result = dict(result)
     unsupported_result["robot_component_mask"] = np.zeros_like(
         result["robot_component_mask"]
     )
+    unsupported_result["stable_robot_component_mask"] = (
+        np.zeros_like(result["stable_robot_component_mask"])
+    )
     expired = stabilizer.update(
         unsupported_result,
         [],
-        now_s=13.4,
+        now_s=14.2,
     )
     assert expired == []
+
+
+def test_candidate_stabilizer_drops_sustained_loss_of_reachability():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=3.0,
+    )
+    assert result["candidates"]
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=3.0,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.41,
+    )
+    assert stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=20.0,
+    ) == []
+    assert stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=20.05,
+    )
+
+    unreachable = dict(result)
+    unreachable["robot_component_mask"] = np.zeros_like(
+        result["robot_component_mask"]
+    )
+    unreachable["stable_robot_component_mask"] = np.zeros_like(
+        result["stable_robot_component_mask"]
+    )
+    first_missing = stabilizer.update(
+        unreachable,
+        [],
+        now_s=20.05,
+    )
+    held = stabilizer.update(unreachable, [], now_s=20.5)
+    expired = stabilizer.update(unreachable, [], now_s=20.96)
+
+    assert first_missing
+    assert all(item["support_grace"] for item in first_missing)
+    assert held
+    assert expired == []
+
+
+def test_candidate_stabilizer_confirms_a_new_candidate_for_two_frames():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=4.5,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.20,
+    )
+
+    assert stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=30.0,
+    ) == []
+    confirmed = stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=30.05,
+    )
+
+    assert confirmed
+    assert all(
+        item["stability_reason"] == "confirmed_proposal"
+        for item in confirmed
+    )
+
+
+def test_candidate_stabilizer_does_not_reappear_after_a_single_safe_gap():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=4.5,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.20,
+    )
+    blocked_result = dict(result)
+    blocked_result["candidate_obstacle_mask"] = np.ones_like(
+        result["candidate_obstacle_mask"],
+        dtype=bool,
+    )
+
+    for index in range(8):
+        assert stabilizer.update(
+            blocked_result,
+            result["candidates"],
+            now_s=35.0 + index * 0.15,
+        ) == []
+
+    # One isolated safe scan after a long unsafe history is not enough to
+    # make an uncertain point flash back onto the map.
+    assert stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=36.2,
+    ) == []
+    recovered = []
+    for index in range(1, 6):
+        recovered = stabilizer.update(
+            result,
+            result["candidates"],
+            now_s=36.2 + index * 0.15,
+        )
+    assert recovered
+
+
+def test_candidate_stabilizer_locks_pixel_position_while_stationary():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=4.5,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.20,
+    )
+    stabilizer.update(result, result["candidates"], now_s=40.0)
+    established = stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=40.05,
+    )
+    target = established[0]
+    shifted = dict(target)
+    shifted["fused_bev_pixel"] = [
+        target["fused_bev_pixel"][0] + 1,
+        target["fused_bev_pixel"][1],
+    ]
+    shifted["left_m"] = round(
+        float(target["left_m"])
+        - float(result["range_m"]) / float(result["size"]),
+        4,
+    )
+
+    locked = stabilizer.update(result, [shifted], now_s=40.1)
+    locked_target = next(
+        item
+        for item in locked
+        if item["sampling_sector"] == target["sampling_sector"]
+    )
+
+    assert locked_target["id"] == target["id"]
+    assert locked_target["fused_bev_pixel"] == target[
+        "fused_bev_pixel"
+    ]
+    assert locked_target["stabilized"] is True
+    assert locked_target["position_locked"] is True
+    assert locked_target["stability_reason"] == "position_locked"
+
+
+def test_candidate_stabilizer_follows_the_current_proposal_while_moving():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=4.5,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.20,
+    )
+    initial = stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=50.0,
+        hold_seconds=0.0,
+    )
+    shifted = dict(initial[0])
+    shifted["fused_bev_pixel"] = [
+        shifted["fused_bev_pixel"][0] + 2,
+        shifted["fused_bev_pixel"][1] + 1,
+    ]
+
+    moving = stabilizer.update(
+        result,
+        [shifted],
+        now_s=50.1,
+        hold_seconds=0.0,
+    )
+
+    assert len(moving) == 1
+    assert moving[0]["fused_bev_pixel"] == shifted[
+        "fused_bev_pixel"
+    ]
+    assert moving[0]["position_locked"] is False
+
+
+def test_candidate_stabilizer_drops_a_stable_obstacle_immediately():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=4.5,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.20,
+    )
+    stabilizer.update(result, result["candidates"], now_s=60.0)
+    established = stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=60.05,
+    )
+    target = established[0]
+    u, v = target["fused_bev_pixel"]
+    blocked_result = dict(result)
+    blocked_result["obstacle_mask"] = result[
+        "obstacle_mask"
+    ].copy()
+    blocked_result["obstacle_mask"][v, u] = True
+
+    after_obstacle = stabilizer.update(
+        blocked_result,
+        [],
+        now_s=60.1,
+    )
+
+    assert target["id"] not in {
+        item["id"] for item in after_obstacle
+    }
+
+
+def test_raw_lidar_safety_flicker_does_not_flash_the_candidate_overlay():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+    stabilizer = FusedCandidateStabilizer(
+        hold_seconds=3.0,
+        min_range_m=1.2,
+        max_range_m=4.5,
+        min_spacing_m=0.8,
+        retained_clearance_m=0.20,
+    )
+    stabilizer.update(result, result["candidates"], now_s=70.0)
+    established = stabilizer.update(
+        result,
+        result["candidates"],
+        now_s=70.05,
+    )
+    noisy = dict(result)
+    noisy["safety_obstacle_mask"] = np.ones_like(
+        result["safety_obstacle_mask"],
+        dtype=bool,
+    )
+    noisy["robot_component_mask"] = np.zeros_like(
+        result["robot_component_mask"],
+        dtype=bool,
+    )
+    noisy["clearance_m"] = np.zeros_like(
+        result["clearance_m"],
+        dtype=np.float32,
+    )
+
+    held = stabilizer.update(
+        noisy,
+        result["candidates"],
+        now_s=70.1,
+    )
+
+    assert [item["id"] for item in held] == [
+        item["id"] for item in established
+    ]
+    assert all(item["support_grace"] is False for item in held)
 
 
 def test_sector_alternatives_preserve_neighbouring_direction_coverage():
@@ -668,6 +1033,139 @@ def test_sector_alternatives_preserve_neighbouring_direction_coverage():
         for index, first in enumerate(candidates)
         for second in candidates[index + 1 :]
     )
+
+
+def test_global_sampling_mask_preserves_left_and_right_fork_branches():
+    size = 256
+    center = size // 2
+    allowed = np.zeros((size, size), dtype=bool)
+    allowed[
+        center - 28:center + 29,
+        max(0, center - 96):min(size, center + 97),
+    ] = True
+
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        size=size,
+        range_m=9.0,
+        max_range_m=3.0,
+        sampling_allowed_mask=allowed,
+    )
+
+    bearings = [float(item["bearing_deg"]) for item in result["candidates"]]
+    assert any(60.0 <= bearing <= 120.0 for bearing in bearings)
+    assert any(-120.0 <= bearing <= -60.0 for bearing in bearings)
+    assert all(
+        allowed[
+            int(item["fused_bev_pixel"][1]),
+            int(item["fused_bev_pixel"][0]),
+        ]
+        for item in result["candidates"]
+    )
+
+
+def test_branch_aggregation_keeps_one_point_per_fork_branch():
+    size = 200
+    center = size // 2
+    component = np.zeros((size, size), dtype=bool)
+    component[center - 5:center + 6, 15:center + 1] = True
+    component[center - 5:center + 6, center:186] = True
+    candidates = [
+        {
+            "id": 8,
+            "forward_m": 0.0,
+            "left_m": 2.0,
+            "radius_m": 2.0,
+            "bearing_deg": 90.0,
+            "sampling_sector": 7,
+            "fused_bev_pixel": [60, center],
+            "candidate_source": "fused_local_bev",
+            "clearance_m": 0.8,
+        },
+        {
+            "id": 9,
+            "forward_m": 0.0,
+            "left_m": 1.5,
+            "radius_m": 1.5,
+            "bearing_deg": 90.0,
+            "sampling_sector": 8,
+            "fused_bev_pixel": [70, center],
+            "candidate_source": "hsgm_global_bev_fallback",
+            "clearance_m": 0.9,
+        },
+        {
+            "id": 4,
+            "forward_m": 0.0,
+            "left_m": -2.0,
+            "radius_m": 2.0,
+            "bearing_deg": -90.0,
+            "sampling_sector": 3,
+            "fused_bev_pixel": [140, center],
+            "candidate_source": "fused_local_bev",
+            "clearance_m": 0.8,
+        },
+    ]
+
+    selected = aggregate_candidates_by_branch(
+        component,
+        candidates,
+        size=size,
+        range_m=10.0,
+        robot_separation_radius_m=0.8,
+    )
+
+    assert [item["id"] for item in selected] == [4, 8]
+
+
+def test_branch_aggregation_preserves_all_directions_in_open_space():
+    size = 200
+    center = size // 2
+    yy, xx = np.ogrid[:size, :size]
+    component = (xx - center) ** 2 + (yy - center) ** 2 <= 80 ** 2
+    candidates = [
+        {
+            "id": 4,
+            "forward_m": 0.0,
+            "left_m": -3.0,
+            "radius_m": 3.0,
+            "bearing_deg": -90.0,
+            "sampling_sector": 3,
+            "fused_bev_pixel": [center + 60, center],
+            "candidate_source": "fused_local_bev",
+        },
+        {
+            "id": 6,
+            "forward_m": 3.0,
+            "left_m": 0.0,
+            "radius_m": 3.0,
+            "bearing_deg": 0.0,
+            "sampling_sector": 5,
+            "fused_bev_pixel": [center, center - 60],
+            "candidate_source": "fused_local_bev",
+        },
+        {
+            "id": 9,
+            "forward_m": 0.0,
+            "left_m": 3.0,
+            "radius_m": 3.0,
+            "bearing_deg": 90.0,
+            "sampling_sector": 8,
+            "fused_bev_pixel": [center - 60, center],
+            "candidate_source": "fused_local_bev",
+        },
+    ]
+
+    selected = aggregate_candidates_by_branch(
+        component,
+        candidates,
+        size=size,
+        range_m=10.0,
+        robot_separation_radius_m=0.8,
+    )
+
+    assert [item["id"] for item in selected] == [4, 6, 9]
 
 
 def test_world_cloud_points_convert_to_robot_forward_and_left():

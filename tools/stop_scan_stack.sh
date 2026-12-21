@@ -125,9 +125,6 @@ panorama_ingest_tunnel_stop
 printf '停止工作站语义分割...\n'
 "$SCRIPT_DIR/stop_semantic_scene.sh"
 
-printf '停止工作站 GPS 状态节点...\n'
-stop_local_pgids "GPS status" 'gps_status_node\.py'
-
 printf '停止工作站 BEV 俯视投影...\n'
 stop_local_pgids "BEV map" 'bev_map_node\.py'
 

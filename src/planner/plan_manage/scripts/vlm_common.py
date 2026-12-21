@@ -25,7 +25,13 @@ def load_dotenv(path):
                 os.environ.setdefault(key, value)
 
 
-def query_json(args, prompt, image_jpeg, max_tokens=384):
+def query_json(
+    args,
+    prompt,
+    image_jpeg,
+    max_tokens=384,
+    diagnostics=None,
+):
     api_key = os.environ.get("VLM_API_KEY", "")
     if not api_key:
         raise RuntimeError("VLM_API_KEY is missing")
@@ -52,6 +58,19 @@ def query_json(args, prompt, image_jpeg, max_tokens=384):
                 },
             }
         )
+    requested_max_tokens = int(max_tokens)
+    thinking = bool(getattr(args, "enable_thinking", False))
+    if thinking:
+        # Reasoning tokens share the completion budget with the final JSON.
+        # Keep a separate floor so enabling diagnostics cannot truncate a
+        # previously working decision response.
+        reasoning_tokens = int(
+            getattr(args, "thinking_max_tokens", 1024)
+        )
+        requested_max_tokens = max(
+            requested_max_tokens,
+            max(1, reasoning_tokens),
+        )
     payload = {
         "model": args.model,
         "messages": [
@@ -60,11 +79,11 @@ def query_json(args, prompt, image_jpeg, max_tokens=384):
                 "content": content,
             }
         ],
-        "max_tokens": int(max_tokens),
+        "max_tokens": requested_max_tokens,
         "temperature": 0,
         "response_format": {"type": "json_object"},
     }
-    if getattr(args, "enable_thinking", False):
+    if thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": True}
         reasoning_effort = getattr(args, "reasoning_effort", "low")
         if reasoning_effort in ("low", "medium", "high"):
@@ -82,18 +101,37 @@ def query_json(args, prompt, image_jpeg, max_tokens=384):
     with urlopen(request, timeout=args.api_timeout) as response:
         body = json.load(response)
     choice = body["choices"][0]
-    message = choice["message"].get("content", "")
-    if not message:
-        message = choice["message"].get("reasoning_content", "")
+    message_data = choice["message"]
+    content = str(message_data.get("content", "") or "")
+    reasoning_content = str(
+        message_data.get("reasoning_content", "") or ""
+    )
+    message = content or reasoning_content
+    if diagnostics is not None:
+        # Preserve the model explanation even when the final JSON is missing
+        # or malformed.  This is the main diagnostic path for failed choices.
+        diagnostics.update(
+            {
+                "finish_reason": str(
+                    choice.get("finish_reason", "") or ""
+                ),
+                "content": content,
+                "reasoning_content": reasoning_content,
+                "raw_message": message,
+                "requested_max_tokens": requested_max_tokens,
+            }
+        )
     match = re.search(r"\{.*\}", message, re.DOTALL)
     if match is None:
         raise RuntimeError(
             "VLM did not return JSON: finish=%s content_chars=%d "
-            "reasoning_chars=%d"
+            "reasoning_chars=%d max_tokens=%d"
             % (
                 choice.get("finish_reason"),
                 len(choice["message"].get("content", "")),
                 len(choice["message"].get("reasoning_content", "")),
+                requested_max_tokens,
             )
         )
-    return json.loads(match.group(0))
+    result = json.loads(match.group(0))
+    return result

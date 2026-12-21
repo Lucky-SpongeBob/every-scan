@@ -10,6 +10,7 @@ sys.path.insert(0, str(SCRIPTS))
 from hsgm_bev import (  # noqa: E402
     HSGM_OBSTACLE_BGR,
     HSGM_WALKABLE_BGR,
+    SEMANTIC_GEOMETRIC_BEV_TITLE,
     build_hsgm_candidates,
     hsgm_pixel_to_world,
     render_hsgm_base,
@@ -34,6 +35,13 @@ def _synthetic_global_bev():
         "robot_yaw": 0.0,
     }
     return image, meta
+
+
+def test_semantic_geometric_bev_uses_english_display_name():
+    assert (
+        SEMANTIC_GEOMETRIC_BEV_TITLE
+        == "SEMANTIC-GEOMETRIC GLOBAL BEV"
+    )
 
 
 def test_hsgm_renderer_separates_geometry_and_unknown():
@@ -218,3 +226,121 @@ def test_geometry_render_uses_only_supplied_fused_candidates():
     )
     assert empty_meta["candidates"] == []
     assert not np.array_equal(rendered, empty)
+
+
+def test_geometry_render_draws_approved_goal_history():
+    image, meta = _synthetic_global_bev()
+    trajectory = [
+        {
+            "sequence": 1,
+            "world_x": -7.0,
+            "world_y": -2.0,
+        },
+        {
+            "sequence": 2,
+            "world_x": -5.0,
+            "world_y": 0.0,
+        },
+        {
+            "sequence": 3,
+            "world_x": -3.0,
+            "world_y": 1.0,
+        },
+    ]
+
+    rendered, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+        trajectory=trajectory,
+    )
+    without_history, empty_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+        trajectory=[],
+    )
+    legacy, legacy_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+    )
+
+    assert not np.array_equal(rendered, without_history)
+    assert output_meta["trajectory"] == trajectory
+    assert output_meta["trajectory_count"] == 3
+    assert output_meta["trajectory_in_view_count"] == 3
+    assert output_meta["trajectory_length_m"] > 4.0
+    assert output_meta["trajectory_segment_count"] == 1
+    assert empty_meta["trajectory"] == []
+    assert empty_meta["trajectory_count"] == 0
+    assert empty_meta["trajectory_in_view_count"] == 0
+    assert "trajectory" not in legacy_meta
+    assert not np.array_equal(legacy, without_history)
+
+
+def test_geometry_trajectory_does_not_join_across_odometry_gap():
+    image, meta = _synthetic_global_bev()
+    trajectory = [
+        {
+            "sequence": 1,
+            "segment_id": 1,
+            "connected_from_previous": False,
+            "draw_marker": False,
+            "world_x": -7.0,
+            "world_y": -2.0,
+        },
+        {
+            "sequence": 2,
+            "segment_id": 1,
+            "connected_from_previous": True,
+            "draw_marker": False,
+            "world_x": -6.0,
+            "world_y": -2.0,
+        },
+        {
+            "sequence": 3,
+            "segment_id": 2,
+            "connected_from_previous": False,
+            "draw_marker": False,
+            "world_x": 3.0,
+            "world_y": 2.0,
+        },
+    ]
+
+    rendered, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+        trajectory=trajectory,
+    )
+    joined = [dict(item) for item in trajectory]
+    joined[2]["connected_from_previous"] = True
+    joined[2]["segment_id"] = 1
+    joined_image, joined_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+        trajectory=joined,
+    )
+
+    assert output_meta["trajectory_segment_count"] == 2
+    assert output_meta["trajectory_length_m"] == 1.0
+    assert joined_meta["trajectory_segment_count"] == 1
+    assert joined_meta["trajectory_length_m"] > 10.0
+    assert not np.array_equal(rendered, joined_image)

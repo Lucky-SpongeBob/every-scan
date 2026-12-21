@@ -24,7 +24,6 @@ def test_rviz_profile_excludes_eager_subscription_topics():
     for topic in (
         "/joint_states",
         "/go2/imu_yaw",
-        "/gnss",
         "/LIO/odom_imu",
         "/LIO/relocalized/odom_vehicle",
         "/planning/cautious_mode",

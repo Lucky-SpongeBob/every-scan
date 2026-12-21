@@ -1,4 +1,6 @@
 from pathlib import Path
+import io
+import json
 import sys
 import threading
 import time
@@ -27,15 +29,26 @@ from panorama_camera_relay import (  # noqa: E402
     TIMING_FIELDS,
     TimedPanoramaClient,
     VERSION,
+    panorama_endpoints,
+    panorama_source_age_s,
 )
 from vlm_pixel_shadow import (  # noqa: E402
     VlmPixelShadow,
     annotate_hsgm_candidate_prefixes,
     annotate_panorama_for_vlm,
+    append_odometry_trajectory,
+    append_spatial_goal,
+    filter_agent_candidates_with_spatial_memory,
+    filter_fused_candidates_with_global_bev,
+    format_spatial_memory_prompt,
     fused_candidates_to_world,
+    global_bev_local_sampling_mask,
+    merge_hsgm_fallback_candidates,
+    merge_panorama_ground_fallback_candidates,
     parse_agent_candidate_choice,
     parse_instruction_decomposition,
 )
+from vlm_common import query_json  # noqa: E402
 
 
 class MemorySocket:
@@ -130,6 +143,44 @@ def test_panorama_annotation_preserves_shape_and_adds_direction_guides():
     assert np.count_nonzero(annotated[:, 89]) > 0
     assert np.count_nonzero(annotated[:, 179]) > 0
     assert np.count_nonzero(annotated[:, 269]) > 0
+
+
+def test_panorama_source_age_rejects_missing_and_stale_timestamps():
+    now = 1_700_000_100.0
+    fresh = {"host_ns": 1_700_000_099_500_000_000}
+    stale = {"host_ns": 1_699_999_000_000_000_000}
+
+    assert panorama_source_age_s(fresh, now=now) == 0.5
+    assert panorama_source_age_s(stale, now=now) > 1000.0
+    assert panorama_source_age_s({}, now=now) == float("inf")
+    assert panorama_source_age_s(
+        {"host_ns": 0},
+        now=now,
+    ) == float("inf")
+
+
+def test_panorama_endpoints_deduplicate_primary_and_fallback():
+    assert panorama_endpoints(
+        "10.126.56.7",
+        9997,
+        "127.0.0.1",
+        19997,
+    ) == [
+        ("10.126.56.7", 9997),
+        ("127.0.0.1", 19997),
+    ]
+    assert panorama_endpoints(
+        "127.0.0.1",
+        19997,
+        "127.0.0.1",
+        19997,
+    ) == [("127.0.0.1", 19997)]
+    assert panorama_endpoints(
+        "10.126.56.7",
+        9997,
+        "",
+        0,
+    ) == [("10.126.56.7", 9997)]
 
 
 def test_panorama_relay_publishes_pending_frame_on_ros_timer():
@@ -689,6 +740,7 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
         }
         node.snapshot_live_fused_selection = lambda: {
             "ready": True,
+                "panorama_ready": True,
             "candidates": [panorama_candidate],
             "panorama_snapshot": panorama_snapshot,
             "missing_sources": [],
@@ -1023,3 +1075,1074 @@ def test_fused_candidates_project_to_world_with_stable_ids():
         item["candidate_source"] == "fused_local_bev"
         for item in world
     )
+
+
+def _global_bev_with_obstacle():
+    image = np.full((100, 100, 3), (24, 24, 26), dtype=np.uint8)
+    image[20:80, 40:75] = (120, 170, 105)
+    # world (0, 2): center=(50,50), view_range=20 m, 5 px/m.
+    image[37:44, 47:54] = (48, 48, 92)
+    meta = {
+        "size": 100,
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 20.0,
+    }
+    return image, meta
+
+
+def test_global_bev_sampling_mask_guides_local_candidates_around_obstacle():
+    global_image, global_meta = _global_bev_with_obstacle()
+
+    allowed = global_bev_local_sampling_mask(
+        local_size=100,
+        local_range_m=20.0,
+        robot_pose=(0.0, 0.0, 0.0),
+        global_image=global_image,
+        global_meta=global_meta,
+        obstacle_clearance_m=0.10,
+    )
+
+    assert allowed is not None
+    # Local (u=40, v=50) is world (0, 2), which contains the global obstacle.
+    assert not allowed[50, 40]
+    # Local (u=60, v=60) is world (-2, -2), a valid unknown frontier.
+    assert allowed[60, 60]
+
+
+def test_global_bev_filter_rejects_obstacle_and_outside_candidates():
+    global_image, global_meta = _global_bev_with_obstacle()
+    candidates = [
+        {"id": 1, "forward_m": 2.0, "left_m": 0.0},
+        {"id": 2, "forward_m": 0.0, "left_m": 2.0},
+        {"id": 3, "forward_m": -2.0, "left_m": -2.0},
+        {"id": 4, "forward_m": 11.0, "left_m": 0.0},
+    ]
+
+    filtered, summary = filter_fused_candidates_with_global_bev(
+        candidates,
+        robot_pose=(0.0, 0.0, 0.0),
+        global_image=global_image,
+        global_meta=global_meta,
+        obstacle_clearance_m=0.45,
+    )
+
+    assert [item["id"] for item in filtered] == [1, 3]
+    assert all(
+        item["geometric_global_bev_checked"] for item in filtered
+    )
+    assert summary["available"] is True
+    assert summary["checked_count"] == 4
+    assert summary["kept_count"] == 2
+    assert summary["rejected_count"] == 2
+    reasons = {
+        item["id"]: item["reason"]
+        for item in summary["rejected_candidates"]
+    }
+    assert reasons == {
+        2: "geometric_global_bev_obstacle",
+        4: "outside_geometric_global_bev",
+    }
+
+
+def test_global_bev_filter_keeps_unknown_frontier_and_fails_closed_without_map():
+    global_image, global_meta = _global_bev_with_obstacle()
+    candidates = [
+        {"id": 7, "forward_m": -2.0, "left_m": -2.0},
+    ]
+
+    frontier, frontier_summary = filter_fused_candidates_with_global_bev(
+        candidates,
+        robot_pose=(0.0, 0.0, 0.0),
+        global_image=global_image,
+        global_meta=global_meta,
+    )
+    rejected, unavailable_summary = (
+        filter_fused_candidates_with_global_bev(
+            candidates,
+            robot_pose=(0.0, 0.0, 0.0),
+            global_image=None,
+            global_meta=None,
+        )
+    )
+
+    assert [item["id"] for item in frontier] == [7]
+    assert frontier_summary["rejected_count"] == 0
+    assert rejected == []
+    assert unavailable_summary["available"] is False
+    assert unavailable_summary["kept_count"] == 0
+    assert unavailable_summary["rejected_count"] == 1
+    assert (
+        unavailable_summary["reason"]
+        == "geometric_global_bev_unavailable"
+    )
+
+
+def test_global_bev_snapshot_rejects_stale_or_mismatched_metadata():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(fused_global_map_max_age=3.0)
+    image = np.zeros((10, 10, 3), dtype=np.uint8)
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    node.latest_global_bev_image = image
+    node.latest_global_bev_header = header
+    node.latest_global_bev_meta = {
+        "stamp": 100.0,
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+    }
+
+    def set_clock(seconds):
+        node.get_clock = lambda: SimpleNamespace(
+            now=lambda: SimpleNamespace(
+                to_msg=lambda: Time(
+                    sec=int(seconds),
+                    nanosec=int(round((seconds % 1.0) * 1e9)),
+                )
+            )
+        )
+
+    set_clock(102.5)
+    current_image, current_meta = node.snapshot_global_bev_geometry()
+    assert np.array_equal(current_image, image)
+    assert current_meta["stamp"] == 100.0
+
+    set_clock(104.0)
+    assert node.snapshot_global_bev_geometry() == (None, None)
+
+    set_clock(102.5)
+    node.latest_global_bev_meta = {
+        "stamp": 102.0,
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+    }
+    assert node.snapshot_global_bev_geometry() == (None, None)
+
+
+def test_global_bev_snapshot_uses_last_synced_pair_during_async_update():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(fused_global_map_max_age=3.0)
+    synced_image = np.full((10, 10, 3), 11, dtype=np.uint8)
+    current_image = np.full((10, 10, 3), 22, dtype=np.uint8)
+    synced_header = Header(stamp=Time(sec=100, nanosec=0))
+    node.synced_global_bev_image = synced_image
+    node.synced_global_bev_header = synced_header
+    node.synced_global_bev_meta = {
+        "stamp": 100.0,
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+    }
+    # The image callback can run before the matching metadata callback.
+    node.latest_global_bev_image = current_image
+    node.latest_global_bev_header = Header(
+        stamp=Time(sec=102, nanosec=0)
+    )
+    node.latest_global_bev_meta = dict(
+        node.synced_global_bev_meta
+    )
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(sec=102, nanosec=500000000)
+        )
+    )
+
+    image, meta = node.snapshot_global_bev_geometry()
+
+    assert np.array_equal(image, synced_image)
+    assert meta["stamp"] == 100.0
+
+
+def test_hsgm_fallback_fills_missing_sector_and_rejects_local_obstacle():
+    result = {
+        "ready": True,
+        "size": 100,
+        "range_m": 20.0,
+        "obstacle_mask": np.zeros((100, 100), dtype=bool),
+        "safety_obstacle_mask": np.zeros((100, 100), dtype=bool),
+    }
+    # world (2, -2), robot at origin yaw 0 -> pixel (60, 40).
+    result["safety_obstacle_mask"][40, 60] = True
+    primary = [
+        {
+            "id": 7,
+            "forward_m": 2.0,
+            "left_m": 0.0,
+            "radius_m": 2.0,
+            "bearing_deg": 0.0,
+            "sampling_sector": 6,
+        }
+    ]
+    hsgm_candidates = [
+        {
+            "id": 1,
+            "world_x": 2.0,
+            "world_y": 0.2,
+            "clearance_m": 0.8,
+        },
+        {
+            "id": 2,
+            "world_x": 0.0,
+            "world_y": -2.0,
+            "clearance_m": 0.6,
+        },
+        {
+            "id": 3,
+            "world_x": 2.0,
+            "world_y": -2.0,
+            "clearance_m": 0.7,
+        },
+    ]
+
+    merged, summary = merge_hsgm_fallback_candidates(
+        primary,
+        hsgm_candidates,
+        robot_pose=(0.0, 0.0, 0.0),
+        result=result,
+        min_range_m=1.2,
+        preferred_max_range_m=3.0,
+        fallback_max_range_m=4.5,
+        min_spacing_m=0.8,
+        max_candidates=12,
+    )
+
+    assert [item["id"] for item in merged] == [4, 7]
+    assert merged[0]["candidate_source"] == "hsgm_global_bev_fallback"
+    assert merged[0]["global_fallback"] is True
+    assert merged[0]["forward_m"] == 0.0
+    assert merged[0]["left_m"] == -2.0
+    assert summary["preferred_added"] == 1
+    assert summary["rejected_local_obstacle"] == 1
+    assert summary["emergency_added"] == 0
+
+
+def test_hsgm_fallback_uses_far_emergency_only_when_no_near_candidate():
+    result = {
+        "ready": True,
+        "size": 100,
+        "range_m": 20.0,
+        "obstacle_mask": np.zeros((100, 100), dtype=bool),
+        "safety_obstacle_mask": np.zeros((100, 100), dtype=bool),
+    }
+    hsgm_candidates = [
+        {
+            "id": 1,
+            "world_x": 3.8,
+            "world_y": 0.0,
+            "clearance_m": 1.0,
+        }
+    ]
+
+    merged, summary = merge_hsgm_fallback_candidates(
+        [],
+        hsgm_candidates,
+        robot_pose=(0.0, 0.0, 0.0),
+        result=result,
+        min_range_m=1.2,
+        preferred_max_range_m=3.0,
+        fallback_max_range_m=4.5,
+        min_spacing_m=0.8,
+        max_candidates=12,
+    )
+
+    assert len(merged) == 1
+    assert merged[0]["radius_m"] == 3.8
+    assert merged[0]["distance_fallback"] is True
+    assert summary["emergency_added"] == 1
+    assert summary["preferred_added"] == 0
+
+
+def test_panorama_ground_fallback_supplies_candidates_only_when_empty():
+    result = {
+        "ready": True,
+        "size": 100,
+        "range_m": 20.0,
+        "obstacle_mask": np.zeros((100, 100), dtype=bool),
+        "safety_obstacle_mask": np.zeros((100, 100), dtype=bool),
+    }
+    panorama_candidates = [
+        {
+            "forward_m": 2.0,
+            "left_m": 0.0,
+            "radius_m": 2.0,
+            "bearing_deg": 0.0,
+            "visual_ground_support": 0.85,
+        },
+        {
+            "forward_m": 0.0,
+            "left_m": 2.0,
+            "radius_m": 2.0,
+            "bearing_deg": 90.0,
+            "visual_ground_support": 0.8,
+        },
+    ]
+
+    fallback, summary = (
+        merge_panorama_ground_fallback_candidates(
+            [],
+            panorama_candidates,
+            result,
+            min_spacing_m=0.8,
+            max_candidates=12,
+        )
+    )
+    primary = [{"forward_m": 2.0, "left_m": 0.0, "bearing_deg": 0.0}]
+    untouched, untouched_summary = (
+        merge_panorama_ground_fallback_candidates(
+            primary,
+            panorama_candidates,
+            result,
+            min_spacing_m=0.8,
+            max_candidates=12,
+        )
+    )
+
+    assert len(fallback) == 2
+    assert all(
+        item["candidate_source"] == "panorama_ground_fallback"
+        and item["panorama_ground_fallback"] is True
+        for item in fallback
+    )
+    assert summary["added"] == 2
+    assert untouched == primary
+    assert untouched_summary["reason"] == "primary_candidates_available"
+
+
+def test_fused_candidate_defaults_are_short_and_clear():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(
+        panorama_candidate_min_range_m=1.2,
+        panorama_candidate_max_range_m=4.5,
+    )
+
+    options = node._fused_local_bev_options()
+
+    assert options["max_range_m"] == 3.0
+    assert options["required_clearance_m"] == 0.45
+    assert abs(options["retained_clearance_m"] - 0.41) < 1e-9
+
+
+def test_fused_fusion_pipeline_applies_global_bev_obstacle_gate():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.fusion_cache_lock = threading.Lock()
+    node.args = SimpleNamespace(
+        fused_local_bev_size=100,
+        bev_range_m=20.0,
+        panorama_candidate_min_range_m=1.2,
+        panorama_candidate_max_range_m=4.5,
+        fused_candidate_max_range_m=3.0,
+        fused_candidate_clearance_m=0.45,
+        fused_candidate_hold_seconds=0.0,
+    )
+    node.previous_fused_candidates = []
+    node.current_panorama_evidence_cache = None
+    node.motion_ready = False
+    node.is_moving = False
+    node.fused_candidate_stabilizer = None
+    node.snapshot_hsgm_fallback_candidates = lambda: (
+        [
+            {
+                "id": 3,
+                "world_x": 0.0,
+                "world_y": -2.0,
+                "clearance_m": 0.7,
+            }
+        ],
+        {
+            "available": True,
+            "age_s": 0.1,
+            "reason": "ok",
+        },
+    )
+    global_image, global_meta = _global_bev_with_obstacle()
+    node.snapshot_global_bev_geometry = lambda: (
+        global_image,
+        global_meta,
+    )
+    local_candidates = [
+        {
+            "id": 1,
+            "forward_m": 2.0,
+            "left_m": 0.0,
+            "radius_m": 2.0,
+            "bearing_deg": 0.0,
+            "sampling_sector": 6,
+            "fused_bev_pixel": [60, 50],
+        },
+        {
+            "id": 2,
+            "forward_m": 0.0,
+            "left_m": 2.0,
+            "radius_m": 2.0,
+            "bearing_deg": 90.0,
+            "sampling_sector": 9,
+            "fused_bev_pixel": [50, 40],
+        },
+    ]
+    result = {
+        "ready": True,
+        "size": 100,
+        "range_m": 20.0,
+        "resolution_m": 0.2,
+        "missing_sources": [],
+        "candidates": [dict(item) for item in local_candidates],
+        "source_masks": {},
+        "free_mask": np.ones((100, 100), dtype=bool),
+        "obstacle_mask": np.zeros((100, 100), dtype=bool),
+    }
+    snapshot = {
+        "panorama_image": np.zeros((20, 40, 3), dtype=np.uint8),
+        "local_bev_image": np.zeros((100, 100, 3), dtype=np.uint8),
+        "lidar_points_local": np.zeros((30, 3), dtype=np.float64),
+        "source_stamps": {"panorama": 100_000_000_000},
+        "source_key": ("current", 100),
+        "ages_s": {"panorama": 0.0},
+        "robot_pose": (0.0, 0.0, 0.0),
+        "missing_sources": [],
+    }
+
+    def fake_projection(candidates, *args, **kwargs):
+        return [
+            dict(
+                item,
+                panorama_pixel=[10 + index, 10],
+                panorama_x=0.5,
+                panorama_y=0.5,
+            )
+            for index, item in enumerate(candidates)
+        ]
+
+    with patch(
+        "vlm_pixel_shadow.panorama_ground_evidence",
+        return_value={},
+    ), patch(
+        "vlm_pixel_shadow.build_fused_local_bev",
+        return_value=result,
+    ), patch(
+        "vlm_pixel_shadow.render_fused_local_bev",
+        return_value=np.zeros((100, 100, 3), dtype=np.uint8),
+    ), patch(
+        "vlm_pixel_shadow.project_panorama_candidates",
+        side_effect=fake_projection,
+    ):
+        (
+            output_result,
+            candidates,
+            _,
+            _,
+            meta,
+        ) = node.build_fusion_outputs_from_snapshot(snapshot)
+
+    assert [item["id"] for item in candidates] == [4, 1]
+    assert [
+        item["id"] for item in output_result["candidates"]
+    ] == [4, 1]
+    assert [
+        item["id"] for item in node.previous_fused_candidates
+    ] == [4, 1]
+    assert meta["global_bev_filter"]["available"] is True
+    assert meta["global_bev_filter"]["rejected_count"] == 1
+    assert meta["global_bev_filter"]["rejected_candidates"][0][
+        "id"
+    ] == 2
+    assert (
+        meta["candidate_fallbacks"]["hsgm_merge"]["preferred_added"]
+        == 1
+    )
+
+
+def test_panorama_fallback_survives_unavailable_local_fusion_sources():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.fusion_cache_lock = threading.Lock()
+    node.args = SimpleNamespace(
+        fused_local_bev_size=100,
+        bev_range_m=20.0,
+        panorama_candidate_min_range_m=1.2,
+        panorama_candidate_max_range_m=4.5,
+        fused_candidate_max_range_m=3.0,
+        fused_candidate_clearance_m=0.45,
+        fused_candidate_hold_seconds=0.0,
+    )
+    node.previous_fused_candidates = []
+    node.current_panorama_evidence_cache = None
+    node.motion_ready = False
+    node.is_moving = False
+    node.fused_candidate_stabilizer = None
+    node.snapshot_global_bev_geometry = lambda: (None, None)
+    node.snapshot_hsgm_fallback_candidates = lambda: (
+        [],
+        {
+            "available": False,
+            "age_s": None,
+            "reason": "hsgm_candidates_unavailable",
+        },
+    )
+    result = {
+        "ready": False,
+        "size": 100,
+        "range_m": 20.0,
+        "missing_sources": ["lidar_decode"],
+        "candidates": [],
+    }
+    snapshot = {
+        "panorama_image": np.zeros((20, 40, 3), dtype=np.uint8),
+        "panorama_header": Header(
+            stamp=Time(sec=100, nanosec=0)
+        ),
+        "local_bev_image": None,
+        "lidar_points_local": None,
+        "source_stamps": {"panorama": 100_000_000_000},
+        "source_key": ("waiting-local", 100),
+        "ages_s": {"panorama": 0.0},
+        "robot_pose": (0.0, 0.0, 0.0),
+        "missing_sources": ["lidar_decode"],
+    }
+    panorama_candidate = {
+        "forward_m": 2.0,
+        "left_m": 0.0,
+        "radius_m": 2.0,
+        "bearing_deg": 0.0,
+        "visual_ground_support": 0.8,
+    }
+
+    def fake_projection(candidates, *args, **kwargs):
+        return [
+            dict(
+                item,
+                panorama_pixel=[20, 14],
+                panorama_x=0.5,
+                panorama_y=0.7,
+            )
+            for item in candidates
+        ]
+
+    with patch(
+        "vlm_pixel_shadow.build_fused_local_bev",
+        return_value=result,
+    ), patch(
+        "vlm_pixel_shadow.render_fused_local_bev",
+        return_value=np.zeros((100, 100, 3), dtype=np.uint8),
+    ), patch(
+        "vlm_pixel_shadow.build_panorama_candidates",
+        return_value=[panorama_candidate],
+    ), patch(
+        "vlm_pixel_shadow.project_panorama_candidates",
+        side_effect=fake_projection,
+    ):
+        (
+            output_result,
+            candidates,
+            source,
+            _,
+            meta,
+        ) = node.build_fusion_outputs_from_snapshot(snapshot)
+
+    assert output_result["ready"] is False
+    assert len(candidates) == 1
+    assert candidates[0]["candidate_source"] == "panorama_ground_fallback"
+    assert candidates[0]["panorama_ground_fallback"] is True
+    assert candidates[0]["panorama_frame_stamp_ns"] == 100_000_000_000
+    assert "panorama-ground fallback" in source
+    assert meta["candidate_count"] == 1
+    assert meta["ready"] is False
+
+
+def test_fusion_source_snapshot_decodes_fresh_panorama_while_waiting():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.fusion_cache_lock = threading.Lock()
+    node.args = SimpleNamespace(
+        fused_source_max_age=0.85,
+        fused_cloud_coordinate_frame="body",
+    )
+    source = np.full((20, 40, 3), 90, dtype=np.uint8)
+    ok, encoded = cv2.imencode(".jpg", source)
+    assert ok
+    panorama_header = Header(
+        stamp=Time(sec=101, nanosec=0),
+        frame_id="panorama",
+    )
+    node.latest_panorama_compressed = encoded.tobytes()
+    node.latest_panorama_compressed_header = panorama_header
+    node.latest_panorama_image = None
+    node.latest_panorama_header = None
+    node.latest_bev_image = None
+    node.latest_bev_header = None
+    node.latest_cloud = None
+    node.latest_cloud_header = None
+    node.latest_odom = None
+    node.current_panorama_decode_cache = None
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(sec=101, nanosec=100_000_000)
+        )
+    )
+
+    snapshot = node.snapshot_live_fusion_sources()
+
+    assert snapshot["ready"] is False
+    assert snapshot["panorama_image"] is not None
+    assert snapshot["panorama_image"].shape == source.shape
+    assert "local_bev" in snapshot["missing_sources"]
+    assert "lidar" in snapshot["missing_sources"]
+
+
+def test_spatial_memory_records_approved_goal_order_and_distance():
+    memory = []
+    first = append_spatial_goal(
+        memory,
+        {
+            "target_xyz": [2.0, 1.0, 0.0],
+            "candidate_id": 7,
+            "target_source": "fused_local_bev_waypoint",
+            "route_source": "panorama",
+            "selected_map_source": "panorama",
+        },
+        SimpleNamespace(sec=100, nanosec=250_000_000),
+        "/move_base_simple/goal",
+    )
+    second = append_spatial_goal(
+        memory,
+        {
+            "target_xyz": [5.0, 5.0, 0.1],
+            "candidate_id": 3,
+            "target_source": "agent_hsgm_waypoint",
+            "route_source": "hsgm",
+            "selected_map_source": "hsgm",
+        },
+        SimpleNamespace(sec=101, nanosec=0),
+        "/move_base_simple/goal",
+    )
+
+    assert first["sequence"] == 1
+    assert second["sequence"] == 2
+    assert second["world_x"] == 5.0
+    assert second["world_y"] == 5.0
+    assert second["world_z"] == 0.1
+    assert second["distance_from_previous_m"] == 5.0
+    assert second["candidate_id"] == 3
+    assert second["route_source"] == "hsgm"
+    assert second["selected_at"] == 101.0
+    assert len(memory) == 2
+
+
+def test_spatial_memory_caps_points_and_ignores_invalid_targets():
+    memory = []
+    invalid = append_spatial_goal(
+        memory,
+        {"target_xyz": [float("nan"), 0.0, 0.0]},
+        SimpleNamespace(sec=1, nanosec=0),
+        "/goal",
+        max_points=3,
+    )
+    for index in range(1, 6):
+        append_spatial_goal(
+            memory,
+            {"target_xyz": [float(index), 0.0, 0.0]},
+            SimpleNamespace(sec=index, nanosec=0),
+            "/goal",
+            max_points=3,
+        )
+
+    assert invalid is None
+    assert [item["sequence"] for item in memory] == [3, 4, 5]
+    assert [item["world_x"] for item in memory] == [3.0, 4.0, 5.0]
+
+
+def test_odometry_trajectory_samples_actual_path_and_breaks_on_jump():
+    trajectory = []
+
+    first = append_odometry_trajectory(
+        trajectory,
+        0.0,
+        0.0,
+        0.1,
+        100,
+    )
+    ignored = append_odometry_trajectory(
+        trajectory,
+        0.04,
+        0.0,
+        0.1,
+        200,
+    )
+    second = append_odometry_trajectory(
+        trajectory,
+        0.12,
+        0.0,
+        0.1,
+        300,
+    )
+    jumped = append_odometry_trajectory(
+        trajectory,
+        1.0,
+        0.0,
+        0.1,
+        400,
+    )
+
+    assert ignored is None
+    assert first is not None and first["connected_from_previous"] is False
+    assert second is not None and second["connected_from_previous"] is True
+    assert jumped is not None and jumped["connected_from_previous"] is False
+    assert [item["segment_id"] for item in trajectory] == [1, 1, 2]
+    assert [item["sequence"] for item in trajectory] == [1, 2, 3]
+    assert all(item["draw_marker"] is False for item in trajectory)
+    assert trajectory[-1]["source"] == "odometry_actual_path"
+
+
+def test_odometry_trajectory_cap_keeps_latest_points_disconnected_at_head():
+    trajectory = []
+    append_odometry_trajectory(
+        trajectory,
+        0.0,
+        0.0,
+        max_points=3,
+    )
+    append_odometry_trajectory(
+        trajectory,
+        0.1,
+        0.0,
+        max_points=3,
+    )
+    append_odometry_trajectory(
+        trajectory,
+        0.2,
+        0.0,
+        max_points=3,
+    )
+    append_odometry_trajectory(
+        trajectory,
+        0.3,
+        0.0,
+        max_points=3,
+    )
+
+    assert [item["world_x"] for item in trajectory] == [0.1, 0.2, 0.3]
+    assert trajectory[0]["connected_from_previous"] is False
+    assert trajectory[1]["connected_from_previous"] is True
+    assert trajectory[2]["connected_from_previous"] is True
+
+
+def test_odometry_trajectory_breaks_after_missing_data_gap():
+    trajectory = []
+    append_odometry_trajectory(
+        trajectory,
+        0.0,
+        0.0,
+        odom_stamp_ns=1_000_000_000,
+    )
+    after_short_gap = append_odometry_trajectory(
+        trajectory,
+        0.1,
+        0.0,
+        odom_stamp_ns=1_500_000_000,
+    )
+    after_long_gap = append_odometry_trajectory(
+        trajectory,
+        0.2,
+        0.0,
+        odom_stamp_ns=3_000_000_000,
+    )
+
+    assert after_short_gap["connected_from_previous"] is True
+    assert after_long_gap["connected_from_previous"] is False
+    assert [item["segment_id"] for item in trajectory] == [1, 1, 2]
+
+
+def test_spatial_memory_prompt_reports_route_relative_to_robot():
+    memory = [
+        {
+            "sequence": 1,
+            "world_x": 2.0,
+            "world_y": 1.0,
+        },
+        {
+            "sequence": 2,
+            "world_x": 4.0,
+            "world_y": -1.0,
+        },
+    ]
+
+    prompt = format_spatial_memory_prompt(
+        memory,
+        robot_pose=(0.0, 0.0, 0.0),
+    )
+
+    assert "已记录 2 个" in prompt
+    assert "Geometric Global BEV" in prompt
+    assert "#1 前+2.0m 左+1.0m（距2.2m）" in prompt
+    assert "#2 前+4.0m 左-1.0m（距4.1m）" in prompt
+    assert "不是当前占据图" in prompt
+    assert "不能覆盖融合局部 BEV" in prompt
+
+
+def test_spatial_memory_prompt_is_compact_and_explains_empty_history():
+    empty_prompt = format_spatial_memory_prompt([])
+    assert "目前还没有" in empty_prompt
+
+    memory = [
+        {
+            "sequence": index,
+            "world_x": float(index),
+            "world_y": 0.0,
+        }
+        for index in range(1, 31)
+    ]
+    sampled = format_spatial_memory_prompt(
+        memory,
+        robot_pose=(0.0, 0.0, 0.0),
+        recent_limit=3,
+    )
+
+    assert "较早部分为等间隔抽样" in sampled
+    assert "最近 3 个完整保留" in sampled
+    assert "#28 " in sampled
+    assert "#29 " in sampled
+    assert "#30 " in sampled
+    assert "完整选点记录保留在程序内存中" in sampled
+    assert "实际行进轨迹与这些选点记录是两个独立信息源" in sampled
+    assert "当前请求只提供上述代表点" in sampled
+
+
+def test_agent_candidate_filter_removes_reached_goal_cells():
+    memory = [
+        {
+            "sequence": 1,
+            "world_x": 2.0,
+            "world_y": 0.0,
+            "reached": True,
+        },
+        {
+            "sequence": 2,
+            "world_x": 5.0,
+            "world_y": 0.0,
+            "reached": True,
+        },
+    ]
+    hsgm_candidates = [
+        {"id": 1, "world_x": 5.1, "world_y": 0.0},
+        {"id": 2, "world_x": 7.0, "world_y": 0.0},
+    ]
+    panorama_candidates = [
+        {"id": 3, "world_x": 1.9, "world_y": 0.1},
+        {"id": 4, "world_x": 4.0, "world_y": 2.0},
+    ]
+
+    hsgm, panorama, summary = (
+        filter_agent_candidates_with_spatial_memory(
+            hsgm_candidates,
+            panorama_candidates,
+            memory,
+            (4.0, 0.0, 0.0),
+        )
+    )
+
+    assert [item["id"] for item in hsgm] == [2]
+    assert [item["id"] for item in panorama] == [4]
+    assert summary["filter_active"] is True
+    assert summary["removed_hsgm_ids"] == [1]
+    assert summary["removed_panorama_ids"] == [3]
+    assert summary["remaining_hsgm_count"] == 1
+    assert summary["remaining_panorama_count"] == 1
+
+
+def test_agent_candidate_filter_removes_all_candidates_in_visited_area():
+    memory = [
+        {
+            "sequence": 1,
+            "world_x": 0.0,
+            "world_y": 0.0,
+            "reached": True,
+        }
+    ]
+    hsgm_candidates = [
+        {"id": 1, "world_x": 0.1, "world_y": 0.0},
+        {"id": 2, "world_x": 0.7, "world_y": 0.0},
+    ]
+    panorama_candidates = [
+        {"id": 1, "world_x": 0.3, "world_y": 0.2},
+    ]
+
+    hsgm, panorama, summary = (
+        filter_agent_candidates_with_spatial_memory(
+            hsgm_candidates,
+            panorama_candidates,
+            memory,
+            (0.0, 0.0, 0.0),
+        )
+    )
+
+    assert hsgm == []
+    assert panorama == []
+    assert summary["filter_active"] is True
+    assert summary["all_candidates_overlap_visited"] is True
+    assert summary["removed_hsgm_ids"] == [1, 2]
+    assert summary["removed_panorama_ids"] == [1]
+    assert summary["remaining_hsgm_count"] == 0
+    assert summary["remaining_panorama_count"] == 0
+
+
+def test_mark_latest_goal_reached_uses_robot_distance():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.spatial_memory = [
+        {
+            "sequence": 7,
+            "world_x": 4.0,
+            "world_y": 1.0,
+            "reached": False,
+        }
+    ]
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=4.5, y=1.2, z=0.0)
+            )
+        )
+    )
+    node.args = SimpleNamespace(agent_goal_reached_radius_m=0.75)
+    node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
+
+    reached = node.mark_latest_goal_reached()
+
+    assert reached is not None
+    assert reached["reached"] is True
+    assert reached["reached_distance_m"] == 0.539
+    assert node.spatial_memory[0]["reached"] is True
+
+
+def test_publish_vlm_reasoning_publishes_exported_thought_and_decision():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.auto_cycle = 3
+    node.auto_phase = "selecting"
+    node.navigation_instruction = "找到白色大门"
+    node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
+    published = []
+    node.vlm_reasoning_pub = SimpleNamespace(
+        publish=lambda message: published.append(message.data)
+    )
+
+    node.publish_vlm_reasoning(
+        {
+            "finish_reason": "stop",
+            "content": '{"action":"rotate"}',
+            "reasoning_content": "重复点是旧目标，应换方向。",
+        },
+        {"action": "rotate", "rotate_deg": 30},
+        selection_mode="agent",
+        attempt=1,
+        elapsed_ms=123.4,
+    )
+
+    payload = json.loads(published[0])
+    assert payload["reasoning"] == "重复点是旧目标，应换方向。"
+    assert payload["final_content"] == '{"action":"rotate"}'
+    assert payload["decision"]["rotate_deg"] == 30
+    assert payload["navigation_instruction"] == "找到白色大门"
+
+
+def test_query_json_preserves_reasoning_and_bounds_thinking_tokens():
+    response_body = {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "content": '{"action":"none"}',
+                    "reasoning_content": "先排除最近的旧目标。",
+                },
+            }
+        ]
+    }
+    args = SimpleNamespace(
+        model="test-model",
+        api_url="http://127.0.0.1:8001/v1/chat/completions",
+        api_timeout=5.0,
+        enable_thinking=True,
+        thinking_max_tokens=1024,
+        reasoning_effort="low",
+    )
+    diagnostics = {}
+    seen_requests = []
+
+    def fake_urlopen(request, timeout):
+        seen_requests.append((request, timeout))
+        return io.BytesIO(json.dumps(response_body).encode("utf-8"))
+
+    with patch.dict(
+        "os.environ",
+        {"VLM_API_KEY": "test-key"},
+        clear=False,
+    ), patch("vlm_common.urlopen", side_effect=fake_urlopen):
+        decision = query_json(
+            args,
+            "test prompt",
+            b"jpeg",
+            max_tokens=256,
+            diagnostics=diagnostics,
+        )
+
+    request, timeout = seen_requests[0]
+    request_json = json.loads(request.data.decode("utf-8"))
+    assert request_json["max_tokens"] == 1024
+    assert request_json["chat_template_kwargs"] == {
+        "enable_thinking": True
+    }
+    assert decision == {"action": "none"}
+    assert diagnostics["reasoning_content"] == "先排除最近的旧目标。"
+    assert diagnostics["requested_max_tokens"] == 1024
+    assert timeout == 5.0
+
+
+def test_publish_goal_records_spatial_memory_after_publication():
+    class GoalPublisher:
+        def __init__(self):
+            self.goals = []
+
+        def publish(self, goal):
+            self.goals.append(goal)
+
+    class Logger:
+        def info(self, message):
+            pass
+
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(
+        frame_id="map",
+        goal_topic="/move_base_simple/goal",
+    )
+    node.lock = threading.Lock()
+    node.spatial_memory = []
+    node.goal_published = False
+    node.goal_pub = GoalPublisher()
+    node.panorama_overlay_wake_event = threading.Event()
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(
+                sec=123,
+                nanosec=500_000_000,
+            )
+        )
+    )
+    node.get_logger = lambda: Logger()
+
+    node.publish_goal(
+        {
+            "target_xyz": [6.0, 8.0, 0.0],
+            "target_source": "fused_local_bev_waypoint",
+            "candidate_id": 9,
+        }
+    )
+
+    assert len(node.goal_pub.goals) == 1
+    assert len(node.spatial_memory) == 1
+    assert node.spatial_memory[0]["world_x"] == 6.0
+    assert node.spatial_memory[0]["world_y"] == 8.0
+    assert node.spatial_memory[0]["candidate_id"] == 9
+    assert node.panorama_overlay_wake_event.is_set()

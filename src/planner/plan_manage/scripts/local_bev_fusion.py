@@ -184,6 +184,7 @@ def rasterize_lidar_evidence(
             "available": False,
             "ground": empty,
             "obstacle": empty,
+            "obstacle_cluster": empty,
             "obstacle_hazard": empty,
             "ground_z": None,
         }
@@ -194,6 +195,7 @@ def rasterize_lidar_evidence(
             "available": False,
             "ground": empty,
             "obstacle": empty,
+            "obstacle_cluster": empty,
             "obstacle_hazard": empty,
             "ground_z": None,
         }
@@ -206,6 +208,7 @@ def rasterize_lidar_evidence(
             "available": False,
             "ground": empty,
             "obstacle": empty,
+            "obstacle_cluster": empty,
             "obstacle_hazard": empty,
             "ground_z": None,
         }
@@ -216,6 +219,7 @@ def rasterize_lidar_evidence(
             "available": False,
             "ground": empty,
             "obstacle": empty,
+            "obstacle_cluster": empty,
             "obstacle_hazard": empty,
             "ground_z": None,
         }
@@ -274,10 +278,16 @@ def rasterize_lidar_evidence(
         borderType=cv2.BORDER_CONSTANT,
     )
     obstacle_core = local_support >= 32.0
+    # A thin real obstacle produces several returns across height and range.
+    # Six returns in the local 7x7 neighborhood are enough to confirm it as a
+    # candidate hazard, while one or two sparse returns remain path-level
+    # safety evidence without making the VLM candidate overlay flash.
+    obstacle_cluster = local_support >= 6.0
     return {
         "available": True,
         "ground": ground_core,
         "obstacle": obstacle_core,
+        "obstacle_cluster": obstacle_cluster,
         "obstacle_hazard": obstacle_hazard,
         "ground_z": ground_z,
     }
@@ -590,6 +600,9 @@ def build_local_bev_candidates(
         ),
     )
     sector_width_deg = 360.0 / float(sector_count)
+    # Keep local waypoints comfortably inside SCAN's 5 m planning horizon and
+    # close enough that one replan does not make the dog commit to a long
+    # route and then reverse when new LiDAR evidence arrives.
     desired_radius = min(max_range_m, 2.8)
     pixels_per_m = float(size) / float(range_m)
     center = size // 2
@@ -919,16 +932,134 @@ def build_local_bev_candidates(
     )
 
 
+def aggregate_candidates_by_branch(
+    component,
+    candidates,
+    *,
+    size,
+    range_m,
+    robot_separation_radius_m=0.80,
+):
+    """Keep one candidate per physically separate branch near the robot.
+
+    Removing a robot-sized disk from the reachable component splits narrow
+    forks into their actual outgoing branches.  The angular sector sampler
+    can otherwise put two nearby representatives on the same broad branch.
+    In an open room the annulus remains connected, so all direction
+    candidates are preserved.
+    """
+    items = [dict(item) for item in (candidates or [])]
+    if len(items) < 2 or component is None:
+        return items
+    try:
+        size = int(size)
+        range_m = float(range_m)
+        separation = max(0.1, float(robot_separation_radius_m))
+    except (TypeError, ValueError):
+        return items
+    if (
+        component.shape[:2] != (size, size)
+        or range_m <= 1e-6
+        or not math.isfinite(separation)
+    ):
+        return items
+
+    center = size // 2
+    pixels_per_m = float(size) / range_m
+    branch_mask = component.astype(np.uint8)
+    cv2.circle(
+        branch_mask,
+        (center, center),
+        max(1, int(round(separation * pixels_per_m))),
+        0,
+        -1,
+    )
+    count, labels, _, _ = cv2.connectedComponentsWithStats(
+        branch_mask,
+        8,
+    )
+    if count <= 2:
+        return items
+
+    source_priority = {
+        "fused_local_bev": 0,
+        "hsgm_global_bev_fallback": 1,
+        "panorama_ground_fallback": 2,
+    }
+    desired_radius = min(float(range_m) / 2.0, 2.8)
+    grouped = {}
+    for item in items:
+        try:
+            u, v = (int(value) for value in item["fused_bev_pixel"])
+            sector = int(item["sampling_sector"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 <= u < size and 0 <= v < size):
+            continue
+        label = int(labels[v, u])
+        key = ("branch", label) if label > 0 else ("sector", sector)
+        grouped.setdefault(key, []).append(item)
+
+    if len(grouped) <= 1:
+        return items
+
+    def branch_score(item):
+        try:
+            clearance = float(item.get("clearance_m", 0.0))
+            radius = float(
+                item.get(
+                    "radius_m",
+                    math.hypot(
+                        float(item.get("forward_m", 0.0)),
+                        float(item.get("left_m", 0.0)),
+                    ),
+                )
+            )
+            sector = int(item.get("sampling_sector", 0))
+        except (TypeError, ValueError):
+            clearance = 0.0
+            radius = desired_radius
+            sector = 0
+        return (
+            source_priority.get(
+                str(item.get("candidate_source", "")),
+                3,
+            ),
+            abs(radius - desired_radius),
+            -clearance,
+            sector,
+        )
+
+    selected = [
+        min(branch_items, key=branch_score)
+        for branch_items in grouped.values()
+    ]
+    return sorted(
+        selected,
+        key=lambda item: float(item.get("bearing_deg", 0.0)),
+    )
+
+
 class FusedCandidateStabilizer:
     """Stabilize proposals without retaining a historical map.
 
-    Every retained candidate is still checked against the current safe
-    component, clearance and obstacle masks.  While the robot is stationary,
-    a candidate that remains safe in the current component may persist even
-    if the score-based sampler temporarily chooses another point or drops
-    that direction.  If current support disappears, ``hold_seconds`` is only
-    a short grace period.  A real obstacle always removes the point
-    immediately.
+    The fused map is rebuilt from the current panorama, LiDAR and local BEV
+    on every call.  This class only removes short-lived sampling noise from
+    the sparse candidate overlay:
+
+    * a stable obstacle removes a point immediately;
+    * a confirmed LiDAR point cluster, clearance dip, or temporary road
+      disconnection must persist across several frames before it removes a
+      point; a one-frame segmentation change cannot erase it;
+    * isolated LiDAR returns remain in SCAN's path-safety mask but do not
+      drive the VLM candidate overlay;
+    * while stationary, a supported point keeps its established pixel and
+      position instead of following a one-pixel score fluctuation;
+    * a new or replacement point must be observed on consecutive frames.
+
+    A point is never moved into a stable obstacle.  Every established point
+    must keep current support, allowing only the bounded road-segmentation
+    grace above; a sustained hazard or disconnection removes it.
     """
 
     def __init__(
@@ -939,6 +1070,12 @@ class FusedCandidateStabilizer:
         obstacle_margin_px=2,
         min_spacing_m=0.0,
         retained_clearance_m=0.20,
+        support_grace_seconds=1.2,
+        obstruction_confirm_frames=3,
+        obstruction_confirm_seconds=0.9,
+        new_candidate_confirm_frames=2,
+        new_candidate_support_window_frames=8,
+        new_candidate_min_support_ratio=0.6,
     ):
         self.hold_seconds = max(0.0, float(hold_seconds))
         self.min_range_m = float(min_range_m)
@@ -950,12 +1087,44 @@ class FusedCandidateStabilizer:
         self.retained_clearance_m = max(
             0.0, float(retained_clearance_m)
         )
+        self.support_grace_seconds = max(
+            0.0, float(support_grace_seconds)
+        )
+        self.obstruction_confirm_frames = max(
+            1, int(obstruction_confirm_frames)
+        )
+        self.obstruction_confirm_seconds = max(
+            0.0, float(obstruction_confirm_seconds)
+        )
+        self.new_candidate_confirm_frames = max(
+            1, int(new_candidate_confirm_frames)
+        )
+        self.new_candidate_support_window_frames = max(
+            self.new_candidate_confirm_frames,
+            int(new_candidate_support_window_frames),
+        )
+        self.new_candidate_min_support_ratio = min(
+            1.0,
+            max(0.0, float(new_candidate_min_support_ratio)),
+        )
         self._cached = {}
+        self._pending = {}
 
     def reset(self):
         self._cached = {}
+        self._pending = {}
+
+    def discard(self, candidates):
+        """Forget candidates rejected by the final global-BEV safety gate."""
+        for candidate in candidates or []:
+            sector = self._sector(candidate)
+            if sector is None:
+                continue
+            self._cached.pop(sector, None)
+            self._pending.pop(sector, None)
 
     def _candidate_state(self, result, candidate):
+        """Return (hard_allowed, current_support, reason)."""
         try:
             u = int(candidate["fused_bev_pixel"][0])
             v = int(candidate["fused_bev_pixel"][1])
@@ -965,58 +1134,77 @@ class FusedCandidateStabilizer:
             ValueError,
             IndexError,
         ):
-            return False, False
-        obstacle_mask = result.get("obstacle_mask")
-        safety_mask = result.get("safety_obstacle_mask")
-        if obstacle_mask is None or safety_mask is None:
-            return False, False
-        height, width = safety_mask.shape[:2]
+            return False, False, "invalid_candidate"
+        stable_obstacle_mask = result.get("obstacle_mask")
+        confirmed_mask = result.get("candidate_obstacle_mask")
+        if confirmed_mask is None:
+            confirmed_mask = result.get("safety_obstacle_mask")
+        if stable_obstacle_mask is None or confirmed_mask is None:
+            return False, False, "missing_obstacle_masks"
+        height, width = confirmed_mask.shape[:2]
         if not (0 <= u < width and 0 <= v < height):
-            return False, False
+            return False, False, "outside_image"
         y0 = max(0, v - self.obstacle_margin_px)
         y1 = min(height, v + self.obstacle_margin_px + 1)
         x0 = max(0, u - self.obstacle_margin_px)
         x1 = min(width, u + self.obstacle_margin_px + 1)
-        if bool(obstacle_mask[y0:y1, x0:x1].any()):
-            return False, False
-        if bool(safety_mask[y0:y1, x0:x1].any()):
-            return False, False
+        if bool(stable_obstacle_mask[y0:y1, x0:x1].any()):
+            return False, False, "stable_obstacle"
         try:
             size = float(result["size"])
             range_m = float(result["range_m"])
         except (KeyError, TypeError, ValueError):
-            return False, False
+            return False, False, "invalid_geometry"
         if size <= 0.0 or range_m <= 0.0:
-            return False, False
+            return False, False, "invalid_geometry"
         pixels_per_m = size / range_m
         center = int(result["size"]) // 2
         forward = float(center - v) / pixels_per_m
         left = float(center - u) / pixels_per_m
         radius = math.hypot(forward, left)
         if not self.min_range_m <= radius <= self.max_range_m:
-            return False, False
+            return False, False, "outside_range"
 
-        # A point inside the current robot-connected component and above the
-        # hysteresis clearance remains supported even if the score changes.
-        # Missing component/clearance data cannot justify an unbounded hold.
-        component = result.get("robot_component_mask")
-        clearance = result.get("clearance_m")
-        current_supported = False
-        if (
-            component is not None
+        # Use the stable road structure rather than the component that
+        # excludes isolated LiDAR returns.  Stable obstacles are already a
+        # hard rejection above; a momentary component dropout is handled by
+        # bounded support hysteresis in update().
+        stable_component = result.get("stable_robot_component_mask")
+        if stable_component is None:
+            stable_component = result.get("robot_component_mask")
+        clearance = result.get("stable_clearance_m")
+        if clearance is None:
+            clearance = result.get("clearance_m")
+        if not (
+            stable_component is not None
             and clearance is not None
-            and component.shape[:2] == (height, width)
+            and stable_component.shape[:2] == (height, width)
             and clearance.shape[:2] == (height, width)
         ):
-            current_supported = bool(
-                component[v, u]
-                and float(clearance[v, u])
-                >= self.retained_clearance_m
-            )
-        return True, current_supported
+            return False, False, "missing_support_maps"
+        if not bool(stable_component[v, u]):
+            # Road segmentation can lose and recover a narrow connected neck
+            # for one frame.  Keep this as current support evidence rather
+            # than a hard object hit; sustained disconnection still removes
+            # the point through the short obstruction confirmation above.
+            return True, False, "unreachable"
+        current_supported = bool(
+            not confirmed_mask[y0:y1, x0:x1].any()
+            and float(clearance[v, u])
+            >= self.retained_clearance_m
+        )
+        reason = (
+            "supported"
+            if current_supported
+            else "transient_clearance"
+        )
+        return True, current_supported, reason
 
     def _candidate_is_safe(self, result, candidate):
-        hard_safe, _ = self._candidate_state(result, candidate)
+        hard_safe, _, _ = self._candidate_state(
+            result,
+            candidate,
+        )
         return hard_safe
 
     @staticmethod
@@ -1028,6 +1216,40 @@ class FusedCandidateStabilizer:
             )
         except (KeyError, TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _position_distance(first, second):
+        first_position = (
+            FusedCandidateStabilizer._position_m(first)
+        )
+        second_position = (
+            FusedCandidateStabilizer._position_m(second)
+        )
+        if first_position is None or second_position is None:
+            return math.inf
+        return math.hypot(
+            first_position[0] - second_position[0],
+            first_position[1] - second_position[1],
+        )
+
+    @staticmethod
+    def _sector(candidate):
+        try:
+            return int(candidate["sampling_sector"])
+        except (KeyError, TypeError, ValueError):
+            try:
+                bearing = math.radians(
+                    float(candidate["bearing_deg"])
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+            return int(
+                math.floor(
+                    (bearing + math.pi)
+                    / (2.0 * math.pi)
+                    * 12.0
+                )
+            ) % 12
 
     def _has_spacing_conflict(self, candidate, established):
         if self.min_spacing_m <= 0.0:
@@ -1045,6 +1267,37 @@ class FusedCandidateStabilizer:
             ) < self.min_spacing_m:
                 return True
         return False
+
+    def _annotate_stability(
+        self,
+        candidate,
+        *,
+        stabilized,
+        position_locked=False,
+        hold_age_s=0.0,
+        support_grace=False,
+        reason=None,
+    ):
+        item = dict(candidate)
+        item["stabilized"] = bool(stabilized)
+        item["position_locked"] = bool(position_locked)
+        item["hold_age_s"] = round(max(0.0, float(hold_age_s)), 3)
+        item["support_grace"] = bool(support_grace)
+        if reason:
+            item["stability_reason"] = str(reason)
+        return item
+
+    def _pending_is_ready(self, record):
+        history = [
+            bool(value)
+            for value in record.get("support_history", [])
+        ]
+        if len(history) < self.new_candidate_confirm_frames:
+            return False
+        if not history[-1]:
+            return False
+        support_ratio = float(sum(history)) / float(len(history))
+        return support_ratio >= self.new_candidate_min_support_ratio
 
     def update(
         self,
@@ -1065,103 +1318,218 @@ class FusedCandidateStabilizer:
         current_by_sector = {}
         for item in candidates or []:
             candidate = dict(item)
-            try:
-                sector = int(candidate["sampling_sector"])
-            except (KeyError, TypeError, ValueError):
-                try:
-                    bearing = math.radians(
-                        float(candidate["bearing_deg"])
-                    )
-                except (KeyError, TypeError, ValueError):
-                    continue
-                sector = int(
-                    math.floor(
-                        (bearing + math.pi)
-                        / (2.0 * math.pi)
-                        * 12.0
-                    )
-                ) % 12
-            candidate["stabilized"] = False
-            candidate["hold_age_s"] = 0.0
+            sector = self._sector(candidate)
+            if sector is None:
+                continue
+            candidate = self._annotate_stability(
+                candidate,
+                stabilized=False,
+                reason="current_proposal",
+            )
             current_by_sector[sector] = {
                 "candidate": candidate,
                 "last_seen": now_s,
-                "last_supported": now_s,
             }
 
-        active = dict(current_by_sector)
-        if hold > 0.0:
-            for sector, cached in self._cached.items():
-                if sector in current_by_sector:
-                    continue
-                candidate = cached["candidate"]
-                hard_safe, current_supported = (
-                    self._candidate_state(
-                        result,
-                        candidate,
-                    )
-                )
-                if not hard_safe:
-                    continue
-                last_supported = float(
-                    cached.get("last_supported", now_s)
-                )
-                if current_supported:
-                    last_supported = now_s
-                elif now_s - last_supported > hold:
-                    continue
-                retained = dict(candidate)
-                retained["stabilized"] = True
-                retained["hold_age_s"] = round(
-                    max(
-                        0.0,
-                        now_s
-                        - float(cached.get("last_seen", now_s)),
-                    ),
-                    3,
-                )
-                active[sector] = {
-                    "candidate": retained,
-                    "last_seen": float(
-                        cached.get("last_seen", now_s)
-                    ),
-                    "last_supported": last_supported,
+        # Motion has no position hysteresis or multi-frame introduction
+        # delay.  The next frame must follow the current map immediately.
+        if hold <= 0.0:
+            self._pending = {}
+            self._cached = {
+                sector: {
+                    "candidate": dict(record["candidate"]),
+                    "last_seen": now_s,
+                    "last_supported": now_s,
+                    "unsupported_frames": 0,
                 }
+                for sector, record in current_by_sector.items()
+            }
+            return sorted(
+                (
+                    dict(record["candidate"])
+                    for record in current_by_sector.values()
+                ),
+                key=lambda item: float(item["bearing_deg"]),
+            )
 
-        # Current proposals already satisfy the sampler spacing constraint.
-        # Retained points are accepted only when they do not overlap those
-        # current proposals or another retained point.
-        selected_by_sector = dict(current_by_sector)
-        selected_candidates = [
-            record["candidate"]
-            for record in current_by_sector.values()
-        ]
-        retained_records = sorted(
+        # Count consecutive proposals separately from established points.
+        # Locking the first pending coordinate prevents a newly appearing
+        # point from jittering before it is confirmed.
+        pending = {}
+        for sector, current in current_by_sector.items():
+            previous = self._pending.get(sector)
+            if previous is None:
+                count = 1
+                pending_candidate = dict(current["candidate"])
+                support_history = []
+            else:
+                count = min(
+                    self.new_candidate_confirm_frames,
+                    int(previous.get("count", 1)) + 1,
+                )
+                pending_candidate = dict(previous["candidate"])
+                support_history = list(
+                    previous.get("support_history", [])
+                )
+            hard_safe, current_supported, _ = (
+                self._candidate_state(result, pending_candidate)
+            )
+            support_history.append(
+                bool(hard_safe and current_supported)
+            )
+            support_history = support_history[
+                -self.new_candidate_support_window_frames:
+            ]
+            pending[sector] = {
+                "candidate": pending_candidate,
+                "count": count,
+                "last_seen": now_s,
+                "support_history": support_history,
+            }
+
+        active = {}
+        next_cached = {}
+        grace = min(hold, self.support_grace_seconds)
+
+        # An established candidate owns its sector while the current map
+        # continuously supports it.  A new score result in the same sector
+        # cannot replace its coordinate with a one-pixel fluctuation.
+        for sector, cached in self._cached.items():
+            candidate = cached["candidate"]
+            hard_safe, current_supported, state_reason = (
+                self._candidate_state(result, candidate)
+            )
+            if not hard_safe:
+                continue
+            last_supported = float(
+                cached.get("last_supported", now_s)
+            )
+            unsupported_frames = int(
+                cached.get("unsupported_frames", 0)
+            )
+            if current_supported:
+                unsupported_frames = 0
+                last_supported = now_s
+            else:
+                unsupported_frames += 1
+                elapsed = now_s - last_supported
+                if (
+                    (
+                        unsupported_frames
+                        >= self.obstruction_confirm_frames
+                        and elapsed
+                        >= self.obstruction_confirm_seconds
+                    )
+                    or elapsed > grace
+                ):
+                    continue
+
+            proposal = current_by_sector.get(sector)
+            position_locked = proposal is not None
+            hold_age = (
+                0.0
+                if position_locked
+                else max(
+                    0.0,
+                    now_s
+                    - float(cached.get("last_seen", now_s)),
+                )
+            )
+            if not current_supported:
+                reason = state_reason
+            elif position_locked:
+                reason = "position_locked"
+            else:
+                reason = "current_support_hold"
+            retained = self._annotate_stability(
+                candidate,
+                stabilized=True,
+                position_locked=position_locked,
+                hold_age_s=hold_age,
+                support_grace=not current_supported,
+                reason=reason,
+            )
+            record = {
+                "candidate": retained,
+                "last_seen": (
+                    now_s
+                    if proposal is not None
+                    else float(cached.get("last_seen", now_s))
+                ),
+                "last_supported": last_supported,
+                "unsupported_frames": unsupported_frames,
+            }
+            active[sector] = retained
+            next_cached[sector] = record
+
+        # Introduce only proposals that survived the requested number of
+        # current-map frames.  A safe replacement can take over a sector as
+        # soon as its established point is invalidated.
+        replacements = sorted(
             (
                 (sector, record)
-                for sector, record in active.items()
-                if sector not in current_by_sector
+                for sector, record in pending.items()
+                if (
+                    sector not in active
+                    and int(record["count"])
+                    >= self.new_candidate_confirm_frames
+                    and self._pending_is_ready(record)
+                )
             ),
-            key=lambda item: (
-                -float(item[1]["last_supported"]),
-                int(item[0]),
-            ),
+            key=lambda item: int(item[0]),
         )
-        for sector, record in retained_records:
+        selected_candidates = list(active.values())
+        for sector, record in replacements:
+            candidate = record["candidate"]
+            hard_safe, current_supported, _ = (
+                self._candidate_state(result, candidate)
+            )
+            if not hard_safe or not current_supported:
+                continue
             if self._has_spacing_conflict(
-                record["candidate"],
+                candidate,
                 selected_candidates,
             ):
                 continue
-            selected_by_sector[sector] = record
-            selected_candidates.append(record["candidate"])
+            current = current_by_sector.get(sector)
+            locked = bool(
+                current is not None
+                and self._position_distance(
+                    candidate,
+                    current["candidate"],
+                )
+                > 1e-6
+            )
+            candidate = self._annotate_stability(
+                candidate,
+                stabilized=locked,
+                position_locked=locked,
+                reason=(
+                    "confirmed_position_lock"
+                    if locked
+                    else "confirmed_proposal"
+                ),
+            )
+            active[sector] = candidate
+            selected_candidates.append(candidate)
+            next_cached[sector] = {
+                "candidate": candidate,
+                "last_seen": (
+                    float(current["last_seen"])
+                    if current is not None
+                    else now_s
+                ),
+                "last_supported": now_s,
+                "unsupported_frames": 0,
+            }
 
-        self._cached = selected_by_sector
+        # Keep confirmed proposals ready while an old point is still locked.
+        # If the old point becomes unsafe, the sector can switch without a
+        # visible empty frame, provided the replacement was current and safe.
+        self._pending = pending
+        self._cached = next_cached
         return sorted(
-            [
-                record["candidate"]
-                for record in selected_by_sector.values()
-            ],
+            active.values(),
             key=lambda item: float(item["bearing_deg"]),
         )
 
@@ -1344,6 +1712,7 @@ def build_fused_local_bev(
     horizon_fraction=0.5,
     forward_offset_deg=0.0,
     panorama_evidence=_UNSET,
+    sampling_allowed_mask=None,
 ):
     """Build one stateless fused BEV from the three current source frames."""
     size = _normalise_size(size)
@@ -1387,12 +1756,27 @@ def build_fused_local_bev(
         or not 0.1 <= horizon_fraction <= 0.9
     ):
         raise ValueError("invalid fused local BEV parameters")
+    if sampling_allowed_mask is not None:
+        sampling_allowed = np.asarray(
+            sampling_allowed_mask,
+            dtype=bool,
+        )
+        if sampling_allowed.shape != (size, size):
+            raise ValueError(
+                "sampling_allowed_mask must match fused BEV size"
+            )
+    else:
+        sampling_allowed = None
 
     source_masks = {
         "local_bev": np.zeros((size, size), dtype=bool),
         "local_bev_obstacle": np.zeros((size, size), dtype=bool),
         "lidar_ground": np.zeros((size, size), dtype=bool),
         "lidar_obstacle": np.zeros((size, size), dtype=bool),
+        "lidar_obstacle_cluster": np.zeros(
+            (size, size),
+            dtype=bool,
+        ),
         "lidar_obstacle_hazard": np.zeros((size, size), dtype=bool),
         "panorama_visual": np.zeros((size, size), dtype=bool),
     }
@@ -1449,18 +1833,26 @@ def build_fused_local_bev(
     source_masks["local_bev_obstacle"] = local_evidence["obstacle"]
     source_masks["lidar_ground"] = lidar_evidence["ground"]
     source_masks["lidar_obstacle"] = lidar_evidence["obstacle"]
+    source_masks["lidar_obstacle_cluster"] = lidar_evidence[
+        "obstacle_cluster"
+    ]
     source_masks["lidar_obstacle_hazard"] = (
         lidar_evidence["obstacle_hazard"]
     )
     source_masks["panorama_visual"] = visual_mask
 
     # The current local BEV supplies a spatially cleaned obstacle skeleton.
-    # Every raw current LiDAR return remains in safety_obstacle below, so a
-    # lidar-only thin object still rejects route candidates.
+    # Every raw LiDAR return remains in safety_obstacle for SCAN path safety;
+    # candidate_obstacle adds only locally confirmed point clusters so sparse
+    # return noise does not flash the VLM candidate overlay.
     stable_obstacle = source_masks["local_bev_obstacle"]
     safety_obstacle = (
         stable_obstacle
         | source_masks["lidar_obstacle_hazard"]
+    )
+    candidate_obstacle = (
+        stable_obstacle
+        | source_masks["lidar_obstacle_cluster"]
     )
     free_score = (
         0.42 * source_masks["lidar_ground"].astype(np.float32)
@@ -1486,9 +1878,8 @@ def build_fused_local_bev(
         cv2.MORPH_OPEN,
         np.ones((3, 3), dtype=np.uint8),
     ).astype(bool)
-    # Stable obstacle cores shape the map.  Isolated current returns remain in
-    # the safety mask, so they can stop a route candidate without causing the
-    # rendered road/obstacle structure to flash every scan.
+    # Stable obstacle cores shape the map.  Isolated current returns remain
+    # in SCAN's safety mask without moving the displayed road/obstacle shape.
     free_mask &= ~stable_obstacle
     candidate_free_mask = free_mask & ~safety_obstacle
 
@@ -1498,9 +1889,32 @@ def build_fused_local_bev(
         size,
         float(range_m),
     )
+    # Keep hard reachability separate from isolated, one-frame LiDAR
+    # hazards.  The candidate stabilizer can then ignore a transient return
+    # without retaining a point after the stable road structure itself
+    # disconnects from the robot.
+    stable_component, stable_clearance_m = _largest_robot_component(
+        free_mask,
+        stable_obstacle,
+        size,
+        float(range_m),
+    )
+    sampling_component = stable_component
+    if sampling_allowed is not None:
+        # Re-sample inside the intersection with globally confirmed free
+        # space.  Keep local stable clearance as the robot-clearance measure,
+        # and keep the local component as the proof of current reachability.
+        # Requiring the historical global map itself to stay connected would
+        # remove a real local fork when its stale contour has a gap between
+        # the robot and one branch.
+        sampling_component = stable_component & sampling_allowed
+
+    # Sample stable proposals from the road structure that excludes only
+    # persistent obstacles.  Isolated raw returns still protect SCAN paths,
+    # but they must not erase every proposal on the alternate scan.
     candidates = build_local_bev_candidates(
-        component,
-        clearance_m,
+        sampling_component,
+        stable_clearance_m,
         free_score,
         source_masks,
         size=size,
@@ -1540,9 +1954,12 @@ def build_fused_local_bev(
         "candidate_free_mask": candidate_free_mask,
         "obstacle_mask": stable_obstacle,
         "safety_obstacle_mask": safety_obstacle,
+        "candidate_obstacle_mask": candidate_obstacle,
         "unknown_mask": ~free_mask & ~stable_obstacle,
         "robot_component_mask": component,
+        "stable_robot_component_mask": stable_component,
         "clearance_m": clearance_m,
+        "stable_clearance_m": stable_clearance_m,
         "candidates": candidates if ready else [],
         "lidar_ground_z": lidar_evidence["ground_z"],
     }

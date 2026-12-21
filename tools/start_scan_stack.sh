@@ -494,6 +494,11 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_PANORAMA_HOST=10.126.56.7       全景采集/拼接服务器地址
   SCAN_PANORAMA_PORT=9997              带时间戳全景帧 TCP 端口
   SCAN_PANORAMA_MAX_WIDTH=1920         发布到 ROS/VLM 的最大全景宽度
+  SCAN_PANORAMA_MAX_SOURCE_AGE=5.0     丢弃超过该秒数的 A4000 缓存旧帧
+  SCAN_PANORAMA_STREAM_TIMEOUT=1.0     全景 TCP 收帧超时，超时后切换通道
+  SCAN_PANORAMA_RECONNECT_DELAY=0.5    全景断开后的重连等待（秒）
+  SCAN_PANORAMA_FALLBACK_HOST=127.0.0.1 主通道失败时的 A4000 SSH 隧道地址
+  SCAN_PANORAMA_FALLBACK_PORT=19997     主通道失败时的 A4000 SSH 隧道端口
   SCAN_PANORAMA_INGEST_TUNNEL_ENABLE=1 1/0，是否启用 Go2 校园网直连 A4000 采集
   SCAN_PANORAMA_DIRECT_HOST=10.126.56.7 Go2 直连的 A4000 地址
   SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT=9998 A4000 全景采集端口
@@ -670,11 +675,6 @@ wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps" 25 || \
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
 wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
-printf '启动 GPS 状态解析...\n'
-start_local gps_status \
-  "$LOCAL_PYTHON_EXECUTABLE $LOCAL_WS/install/scan_planner/lib/scan_planner/gps_status_node.py"
-wait_local_topic /go2/gps/status 8 || \
-  printf '警告: GPS 状态话题尚未出现，面板会继续等待 GNSS 数据。\n' >&2
 printf '启动 BEV 俯视投影...\n'
 start_local bev_map \
   "$LOCAL_PYTHON_EXECUTABLE $LOCAL_WS/install/scan_planner/lib/scan_planner/bev_map_node.py"

@@ -189,14 +189,14 @@ class BevView(QGraphicsView):
         mode = {
             "fused_local": "Fused Local BEV",
             "global_geometry": "Geometric Global BEV",
-            "hsgm": "HSGM Global BEV",
+            "hsgm": "Semantic-Geometric Global BEV",
         }[self.view_mode]
         if self.view_mode == "fused_local":
-            shortcut = "M: HSGM"
+            shortcut = "M: Semantic-Geometric"
         elif self.view_mode == "hsgm":
             shortcut = "M: Fused Local"
         else:
-            shortcut = "M: Fused/HSGM"
+            shortcut = "M: Fused/Semantic-Geometric"
         self.setWindowTitle(
             "%s - %s / 1-3 modes / wheel zoom" % (mode, shortcut)
         )
@@ -333,7 +333,7 @@ class BevView(QGraphicsView):
         self.clicked_global_goal.emit(world_x, world_y)
         target_name = {
             "global_geometry": "Geometric Global BEV",
-            "hsgm": "HSGM Global BEV",
+            "hsgm": "Semantic-Geometric Global BEV",
         }.get(self.view_mode, "Global")
         self.setWindowTitle(
             "%s Target [%.2f, %.2f]  M toggle"

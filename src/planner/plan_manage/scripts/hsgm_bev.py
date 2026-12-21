@@ -1,4 +1,4 @@
-"""HSGM-style semantic-geometric global BEV rendering for the VLM."""
+"""Semantic-geometric global BEV rendering for the VLM."""
 
 import math
 
@@ -14,6 +14,9 @@ HSGM_GRID_BGR = (208, 208, 204)
 HSGM_CANDIDATE_BGR = (255, 225, 30)
 HSGM_ROBOT_BGR = (255, 120, 0)
 HSGM_TARGET_BGR = (0, 220, 255)
+HSGM_HISTORY_OLD_BGR = (184, 130, 214)
+HSGM_HISTORY_NEW_BGR = (186, 54, 230)
+SEMANTIC_GEOMETRIC_BEV_TITLE = "SEMANTIC-GEOMETRIC GLOBAL BEV"
 HSGM_EXCLUDED_SEMANTIC_LABELS = frozenset({"person"})
 HSGM_SEMANTIC_COLORS_BGR = (
     (30, 120, 255),
@@ -42,7 +45,8 @@ def hsgm_layout(output_size):
     }
 
 
-def _extract_masks(global_image):
+def extract_global_bev_masks(global_image):
+    """Extract walkable, blocked and unknown masks from a raw global BEV."""
     if global_image.ndim == 2:
         image = cv2.cvtColor(global_image, cv2.COLOR_GRAY2BGR)
     else:
@@ -111,7 +115,7 @@ def render_hsgm_base(
     global_image,
     global_meta,
     output_size=768,
-    title_text="HSGM GLOBAL BEV",
+    title_text=SEMANTIC_GEOMETRIC_BEV_TITLE,
 ):
     if global_image is None or global_meta is None:
         return None, None, None
@@ -130,7 +134,9 @@ def render_hsgm_base(
     )
     canvas_size = layout["canvas_size"]
     map_left, map_top, map_size, _ = layout["map_rect"]
-    walkable_src, blocked_src, unknown_src = _extract_masks(global_image)
+    walkable_src, blocked_src, unknown_src = extract_global_bev_masks(
+        global_image
+    )
     interpolation = cv2.INTER_NEAREST
     walkable = cv2.resize(
         walkable_src.astype(np.uint8) * 255,
@@ -246,7 +252,7 @@ def _semantic_world_xyz(item):
 
 
 def filter_hsgm_semantic_objects(semantic_objects):
-    """Keep object instances while excluding people from HSGM Global BEV."""
+    """Keep objects while excluding people from the semantic-geometric map."""
     filtered = []
     for item in semantic_objects or []:
         if not isinstance(item, dict):
@@ -471,6 +477,124 @@ def _candidate_canvas_center(candidate, layout):
     return u, v
 
 
+def _trajectory_canvas_center(point, layout):
+    if not isinstance(point, dict):
+        return None
+    try:
+        pixel = world_to_hsgm_pixel(
+            float(point["world_x"]),
+            float(point["world_y"]),
+            layout,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if pixel is None:
+        return None
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    u, v = float(pixel[0]), float(pixel[1])
+    if not (
+        math.isfinite(u)
+        and math.isfinite(v)
+        and map_left <= u < map_left + map_size
+        and map_top <= v < map_top + map_size
+    ):
+        return None
+    return u, v
+
+
+def _trajectory_points_connected(previous, current):
+    """Return whether two trajectory samples belong to one real segment."""
+    if not isinstance(previous, dict) or not isinstance(current, dict):
+        return False
+    if current.get("connected_from_previous") is False:
+        return False
+    previous_segment = previous.get("segment_id")
+    current_segment = current.get("segment_id")
+    if previous_segment is not None and current_segment is not None:
+        try:
+            return int(previous_segment) == int(current_segment)
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _trajectory_segment_count(trajectory):
+    count = 0
+    previous = None
+    for point in trajectory or []:
+        if not isinstance(point, dict):
+            previous = None
+            continue
+        try:
+            current = (
+                float(point["world_x"]),
+                float(point["world_y"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            previous = None
+            continue
+        if not all(math.isfinite(value) for value in current):
+            previous = None
+            continue
+        if previous is None or not _trajectory_points_connected(
+            previous,
+            point,
+        ):
+            count += 1
+        previous = point
+    return count
+
+
+def _trajectory_total_length_m(trajectory):
+    total = 0.0
+    previous_point = None
+    previous_xy = None
+    for point in trajectory or []:
+        if not isinstance(point, dict):
+            previous_point = None
+            previous_xy = None
+            continue
+        try:
+            current = (
+                float(point["world_x"]),
+                float(point["world_y"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            previous_point = None
+            previous_xy = None
+            continue
+        if not all(math.isfinite(value) for value in current):
+            previous_point = None
+            previous_xy = None
+            continue
+        if (
+            previous_xy is not None
+            and _trajectory_points_connected(previous_point, point)
+        ):
+            total += math.hypot(
+                current[0] - previous_xy[0],
+                current[1] - previous_xy[1],
+            )
+        previous_point = point
+        previous_xy = current
+    return total
+
+
+def _history_color(index, count):
+    ratio = (
+        1.0
+        if count <= 1
+        else max(0.0, min(1.0, float(index) / float(count - 1)))
+    )
+    return tuple(
+        int(round(old * (1.0 - ratio) + new * ratio))
+        for old, new in zip(
+            HSGM_HISTORY_OLD_BGR,
+            HSGM_HISTORY_NEW_BGR,
+        )
+    )
+
+
 def annotate_hsgm(
     image,
     layout,
@@ -478,10 +602,69 @@ def annotate_hsgm(
     candidates,
     target_world=None,
     include_semantics=True,
+    trajectory=None,
 ):
     annotated = image.copy()
     map_left, map_top, map_size, _ = layout["map_rect"]
     object_rows = []
+    trajectory_points = [
+        point
+        for point in list(trajectory or [])
+        if isinstance(point, dict)
+    ]
+    trajectory_pixels = [
+        _trajectory_canvas_center(point, layout)
+        for point in trajectory_points
+    ]
+    trajectory_segment_count = max(
+        1,
+        _trajectory_segment_count(trajectory_points),
+    )
+    for index in range(1, len(trajectory_pixels)):
+        if not _trajectory_points_connected(
+            trajectory_points[index - 1],
+            trajectory_points[index],
+        ):
+            continue
+        start = trajectory_pixels[index - 1]
+        end = trajectory_pixels[index]
+        if start is None or end is None:
+            continue
+        cv2.line(
+            annotated,
+            (int(round(start[0])), int(round(start[1]))),
+            (int(round(end[0])), int(round(end[1]))),
+            _history_color(index - 1, trajectory_segment_count),
+            4,
+            cv2.LINE_AA,
+        )
+    for index, pixel in enumerate(trajectory_pixels):
+        if pixel is None:
+            continue
+        if (
+            trajectory_points[index].get("draw_marker") is False
+            and index != len(trajectory_points) - 1
+        ):
+            continue
+        center = (int(round(pixel[0])), int(round(pixel[1])))
+        color = _history_color(index, len(trajectory_pixels))
+        radius = 6 if index == len(trajectory_pixels) - 1 else 4
+        cv2.circle(
+            annotated,
+            center,
+            radius + 2,
+            (245, 245, 245),
+            -1,
+            cv2.LINE_AA,
+        )
+        cv2.circle(
+            annotated,
+            center,
+            radius,
+            color,
+            -1,
+            cv2.LINE_AA,
+        )
     semantic_objects = (
         filter_hsgm_semantic_objects(semantic_objects)
         if include_semantics
@@ -657,6 +840,10 @@ def annotate_hsgm(
         ("ROBOT", HSGM_ROBOT_BGR, "box"),
         ("CANDIDATE", HSGM_CANDIDATE_BGR, "circle"),
     ]
+    if trajectory is not None:
+        entries.append(
+            ("HISTORY", HSGM_HISTORY_NEW_BGR, "line")
+        )
     if include_semantics:
         entries.append(
             ("SEMANTIC", HSGM_SEMANTIC_COLORS_BGR[0], "box")
@@ -665,6 +852,15 @@ def annotate_hsgm(
     for title, color, style in entries:
         if style == "circle":
             cv2.circle(annotated, (x + 8, legend_y - 4), 6, color, -1, cv2.LINE_AA)
+        elif style == "line":
+            cv2.line(
+                annotated,
+                (x, legend_y - 4),
+                (x + 16, legend_y - 4),
+                color,
+                3,
+                cv2.LINE_AA,
+            )
         else:
             cv2.rectangle(
                 annotated,
@@ -732,6 +928,7 @@ def render_hsgm_bev(
     build_candidates=True,
     include_semantics=True,
     title_text=None,
+    trajectory=None,
 ):
     semantic_objects = (
         filter_hsgm_semantic_objects(semantic_objects)
@@ -740,7 +937,7 @@ def render_hsgm_bev(
     )
     if title_text is None:
         title_text = (
-            "HSGM GLOBAL BEV"
+        SEMANTIC_GEOMETRIC_BEV_TITLE
             if include_semantics
             else "GEOMETRIC GLOBAL BEV"
         )
@@ -763,6 +960,15 @@ def render_hsgm_bev(
         for candidate in list(candidates or [])
         if _candidate_canvas_center(candidate, layout) is not None
     ]
+    trajectory_points = (
+        None
+        if trajectory is None
+        else [
+            dict(item)
+            for item in trajectory
+            if isinstance(item, dict)
+        ]
+    )
     image = annotate_hsgm(
         base,
         layout,
@@ -770,6 +976,7 @@ def render_hsgm_bev(
         candidates,
         target_world=target_world,
         include_semantics=include_semantics,
+        trajectory=trajectory_points,
     )
     meta = {
         "size": int(layout["canvas_size"]),
@@ -805,6 +1012,20 @@ def render_hsgm_bev(
             if _semantic_world_xyz(item) is not None
         ],
     }
+    if trajectory_points is not None:
+        meta["trajectory"] = trajectory_points
+        meta["trajectory_count"] = len(trajectory_points)
+        meta["trajectory_in_view_count"] = sum(
+            _trajectory_canvas_center(item, layout) is not None
+            for item in trajectory_points
+        )
+        meta["trajectory_length_m"] = round(
+            _trajectory_total_length_m(trajectory_points),
+            3,
+        )
+        meta["trajectory_segment_count"] = (
+            _trajectory_segment_count(trajectory_points)
+        )
     return image, meta, masks
 
 

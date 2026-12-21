@@ -32,6 +32,43 @@ MAX_RAW_FRAME = 64 * 1024 * 1024
 MAX_COMPRESSED_FRAME = 16 * 1024 * 1024
 
 
+def panorama_source_age_s(timing, now=None):
+    """Return seconds since the source host stamped a panorama frame."""
+    try:
+        host_ns = int(timing.get("host_ns", 0))
+    except (AttributeError, TypeError, ValueError):
+        return math.inf
+    if host_ns <= 0:
+        return math.inf
+    current = time.time() if now is None else float(now)
+    return max(0.0, current - host_ns * 1e-9)
+
+
+def panorama_endpoints(
+    host,
+    port,
+    fallback_host=None,
+    fallback_port=0,
+):
+    """Return unique primary/fallback TCP endpoints in preference order."""
+    endpoints = []
+    for candidate_host, candidate_port in (
+        (host, port),
+        (fallback_host, fallback_port),
+    ):
+        candidate_host = str(candidate_host or "").strip()
+        try:
+            candidate_port = int(candidate_port)
+        except (TypeError, ValueError):
+            candidate_port = 0
+        if not candidate_host or candidate_port <= 0:
+            continue
+        endpoint = (candidate_host, candidate_port)
+        if endpoint not in endpoints:
+            endpoints.append(endpoint)
+    return endpoints
+
+
 class TimedPanoramaClient:
     """Protocol-compatible client for the SuperMap panorama server."""
 
@@ -176,6 +213,9 @@ class PanoramaCameraRelay(Node):
         timeout,
         reconnect_delay,
         compressed_passthrough,
+        max_source_age=5.0,
+        fallback_host=None,
+        fallback_port=0,
     ):
         super().__init__("go2_panorama_relay")
         self.host = host
@@ -186,11 +226,15 @@ class PanoramaCameraRelay(Node):
         self.timeout = timeout
         self.reconnect_delay = reconnect_delay
         self.compressed_passthrough = compressed_passthrough
+        self.max_source_age = max_source_age
+        self.fallback_host = fallback_host
+        self.fallback_port = fallback_port
         self.stop_event = threading.Event()
         self.frame_lock = threading.Lock()
         self.pending_frame = None
         self.last_frame_log_at = 0.0
         self.last_publish_log_at = 0.0
+        self.last_stale_log_at = 0.0
         self.published_frames = 0
         qos = QoSProfile(
             depth=1,
@@ -247,26 +291,55 @@ class PanoramaCameraRelay(Node):
 
     def _run(self):
         last_warning = 0.0
+        endpoints = panorama_endpoints(
+            self.host,
+            self.port,
+            self.fallback_host,
+            self.fallback_port,
+        )
+        endpoint_index = 0
         while not self.stop_event.is_set() and rclpy.ok():
+            host, port = endpoints[endpoint_index]
             client = TimedPanoramaClient(
-                self.host,
-                self.port,
+                host,
+                port,
                 self.timeout,
             )
             try:
                 client.connect()
+                stale_frames = 0
                 while not self.stop_event.is_set() and rclpy.ok():
                     if self.compressed_passthrough:
                         pending = client.read_encoded()
                     else:
                         pending = client.read()
-                    with self.frame_lock:
-                        self.pending_frame = pending
                     _, timing = pending
                     now = time.monotonic()
+                    source_age = panorama_source_age_s(timing)
+                    if source_age > self.max_source_age:
+                        stale_frames += 1
+                        if now - self.last_stale_log_at >= 10.0:
+                            self.get_logger().warning(
+                                "discarding stale panorama frame from "
+                                "%s:%d: "
+                                "source_age=%.2fs limit=%.2fs"
+                                % (
+                                    host,
+                                    port,
+                                    source_age,
+                                    self.max_source_age,
+                                )
+                            )
+                            self.last_stale_log_at = now
+                        if stale_frames >= 3:
+                            raise ConnectionError(
+                                "panorama source stayed stale"
+                            )
+                        continue
+                    stale_frames = 0
+                    with self.frame_lock:
+                        self.pending_frame = pending
                     if now - self.last_frame_log_at >= 30.0:
-                        source_stamp = timing["host_ns"] * 1e-9
-                        source_age = max(0.0, time.time() - source_stamp)
                         self.get_logger().info(
                             "panorama frame received: %dx%d "
                             "source_age=%.2fs"
@@ -287,9 +360,14 @@ class PanoramaCameraRelay(Node):
                 now = time.monotonic()
                 if now - last_warning >= 10.0:
                     self.get_logger().warning(
-                        "panorama stream unavailable: %s" % exc
+                        "panorama stream %s:%d unavailable: %s"
+                        % (host, port, exc)
                     )
                     last_warning = now
+                if len(endpoints) > 1:
+                    endpoint_index = (
+                        endpoint_index + 1
+                    ) % len(endpoints)
             finally:
                 client.close()
             self.stop_event.wait(self.reconnect_delay)
@@ -480,8 +558,54 @@ def main():
         type=int,
         default=int(os.environ.get("SCAN_PANORAMA_JPEG_QUALITY", "90")),
     )
-    parser.add_argument("--timeout", type=float, default=3.0)
-    parser.add_argument("--reconnect-delay", type=float, default=1.0)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SCAN_PANORAMA_STREAM_TIMEOUT",
+                "1.0",
+            )
+        ),
+    )
+    parser.add_argument(
+        "--reconnect-delay",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SCAN_PANORAMA_RECONNECT_DELAY",
+                "0.5",
+            )
+        ),
+    )
+    parser.add_argument(
+        "--max-source-age",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SCAN_PANORAMA_MAX_SOURCE_AGE",
+                "5.0",
+            )
+        ),
+        help="discard cached panorama frames older than this many seconds",
+    )
+    parser.add_argument(
+        "--fallback-host",
+        default=os.environ.get(
+            "SCAN_PANORAMA_FALLBACK_HOST",
+            "",
+        ),
+    )
+    parser.add_argument(
+        "--fallback-port",
+        type=int,
+        default=int(
+            os.environ.get(
+                "SCAN_PANORAMA_FALLBACK_PORT",
+                "0",
+            )
+        ),
+    )
     args = parser.parse_args()
     if (
         args.port <= 0
@@ -489,6 +613,8 @@ def main():
         or not 1 <= args.jpeg_quality <= 100
         or args.timeout <= 0.0
         or args.reconnect_delay <= 0.0
+        or args.max_source_age <= 0.0
+        or args.fallback_port < 0
     ):
         parser.error("invalid panorama relay configuration")
     rclpy.init()
@@ -504,6 +630,9 @@ def main():
         args.timeout,
         args.reconnect_delay,
         args.compressed_passthrough,
+        args.max_source_age,
+        args.fallback_host,
+        args.fallback_port,
     )
     try:
         rclpy.spin(node)

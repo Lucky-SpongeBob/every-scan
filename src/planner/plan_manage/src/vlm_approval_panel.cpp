@@ -7,6 +7,7 @@
 #include <QHBoxLayout>
 #include <QSignalBlocker>
 #include <QStringList>
+#include <QTextCursor>
 #include <QVBoxLayout>
 #include <json/json.h>
 #include <json/writer.h>
@@ -84,22 +85,16 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   status_row->addWidget(battery_bar_);
   layout->addLayout(status_row);
 
-  gps_label_ = new QLabel("GPS：等待 Go2 GNSS 数据", this);
-  gps_label_->setWordWrap(false);
-  gps_label_->setMinimumHeight(30);
-  gps_label_->setStyleSheet(
-    "QLabel { background-color: #444444; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  layout->addWidget(gps_label_);
-
   auto * instruction_row = new QHBoxLayout();
   auto * mode_label = new QLabel("选点方式：", this);
   selection_mode_combo_ = new QComboBox(this);
   selection_mode_combo_->addItem("前视相机", "front");
-  selection_mode_combo_->addItem("HSGM 全局 BEV", "bev");
+  selection_mode_combo_->addItem(
+    "Semantic-Geometric Global BEV", "bev");
   selection_mode_combo_->addItem("全景相机", "panorama");
   selection_mode_combo_->addItem("融合局部 BEV", "fused");
-  selection_mode_combo_->addItem("自主决策（HSGM/全景）", "agent");
+  selection_mode_combo_->addItem(
+    "自主决策（Semantic-Geometric/全景）", "agent");
   selection_mode_combo_->setCurrentIndex(4);
   selection_mode_combo_->setMaximumWidth(188);
   instruction_input_ = new QLineEdit(this);
@@ -159,7 +154,8 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   cruise_row->addWidget(cruise_clear_button_);
   layout->addLayout(cruise_row);
 
-  bev_click_label_ = new QLabel("HSGM/几何 BEV 点击目标：无", this);
+  bev_click_label_ = new QLabel(
+    "Semantic-Geometric/Geometric Global BEV 点击目标：无", this);
   bev_click_label_->setWordWrap(true);
   layout->addWidget(bev_click_label_);
   bev_waypoint_split_checkbox_ = new QCheckBox(
@@ -197,6 +193,19 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   status_label_->setWordWrap(true);
   status_label_->setMinimumHeight(64);
   layout->addWidget(status_label_);
+
+  auto * reasoning_label = new QLabel("VLM 思考过程与决策", this);
+  QFont reasoning_font = reasoning_label->font();
+  reasoning_font.setBold(true);
+  reasoning_label->setFont(reasoning_font);
+  layout->addWidget(reasoning_label);
+  vlm_reasoning_output_ = new QTextEdit(this);
+  vlm_reasoning_output_->setReadOnly(true);
+  vlm_reasoning_output_->setPlaceholderText(
+    "每轮 VLM 的模型推理文本和最终 JSON 决策会显示在这里");
+  vlm_reasoning_output_->setMinimumHeight(140);
+  vlm_reasoning_output_->setMaximumHeight(240);
+  layout->addWidget(vlm_reasoning_output_);
 
   approve_button_ = new QPushButton("批准并发送到 SCAN", this);
   approve_button_->setStyleSheet(
@@ -354,6 +363,12 @@ void VlmApprovalPanel::onInitialize()
       std::lock_guard<std::mutex> guard(instruction_tasks_mutex_);
       latest_instruction_tasks_ = message->data;
     });
+  vlm_reasoning_sub_ = node->create_subscription<std_msgs::msg::String>(
+    "/vlm_pixel_shadow/vlm_reasoning", status_qos,
+    [this](std_msgs::msg::String::ConstSharedPtr message) {
+      std::lock_guard<std::mutex> guard(vlm_reasoning_mutex_);
+      latest_vlm_reasoning_ = message->data;
+    });
   cruise_status_sub_ = node->create_subscription<std_msgs::msg::String>(
     "/clicked_waypoints/status", status_qos,
     [this](std_msgs::msg::String::ConstSharedPtr message) {
@@ -411,13 +426,6 @@ void VlmApprovalPanel::onInitialize()
     "/go2/battery_percent", battery_qos,
     [this](std_msgs::msg::Float32::ConstSharedPtr message) {
       batteryCallback(message);
-    });
-  gps_status_sub_ = node->create_subscription<std_msgs::msg::String>(
-    "/go2/gps/status", status_qos,
-    [this](std_msgs::msg::String::ConstSharedPtr message) {
-      std::lock_guard<std::mutex> guard(gps_status_mutex_);
-      latest_gps_status_ = message->data;
-      last_gps_status_time_ = std::chrono::steady_clock::now();
     });
   backup_button_->setEnabled(true);
   rotate_left_button_->setEnabled(true);
@@ -593,101 +601,6 @@ void VlmApprovalPanel::refreshBattery()
       "QProgressBar::chunk { background-color: %1; "
       "border-radius: 3px; }")
     .arg(chunk_color));
-}
-
-void VlmApprovalPanel::refreshGpsStatus()
-{
-  std::string status;
-  std::chrono::steady_clock::time_point received_at;
-  {
-    std::lock_guard<std::mutex> guard(gps_status_mutex_);
-    status = latest_gps_status_;
-    received_at = last_gps_status_time_;
-  }
-  const auto now = std::chrono::steady_clock::now();
-  if (
-    status.empty() ||
-    now - received_at > std::chrono::seconds(2))
-  {
-    gps_label_->setText(
-      status.empty()
-      ? "GPS：等待 Go2 GNSS 数据"
-      : "GPS：定位状态节点无响应");
-    if (gps_style_class_ != "unknown") {
-      gps_style_class_ = "unknown";
-      gps_label_->setStyleSheet(
-        "QLabel { background-color: #444444; color: white; "
-        "font-weight: bold; padding: 5px; }");
-    }
-    return;
-  }
-
-  Json::Value root;
-  Json::CharReaderBuilder builder;
-  std::string errors;
-  std::istringstream stream(status);
-  if (!Json::parseFromStream(builder, stream, &root, &errors)) {
-    gps_label_->setText("GPS：定位状态数据解析失败");
-    return;
-  }
-
-  const bool ok = root.get("ok", false).asBool();
-  const double age_s =
-    root.isMember("age_s") && root["age_s"].isNumeric()
-    ? root["age_s"].asDouble()
-    : 0.0;
-  QString text;
-  std::string style_class;
-  if (ok) {
-    const double latitude = root.get("lat", 0.0).asDouble();
-    const double longitude = root.get("lon", 0.0).asDouble();
-    const QString lat_hemisphere = latitude >= 0.0 ? "N" : "S";
-    const QString lon_hemisphere = longitude >= 0.0 ? "E" : "W";
-    text = QString(
-      "%1 | %2°%3, %4°%5")
-      .arg("GPS")
-      .arg(std::abs(latitude), 0, 'f', 6)
-      .arg(lat_hemisphere)
-      .arg(std::abs(longitude), 0, 'f', 6)
-      .arg(lon_hemisphere);
-    QStringList details;
-    const int satellites = root.get("satellites", 0).asInt();
-    if (satellites > 0) {
-      details << QString("卫星 %1").arg(satellites);
-    }
-    details << QString("%1s前").arg(age_s, 0, 'f', 1);
-    text += " | " + details.join(" | ");
-    style_class = "fix";
-    gps_label_->setToolTip(QString());
-  } else {
-    const QString message = QString::fromStdString(
-      root.get("message", "等待卫星定位").asString());
-    text = "GPS：" + message;
-    if (root.isMember("age_s") && !root["age_s"].isNull()) {
-      text += QString(" · 更新 %1 s前").arg(age_s, 0, 'f', 1);
-    }
-    style_class = root.get("state", "").asString() == "waiting"
-      ? "waiting"
-      : "unknown";
-  }
-  gps_label_->setText(text);
-  if (style_class == gps_style_class_) {
-    return;
-  }
-  gps_style_class_ = style_class;
-  if (style_class == "fix") {
-    gps_label_->setStyleSheet(
-      "QLabel { background-color: #1f7a5a; color: white; "
-      "font-weight: bold; padding: 5px; }");
-  } else if (style_class == "waiting") {
-    gps_label_->setStyleSheet(
-      "QLabel { background-color: #8a6d1d; color: white; "
-      "font-weight: bold; padding: 5px; }");
-  } else {
-    gps_label_->setStyleSheet(
-      "QLabel { background-color: #444444; color: white; "
-      "font-weight: bold; padding: 5px; }");
-  }
 }
 
 void VlmApprovalPanel::updateBevNavigationDistance(
@@ -906,7 +819,9 @@ void VlmApprovalPanel::bevClickCallback(
   }
   publishBevGoalMarker(world_x, world_y);
   status_label_->setText(
-    QString("已收到 HSGM/几何 BEV 点击目标 [%1, %2]，请点击“BEV 全局规划”。")
+    QString(
+      "已收到 Semantic-Geometric/Geometric Global BEV 点击目标 "
+      "[%1, %2]，请点击“BEV 全局规划”。")
       .arg(world_x, 0, 'f', 3)
       .arg(world_y, 0, 'f', 3));
   refreshBevClickStatus();
@@ -1076,7 +991,8 @@ void VlmApprovalPanel::selectionModeChanged(int index)
   builder["indentation"] = "";
   publishCommand(Json::writeString(builder, payload));
   if (mode == "bev") {
-    status_label_->setText("选点方式已切换为 HSGM 全局 BEV。");
+    status_label_->setText(
+      "选点方式已切换为 Semantic-Geometric Global BEV。");
   } else if (mode == "panorama") {
     status_label_->setText("选点方式已切换为全景相机。");
   } else if (mode == "fused") {
@@ -1084,7 +1000,8 @@ void VlmApprovalPanel::selectionModeChanged(int index)
       "选点方式已切换为融合局部 BEV；VLM 选中的编号会同步投影到全景相机。");
   } else if (mode == "agent") {
     status_label_->setText(
-      "已切换为自主导航 Agent：每轮由 VLM 自行选择 HSGM 全局候选或全景候选。");
+      "已切换为自主导航 Agent：每轮由 VLM 自行选择 "
+      "Semantic-Geometric Global BEV 候选或全景候选。");
   } else {
     status_label_->setText("选点方式已切换为前视相机。");
   }
@@ -1390,7 +1307,8 @@ void VlmApprovalPanel::clearBevClick()
   }
   clearBevGoalMarker();
   refreshBevClickStatus();
-  status_label_->setText("已取消 HSGM/几何 BEV 点击目标。");
+  status_label_->setText(
+    "已取消 Semantic-Geometric/Geometric Global BEV 点击目标。");
 }
 
 void VlmApprovalPanel::requestBevPlan()
@@ -1828,6 +1746,59 @@ void VlmApprovalPanel::refreshInstructionTasks()
     QString("指令已分解为 %1 个子任务。").arg(tasks.size()));
 }
 
+void VlmApprovalPanel::refreshVlmReasoning()
+{
+  std::string payload;
+  {
+    std::lock_guard<std::mutex> guard(vlm_reasoning_mutex_);
+    payload = latest_vlm_reasoning_;
+  }
+  if (payload.empty() || payload == last_rendered_vlm_reasoning_) {
+    return;
+  }
+  last_rendered_vlm_reasoning_ = payload;
+
+  Json::Value root;
+  Json::CharReaderBuilder builder;
+  std::string errors;
+  std::istringstream stream(payload);
+  if (!Json::parseFromStream(builder, stream, &root, &errors)) {
+    vlm_reasoning_output_->setPlainText(
+      QString::fromStdString(payload));
+    return;
+  }
+
+  std::ostringstream display;
+  display << "轮次 " << root.get("auto_cycle", 0).asInt()
+          << " · 模式 "
+          << root.get("selection_mode", "").asString()
+          << " · 尝试 " << root.get("attempt", 1).asInt()
+          << " · 耗时 "
+          << root.get("elapsed_ms", 0.0).asDouble() << " ms\n";
+  const std::string instruction =
+    root.get("navigation_instruction", "").asString();
+  if (!instruction.empty()) {
+    display << "指令：" << instruction << "\n";
+  }
+  const std::string reasoning =
+    root.get("reasoning", "").asString();
+  display << "\n[模型推理]\n"
+          << (reasoning.empty()
+            ? "(模型没有返回 reasoning_content)"
+            : reasoning)
+          << "\n\n[最终决策]\n";
+  if (root.isMember("decision")) {
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "  ";
+    display << Json::writeString(writer, root["decision"]);
+  }
+  vlm_reasoning_output_->setPlainText(
+    QString::fromStdString(display.str()));
+  QTextCursor cursor = vlm_reasoning_output_->textCursor();
+  cursor.movePosition(QTextCursor::Start);
+  vlm_reasoning_output_->setTextCursor(cursor);
+}
+
 void VlmApprovalPanel::refreshCruiseStatus()
 {
   std::string status;
@@ -1888,7 +1859,9 @@ void VlmApprovalPanel::refreshBevClickStatus()
     world_y = pending_bev_y_;
   }
   if (has_target) {
-    QString text = QString("HSGM/几何 BEV 点击目标：世界坐标 [%1, %2]")
+    QString text = QString(
+      "Semantic-Geometric/Geometric Global BEV 点击目标："
+      "世界坐标 [%1, %2]")
         .arg(world_x, 0, 'f', 3)
         .arg(world_y, 0, 'f', 3);
     if (planning) {
@@ -1903,7 +1876,8 @@ void VlmApprovalPanel::refreshBevClickStatus()
     }
     bev_click_label_->setText(text);
   } else {
-    bev_click_label_->setText("HSGM/几何 BEV 点击目标：无");
+    bev_click_label_->setText(
+      "Semantic-Geometric/Geometric Global BEV 点击目标：无");
   }
   if (has_target) {
     if (planning) {
@@ -1924,10 +1898,10 @@ void VlmApprovalPanel::refreshStatus()
 {
   updateMotionLabel();
   refreshBattery();
-  refreshGpsStatus();
   refreshBevPlanStatus();
   refreshAutoStatus();
   refreshInstructionTasks();
+  refreshVlmReasoning();
   refreshCruiseStatus();
 
   std::string status;
@@ -1999,7 +1973,7 @@ void VlmApprovalPanel::refreshStatus()
     const std::string selected_source =
       root.get("selected_map_source", "").asString();
     if (selected_source == "hsgm") {
-      display << "选点来源: HSGM 全局 BEV";
+      display << "选点来源: Semantic-Geometric Global BEV";
       if (root.isMember("candidate_id")) {
         display << " #" << root["candidate_id"].asInt();
       }
