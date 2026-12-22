@@ -8,7 +8,10 @@ import numpy as np
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from bev_map_node import BevMapNode  # noqa: E402
+from bev_map_node import (  # noqa: E402
+    BevMapNode,
+    transform_xyz_points,
+)
 
 
 def _pointcloud(points, frame_id="body"):
@@ -98,3 +101,71 @@ def test_world_pointcloud_still_uses_odom_pose_for_local_bev():
     pixels_per_m = 20.0
     ground_v = center - int(round(1.0 * pixels_per_m))
     assert road[ground_v, center] > 0
+
+
+def test_body_cloud_is_transformed_through_body_to_base_tf():
+    grid_y, grid_x = np.mgrid[:8, :8]
+    ground_body = np.column_stack(
+        (
+            1.0 + grid_x.ravel() * 0.03,
+            -0.1 + grid_y.ravel() * 0.03,
+            np.zeros(64),
+        )
+    )
+    obstacle_body = np.asarray([[2.0, 0.0, 0.8]] * 12)
+    cloud = _pointcloud(
+        np.vstack((ground_body, obstacle_body)),
+        frame_id="body",
+    )
+    node = BevMapNode.__new__(BevMapNode)
+    quaternion = SimpleNamespace(
+        x=0.0,
+        y=0.0,
+        z=np.sqrt(0.5),
+        w=np.sqrt(0.5),
+    )
+    translation = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+    class FakeBuffer:
+        @staticmethod
+        def lookup_transform(*_args, **_kwargs):
+            return SimpleNamespace(
+                transform=SimpleNamespace(
+                    rotation=quaternion,
+                    translation=translation,
+                )
+            )
+
+    node.tf_buffer = FakeBuffer()
+    layers = node._local_layers(
+        cloud,
+        _odom(10.0, -5.0),
+        size=200,
+        range_m=10.0,
+    )
+
+    assert layers is not None
+    road, obstacle_mask = layers
+    center = 100
+    pixels_per_m = 20.0
+    # Body +X rotates to base +Y (image left) through the 90-degree TF.
+    ground_u = int(round(center - 1.0 * pixels_per_m))
+    obstacle_u = int(round(center - 2.0 * pixels_per_m))
+    assert road[center, ground_u] > 0
+    assert obstacle_mask[center, obstacle_u] > 0
+
+
+def test_transform_xyz_points_applies_rotation_and_translation():
+    transform = SimpleNamespace(
+        rotation=SimpleNamespace(
+            x=0.0,
+            y=0.0,
+            z=np.sqrt(0.5),
+            w=np.sqrt(0.5),
+        ),
+        translation=SimpleNamespace(x=1.0, y=2.0, z=3.0),
+    )
+
+    transformed = transform_xyz_points([[1.0, 0.0, 0.0]], transform)
+
+    assert np.allclose(transformed[0], [1.0, 3.0, 3.0])

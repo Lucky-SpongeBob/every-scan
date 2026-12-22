@@ -14,9 +14,10 @@ from geometry_msgs.msg import Point, PoseStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
 from sensor_msgs.msg import Image, PointCloud2
 from std_msgs.msg import String
-from tf2_ros import StaticTransformBroadcaster
+from tf2_ros import Buffer, StaticTransformBroadcaster, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -36,11 +37,56 @@ def yaw_from_quaternion(quaternion):
     )
 
 
+def rotation_matrix_from_quaternion(quaternion):
+    x = float(quaternion.x)
+    y = float(quaternion.y)
+    z = float(quaternion.z)
+    w = float(quaternion.w)
+    return np.array(
+        [
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - z * w),
+                2.0 * (x * z + y * w),
+            ],
+            [
+                2.0 * (x * y + z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - x * w),
+            ],
+            [
+                2.0 * (x * z - y * w),
+                2.0 * (y * z + x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ],
+        dtype=np.float64,
+    )
+
+
+def transform_xyz_points(points, transform):
+    values = np.asarray(points, dtype=np.float64)
+    rotation = rotation_matrix_from_quaternion(
+        transform.rotation
+    )
+    translation = np.array(
+        [
+            transform.translation.x,
+            transform.translation.y,
+            transform.translation.z,
+        ],
+        dtype=np.float64,
+    )
+    return values @ rotation.T + translation
+
+
 class BevMapNode(Node):
     def __init__(self, args):
         super().__init__("bev_map_node")
         self.args = args
         self.lock = threading.Lock()
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.latest_cloud = None
         self.latest_inflated = None
         self.latest_odom = None
@@ -415,24 +461,54 @@ class BevMapNode(Node):
             return None
         px_per_m = size / range_m
         center = size // 2
-        position = odom.pose.pose.position
-        yaw = yaw_from_quaternion(odom.pose.pose.orientation)
-        cos_yaw = math.cos(yaw)
-        sin_yaw = math.sin(yaw)
         half = range_m / 2.0
-        dx = points[:, 0] - float(position.x)
-        dy = points[:, 1] - float(position.y)
         cloud_frame = (
             "" if cloud is None else (cloud.header.frame_id or "")
         )
         if cloud_frame in ("body", "base"):
-            # FAST-LIO's cloud_registered_body and the deployed L1 fusion
-            # publish robot-local coordinates.  Subtracting the world odom
-            # pose from those points shifts the entire local BEV away from
-            # the robot.
+            # cloud_registered_body is expressed in the tilted IMU/body
+            # frame.  Convert through the same body -> base TF used by Astra
+            # before projecting the ego-centric BEV.
+            if cloud_frame == "body":
+                tf_buffer = getattr(self, "tf_buffer", None)
+                if tf_buffer is not None:
+                    try:
+                        query_time = Time.from_msg(
+                            cloud.header.stamp
+                        )
+                    except Exception:
+                        query_time = Time()
+                    try:
+                        transform = tf_buffer.lookup_transform(
+                            "base",
+                            "body",
+                            query_time,
+                        )
+                    except Exception:
+                        try:
+                            transform = tf_buffer.lookup_transform(
+                                "base",
+                                "body",
+                                Time(),
+                            )
+                        except Exception:
+                            transform = None
+                    if transform is not None:
+                        points = transform_xyz_points(
+                            points,
+                            transform.transform,
+                        )
             forward = points[:, 0]
             left = points[:, 1]
         else:
+            position = odom.pose.pose.position
+            yaw = yaw_from_quaternion(
+                odom.pose.pose.orientation
+            )
+            cos_yaw = math.cos(yaw)
+            sin_yaw = math.sin(yaw)
+            dx = points[:, 0] - float(position.x)
+            dy = points[:, 1] - float(position.y)
             forward = dx * cos_yaw + dy * sin_yaw
             left = -dx * sin_yaw + dy * cos_yaw
         valid = (

@@ -4,15 +4,20 @@ import sys
 
 import cv2
 import numpy as np
+import yaml
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from panorama_candidates import (  # noqa: E402
+    PanoramaCalibration,
     annotate_panorama_candidates,
     build_panorama_candidates,
+    load_panorama_calibration,
     project_panorama_candidates,
+    project_body_points_to_panorama,
+    transform_panorama_calibration,
 )
 
 
@@ -92,6 +97,30 @@ def _make_panorama(
 
 def _same_bearing(actual, expected, tolerance=12.0):
     return abs(_wrap_deg(actual - expected)) <= tolerance
+
+
+def _aligned_test_calibration():
+    # Shared Go2 axis convention: x right, y down, z forward.
+    body_from_panorama = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[:3, :3] = body_from_panorama
+    matrix[:3, 3] = [0.0, 0.0, 0.45]
+    return PanoramaCalibration(
+        width=360,
+        height=180,
+        forward_column=180.0,
+        horizon_row=90.0,
+        horizontal_fov_deg=360.0,
+        vertical_fov_deg=180.0,
+        body_from_panorama=matrix,
+    )
 
 
 def test_open_rgb_ground_creates_one_candidate_per_broad_region():
@@ -379,3 +408,143 @@ def test_panorama_agent_alias_prefix_changes_only_vlm_label():
     assert np.count_nonzero(
         np.any(prefixed != plain, axis=2)
     ) > 0
+
+
+def test_calibrated_ground_projection_uses_body_extrinsics():
+    calibration = _aligned_test_calibration()
+    points = np.asarray(
+        [
+            [3.0, 0.0, -0.45],
+            [0.0, 3.0, -0.45],
+            [-3.0, 0.0, -0.45],
+            [0.0, -3.0, -0.45],
+        ],
+        dtype=np.float64,
+    )
+
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        points,
+    )
+
+    assert valid.all()
+    assert np.allclose(
+        [u[0], u[1], u[2], u[3]],
+        [180.0, 90.0, 0.0, 270.0],
+        atol=1e-6,
+    )
+    assert np.all(v > calibration.horizon_row)
+    assert v[0] == np.min(v)
+
+
+def test_calibrated_candidate_projection_preserves_ids_and_metadata():
+    calibration = _aligned_test_calibration()
+    projected = project_panorama_candidates(
+        [
+            {
+                "id": 7,
+                "forward_m": 3.0,
+                "left_m": -1.0,
+                "radius_m": math.hypot(3.0, 1.0),
+                "local_z_m": -0.45,
+            },
+            {
+                "id": 3,
+                "forward_m": 3.0,
+                "left_m": 1.0,
+                "radius_m": math.hypot(3.0, 1.0),
+                "local_z_m": -0.45,
+            },
+        ],
+        image_width=720,
+        image_height=360,
+        calibration=calibration,
+        preserve_ids=True,
+    )
+
+    assert [item["id"] for item in projected] == [3, 7]
+    assert all(
+        item["panorama_projection_model"]
+        == "calibrated_equirectangular"
+        for item in projected
+    )
+    assert all(
+        "panorama_alignment_shift_px" in item
+        for item in projected
+    )
+    assert all(
+        item["panorama_y"] > 0.5
+        for item in projected
+    )
+
+
+def test_transform_calibration_uses_base_from_body_matrix():
+    calibration = _aligned_test_calibration()
+    base_from_body = np.eye(4, dtype=np.float64)
+    base_from_body[:3, 3] = [0.2, -0.1, 0.3]
+
+    transformed = transform_panorama_calibration(
+        calibration,
+        base_from_body,
+    )
+
+    assert np.allclose(
+        transformed.translation,
+        [0.2, -0.1, 0.75],
+    )
+    assert np.allclose(
+        transformed.rotation,
+        calibration.rotation,
+    )
+
+
+def test_load_shared_astra_calibration_yaml(tmp_path):
+    calibration = _aligned_test_calibration()
+    path = tmp_path / "panorama.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "projection": {
+                    "image_width": calibration.width,
+                    "image_height": calibration.height,
+                    "forward_column_px": calibration.forward_column,
+                    "horizon_row_px": calibration.horizon_row,
+                    "horizontal_fov_deg": calibration.horizontal_fov_deg,
+                    "vertical_fov_deg": calibration.vertical_fov_deg,
+                },
+                "extrinsic": {
+                    "matrix": calibration.body_from_panorama.tolist(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_panorama_calibration(path)
+
+    assert loaded.width == 360
+    assert loaded.height == 180
+    assert np.allclose(
+        loaded.body_from_panorama,
+        calibration.body_from_panorama,
+    )
+
+
+def test_panorama_marker_wraps_across_horizontal_seam():
+    image = np.zeros((80, 120, 3), dtype=np.uint8)
+    candidates = [
+        {
+            "id": 4,
+            "panorama_pixel": [118, 55],
+            "panorama_x": 118.0 / 119.0,
+            "panorama_y": 55.0 / 79.0,
+        }
+    ]
+
+    annotated = annotate_panorama_candidates(
+        image,
+        candidates,
+    )
+
+    # The right-edge circle also draws its wrapped part at the left edge.
+    assert np.any(annotated[:, :8] != 0)

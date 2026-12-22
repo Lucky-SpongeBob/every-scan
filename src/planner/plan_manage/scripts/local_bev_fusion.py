@@ -36,6 +36,12 @@ _BEARING_BINS = 180
 _UNSET = object()
 
 
+def fused_direction_sector_count(max_region_width_deg):
+    """Return the fixed angular sectors used for fused direction candidates."""
+    width = max(1.0, float(max_region_width_deg))
+    return max(8, min(24, int(math.ceil(360.0 / width))))
+
+
 def _wrap_angle(angle):
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
@@ -122,6 +128,167 @@ def _estimate_ground_z(z):
     return float(values[int(np.argmax(counts))])
 
 
+def estimate_lidar_ground_plane(
+    points,
+    *,
+    fit_radius_m=3.0,
+    fit_tolerance_m=0.03,
+    min_below_body_m=0.18,
+    max_below_body_m=0.85,
+    max_tilt_deg=25.0,
+    iterations=128,
+    seed=17,
+):
+    """Fit a robust ground plane using Astra's shared Go2 parameters.
+
+    The returned normal/offset use ``normal dot point + offset = height``
+    in the robot-local frame.  The horizontal mode fallback keeps sparse
+    frames usable without relaxing the RANSAC inlier gate.
+    """
+    points = np.asarray(points, dtype=np.float64)
+    if (
+        points.ndim != 2
+        or points.shape[0] == 0
+        or points.shape[1] < 3
+    ):
+        return None
+    points = points[:, :3]
+    points = points[np.isfinite(points).all(axis=1)]
+    fallback_z = _estimate_ground_z(points[:, 2])
+    if fallback_z is None:
+        return None
+    fallback = {
+        "normal": [0.0, 0.0, 1.0],
+        "offset": float(-fallback_z),
+        "ground_z": float(fallback_z),
+        "inliers": 0,
+        "source": "height_mode",
+    }
+    radius = np.hypot(points[:, 0], points[:, 1])
+    candidates = points[
+        (radius <= float(fit_radius_m))
+        & (points[:, 2] >= -float(max_below_body_m) - 0.15)
+        & (points[:, 2] <= -float(min_below_body_m) + 0.10)
+    ]
+    if len(candidates) < 80:
+        return fallback
+    if len(candidates) > 4000:
+        indices = np.linspace(
+            0,
+            len(candidates) - 1,
+            4000,
+            dtype=np.int64,
+        )
+        samples = candidates[indices]
+    else:
+        samples = candidates
+
+    minimum_normal_z = math.cos(math.radians(float(max_tilt_deg)))
+    rng = np.random.default_rng(int(seed))
+    best_normal = None
+    best_offset = 0.0
+    best_count = 0
+    for _ in range(max(1, int(iterations))):
+        triple = samples[
+            rng.choice(len(samples), 3, replace=False)
+        ]
+        first, second, third = triple
+        normal = np.cross(second - first, third - first)
+        length = float(np.linalg.norm(normal))
+        if length < 1e-6:
+            continue
+        normal /= length
+        if normal[2] < 0.0:
+            normal = -normal
+        if normal[2] < minimum_normal_z:
+            continue
+        offset = -float(normal @ first)
+        if not (
+            float(min_below_body_m)
+            <= offset
+            <= float(max_below_body_m)
+        ):
+            continue
+        residual = np.abs(samples @ normal + offset)
+        count = int(
+            np.count_nonzero(
+                residual <= float(fit_tolerance_m)
+            )
+        )
+        if count > best_count:
+            best_count = count
+            best_normal = normal
+            best_offset = offset
+    if (
+        best_normal is None
+        or best_count < max(20, len(samples) // 8)
+    ):
+        return fallback
+
+    normal = best_normal
+    offset = best_offset
+    for _ in range(3):
+        inliers = candidates[
+            np.abs(candidates @ normal + offset)
+            <= float(fit_tolerance_m) * 1.25
+        ]
+        if len(inliers) < 30:
+            return fallback
+        center = inliers.mean(axis=0)
+        _, _, vectors = np.linalg.svd(
+            inliers - center,
+            full_matrices=False,
+        )
+        refined = vectors[-1]
+        if refined[2] < 0.0:
+            refined = -refined
+        norm = float(np.linalg.norm(refined))
+        if norm < 1e-6 or refined[2] < minimum_normal_z:
+            return fallback
+        normal = refined / norm
+        offset = -float(normal @ center)
+    if abs(float(normal[2])) < 1e-6:
+        return fallback
+    return {
+        "normal": [float(value) for value in normal],
+        "offset": float(offset),
+        "ground_z": float(-offset / normal[2]),
+        "inliers": int(
+            np.count_nonzero(
+                np.abs(candidates @ normal + offset)
+                <= float(fit_tolerance_m) * 1.25
+            )
+        ),
+        "source": "ransac_plane",
+    }
+
+
+def ground_height_at(
+    ground_plane,
+    forward_m,
+    left_m,
+):
+    """Evaluate the fitted local ground plane at a candidate position."""
+    if not isinstance(ground_plane, dict):
+        return None
+    try:
+        normal = np.asarray(
+            ground_plane["normal"],
+            dtype=np.float64,
+        ).reshape(3)
+        offset = float(ground_plane["offset"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if abs(float(normal[2])) < 1e-6:
+        return None
+    value = -(
+        normal[0] * float(forward_m)
+        + normal[1] * float(left_m)
+        + offset
+    ) / normal[2]
+    return float(value) if math.isfinite(value) else None
+
+
 def _dilate(mask, kernel_size):
     return cv2.dilate(
         mask.astype(np.uint8),
@@ -171,58 +338,75 @@ def rasterize_lidar_evidence(
     points_local,
     size,
     range_m,
+    *,
+    obstacle_min_height_m=0.12,
+    obstacle_max_height_m=1.20,
+    observed_min_height_m=-0.10,
+    observed_max_height_m=1.20,
+    self_filter_radius_m=0.28,
+    ground_fit_radius_m=3.0,
+    ground_fit_tolerance_m=0.03,
+    ground_min_below_body_m=0.18,
+    ground_max_below_body_m=0.85,
+    ground_max_tilt_deg=25.0,
 ):
-    """Project current robot-local LiDAR ground/obstacle returns to BEV."""
+    """Project current robot-local LiDAR returns using Astra's Go2 settings."""
     empty = np.zeros((size, size), dtype=bool)
+    empty_plane = None
+
+    def unavailable():
+        return {
+            "available": False,
+            "ground": empty,
+            "obstacle": empty,
+            "obstacle_cluster": empty,
+            "obstacle_hazard": empty,
+            "observed": empty,
+            "ground_plane": empty_plane,
+            "ground_z": None,
+        }
+
     points = np.asarray(points_local, dtype=np.float64)
     if (
         points.ndim != 2
         or points.shape[0] < 20
         or points.shape[1] < 3
     ):
-        return {
-            "available": False,
-            "ground": empty,
-            "obstacle": empty,
-            "obstacle_cluster": empty,
-            "obstacle_hazard": empty,
-            "ground_z": None,
-        }
+        return unavailable()
     finite = np.isfinite(points[:, :3]).all(axis=1)
     points = points[finite, :3]
     if points.shape[0] < 20:
-        return {
-            "available": False,
-            "ground": empty,
-            "obstacle": empty,
-            "obstacle_cluster": empty,
-            "obstacle_hazard": empty,
-            "ground_z": None,
-        }
+        return unavailable()
     forward = points[:, 0]
     left = points[:, 1]
     half = float(range_m) / 2.0
     inside = (np.abs(forward) <= half) & (np.abs(left) <= half)
     if np.count_nonzero(inside) < 20:
-        return {
-            "available": False,
-            "ground": empty,
-            "obstacle": empty,
-            "obstacle_cluster": empty,
-            "obstacle_hazard": empty,
-            "ground_z": None,
-        }
+        return unavailable()
     points = points[inside]
-    ground_z = _estimate_ground_z(points[:, 2])
-    if ground_z is None:
-        return {
-            "available": False,
-            "ground": empty,
-            "obstacle": empty,
-            "obstacle_cluster": empty,
-            "obstacle_hazard": empty,
-            "ground_z": None,
-        }
+    ground_plane = estimate_lidar_ground_plane(
+        points,
+        fit_radius_m=ground_fit_radius_m,
+        fit_tolerance_m=ground_fit_tolerance_m,
+        min_below_body_m=ground_min_below_body_m,
+        max_below_body_m=ground_max_below_body_m,
+        max_tilt_deg=ground_max_tilt_deg,
+    )
+    if ground_plane is None:
+        return unavailable()
+    ground_z = float(ground_plane["ground_z"])
+    normal = np.asarray(
+        ground_plane["normal"],
+        dtype=np.float64,
+    )
+    height = points @ normal + float(ground_plane["offset"])
+    radius = np.hypot(points[:, 0], points[:, 1])
+    self_clear = radius >= max(0.0, float(self_filter_radius_m))
+    observed = (
+        self_clear
+        & (height >= float(observed_min_height_m))
+        & (height <= float(observed_max_height_m))
+    )
     pixels_per_m = float(size) / float(range_m)
     center = size // 2
     u = np.rint(center - points[:, 1] * pixels_per_m).astype(np.int32)
@@ -230,13 +414,22 @@ def rasterize_lidar_evidence(
     valid = (u >= 0) & (u < size) & (v >= 0) & (v < size)
     ground_point_counts = np.zeros((size, size), dtype=np.int32)
     obstacle_point_counts = np.zeros((size, size), dtype=np.int32)
-    ground_points = np.abs(points[:, 2] - ground_z) <= 0.16
+    ground_tolerance = max(
+        0.05,
+        float(ground_fit_tolerance_m) * 1.25,
+    )
+    ground_points = (
+        self_clear
+        & (np.abs(height) <= ground_tolerance)
+    )
     obstacle_points = (
-        (points[:, 2] > ground_z + 0.20)
-        & (points[:, 2] < ground_z + 2.10)
+        self_clear
+        & (height >= float(obstacle_min_height_m))
+        & (height <= float(obstacle_max_height_m))
     )
     ground_valid = valid & ground_points
     obstacle_valid = valid & obstacle_points
+    observed_valid = valid & observed
     if np.any(ground_valid):
         np.add.at(
             ground_point_counts,
@@ -265,6 +458,60 @@ def rasterize_lidar_evidence(
         obstacle_point_counts > 0,
         kernel,
     )
+    # Astra marks rays from the robot to every visible return.  Here it is a
+    # soft confidence mask only: sparse one-frame rays never widen the stable
+    # road/obstacle boundary or override panorama evidence.
+    observed_grid = np.zeros((size, size), dtype=np.uint8)
+    observed_grid[center, center] = 1
+    if np.any(observed_valid):
+        observed_indices = np.flatnonzero(observed_valid)
+        observed_angles = (
+            np.arctan2(
+                points[observed_indices, 1],
+                points[observed_indices, 0],
+            )
+            % (2.0 * math.pi)
+        )
+        observed_bins = (
+            np.floor(
+                observed_angles
+                / (2.0 * math.pi)
+                * 360.0
+            ).astype(np.int32)
+            % 360
+        )
+        farthest = {}
+        for local_index, bearing_bin in enumerate(
+            observed_bins.tolist()
+        ):
+            point_index = int(observed_indices[local_index])
+            distance = float(radius[point_index])
+            previous = farthest.get(bearing_bin)
+            if previous is None or distance > previous[0]:
+                farthest[bearing_bin] = (
+                    distance,
+                    int(v[point_index]),
+                    int(u[point_index]),
+                )
+        observed_endpoints = np.asarray(
+            [
+                (row, col)
+                for _, row, col in farthest.values()
+            ],
+            dtype=np.int32,
+        )
+    else:
+        observed_endpoints = np.empty((0, 2), dtype=np.int32)
+    for row, col in observed_endpoints:
+        cv2.line(
+            observed_grid,
+            (center, center),
+            (int(col), int(row)),
+            1,
+            1,
+            cv2.LINE_8,
+        )
+    observed_mask = observed_grid.astype(bool)
     # A moving, sparse scan should not turn every isolated return into a
     # large flashing obstacle.  Require at least a second neighboring return
     # for the stable obstacle core used by the display and local-BEV fusion.
@@ -289,6 +536,8 @@ def rasterize_lidar_evidence(
         "obstacle": obstacle_core,
         "obstacle_cluster": obstacle_cluster,
         "obstacle_hazard": obstacle_hazard,
+        "observed": observed_mask,
+        "ground_plane": ground_plane,
         "ground_z": ground_z,
     }
 
@@ -564,6 +813,201 @@ def _polar_reach(
     return bearings, radii, reach
 
 
+def _kmeans_pp(
+    points,
+    count,
+    *,
+    seed=42,
+    iterations=64,
+):
+    """Deterministic K-means++ used for Astra-style navigable centers."""
+    values = np.asarray(points, dtype=np.float64)
+    if values.ndim != 2 or values.shape[0] == 0 or count <= 0:
+        return (
+            np.empty((0, 2), dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+        )
+    cluster_count = min(int(count), len(values))
+    rng = np.random.default_rng(int(seed))
+    centers = np.empty((cluster_count, 2), dtype=np.float64)
+    centers[0] = values[int(rng.integers(0, len(values)))]
+    closest = np.sum((values - centers[0]) ** 2, axis=1)
+    for index in range(1, cluster_count):
+        total = float(closest.sum())
+        if total <= 1e-12:
+            centers[index] = values[
+                int(rng.integers(0, len(values)))
+            ]
+        else:
+            centers[index] = values[
+                int(rng.choice(len(values), p=closest / total))
+            ]
+        distance = np.sum((values - centers[index]) ** 2, axis=1)
+        closest = np.minimum(closest, distance)
+
+    labels = np.zeros(len(values), dtype=np.int64)
+    for _ in range(max(1, int(iterations))):
+        distance = (
+            np.sum(values * values, axis=1)[:, None]
+            + np.sum(centers * centers, axis=1)[None, :]
+            - 2.0 * values @ centers.T
+        )
+        next_labels = np.argmin(distance, axis=1)
+        totals = np.zeros((cluster_count, 2), dtype=np.float64)
+        np.add.at(totals, next_labels, values)
+        counts = np.bincount(
+            next_labels,
+            minlength=cluster_count,
+        )
+        next_centers = centers.copy()
+        populated = counts > 0
+        next_centers[populated] = (
+            totals[populated] / counts[populated, None]
+        )
+        if not populated.all():
+            farthest = values[
+                int(np.argmax(np.min(distance, axis=1)))
+            ]
+            next_centers[~populated] = farthest
+        movement = float(
+            np.max(np.linalg.norm(next_centers - centers, axis=1))
+        )
+        centers = next_centers
+        converged = (
+            np.array_equal(labels, next_labels)
+            and movement < 1e-4
+        )
+        labels = next_labels
+        if converged:
+            break
+    return centers, labels, np.bincount(
+        labels,
+        minlength=cluster_count,
+    )
+
+
+def _navigable_cluster_centers(
+    component,
+    clearance_m,
+    free_score,
+    *,
+    size,
+    range_m,
+    min_range_m,
+    max_range_m,
+    required_clearance_m,
+    cluster_count=10,
+    cluster_iterations=64,
+    cluster_seed=42,
+    min_spacing_m=0.60,
+    max_sample_points=4000,
+):
+    """Build Astra-style K-means++ centers inside the current safe road."""
+    if int(cluster_count) <= 0:
+        return []
+    if (
+        component.shape[:2] != (size, size)
+        or clearance_m.shape[:2] != (size, size)
+        or free_score.shape[:2] != (size, size)
+    ):
+        return []
+    ys, xs = np.nonzero(component)
+    if ys.size == 0:
+        return []
+    center = size // 2
+    pixels_per_m = float(size) / float(range_m)
+    forward = (float(center) - ys.astype(np.float64)) / pixels_per_m
+    left = (float(center) - xs.astype(np.float64)) / pixels_per_m
+    radius = np.hypot(forward, left)
+    valid = (
+        (radius >= float(min_range_m))
+        & (radius <= float(max_range_m))
+        & (
+            clearance_m[ys, xs].astype(np.float64)
+            >= float(required_clearance_m)
+        )
+    )
+    indices = np.flatnonzero(valid)
+    if indices.size == 0:
+        return []
+    if indices.size > max(1, int(max_sample_points)):
+        sample_positions = np.linspace(
+            0,
+            indices.size - 1,
+            int(max_sample_points),
+            dtype=np.int64,
+        )
+        sampled = indices[sample_positions]
+    else:
+        sampled = indices
+    values = np.column_stack((forward[sampled], left[sampled]))
+    centers, labels, counts = _kmeans_pp(
+        values,
+        int(cluster_count),
+        seed=cluster_seed,
+        iterations=cluster_iterations,
+    )
+    if len(centers) == 0:
+        return []
+
+    proposals = []
+    for cluster_index, cluster_center in enumerate(centers):
+        members = np.flatnonzero(labels == cluster_index)
+        if members.size == 0:
+            continue
+        member_points = values[members]
+        nearest_member = int(
+            np.argmin(
+                np.sum(
+                    (member_points - cluster_center[None, :]) ** 2,
+                    axis=1,
+                )
+            )
+        )
+        sample_index = int(sampled[members[nearest_member]])
+        x = int(xs[sample_index])
+        y = int(ys[sample_index])
+        f = float(forward[sample_index])
+        l = float(left[sample_index])
+        r = float(radius[sample_index])
+        proposals.append(
+            {
+                "x": x,
+                "y": y,
+                "forward_m": f,
+                "left_m": l,
+                "radius_m": r,
+                "bearing_deg": math.degrees(math.atan2(l, f)),
+                "clearance_m": float(clearance_m[y, x]),
+                "fusion_confidence": float(
+                    np.clip(free_score[y, x], 0.0, 1.0)
+                ),
+                "cluster_count": int(counts[cluster_index]),
+            }
+        )
+    proposals.sort(
+        key=lambda item: (
+            -int(item["cluster_count"]),
+            -float(item["clearance_m"]),
+            float(item["radius_m"]),
+        )
+    )
+    selected = []
+    for item in proposals:
+        if any(
+            math.hypot(
+                item["forward_m"] - existing["forward_m"],
+                item["left_m"] - existing["left_m"],
+            )
+            < float(min_spacing_m)
+            for existing in selected
+        ):
+            continue
+        selected.append(item)
+    return selected
+
+
 def build_local_bev_candidates(
     component,
     clearance_m,
@@ -582,6 +1026,10 @@ def build_local_bev_candidates(
     required_clearance_m,
     previous_candidates=None,
     retained_clearance_m=None,
+    cluster_count=10,
+    cluster_iterations=64,
+    cluster_seed=42,
+    cluster_bonus=0.50,
 ):
     """Sample one sparse representative per surrounding reachable sector.
 
@@ -592,13 +1040,7 @@ def build_local_bev_candidates(
     corners and in cluttered rooms even though the local BEV component is
     connected.
     """
-    sector_count = max(
-        12,
-        min(
-            24,
-            int(math.ceil(360.0 / max_region_width_deg)),
-        ),
-    )
+    sector_count = fused_direction_sector_count(max_region_width_deg)
     sector_width_deg = 360.0 / float(sector_count)
     # Keep local waypoints comfortably inside SCAN's 5 m planning horizon and
     # close enough that one replan does not make the dog commit to a long
@@ -606,6 +1048,20 @@ def build_local_bev_candidates(
     desired_radius = min(max_range_m, 2.8)
     pixels_per_m = float(size) / float(range_m)
     center = size // 2
+    cluster_centers = _navigable_cluster_centers(
+        component,
+        clearance_m,
+        free_score,
+        size=size,
+        range_m=range_m,
+        min_range_m=min_range_m,
+        max_range_m=max_range_m,
+        required_clearance_m=required_clearance_m,
+        cluster_count=cluster_count,
+        cluster_iterations=cluster_iterations,
+        cluster_seed=cluster_seed,
+        min_spacing_m=min_spacing_m,
+    )
     ys, xs = np.nonzero(component)
     if ys.size == 0:
         return []
@@ -743,6 +1199,54 @@ def build_local_bev_candidates(
         - 0.006 * sector_offsets
         + continuity_scores
     )
+    # Astra's K-means++ centers capture where the navigable road is densest.
+    # Use their radial preference only; bearing coverage stays owned by the
+    # fixed sectors so a cluster cannot pull a representative onto a sector
+    # boundary and create a large angular gap.
+    cluster_radii_by_sector = {}
+    for cluster in cluster_centers:
+        bearing = math.radians(float(cluster["bearing_deg"]))
+        sector = int(
+            math.floor(
+                (bearing + math.pi)
+                / (2.0 * math.pi)
+                * float(sector_count)
+            )
+        ) % sector_count
+        cluster_radii_by_sector.setdefault(sector, []).append(
+            (
+                float(cluster["radius_m"]),
+                max(1, int(cluster.get("cluster_count", 1))),
+            )
+        )
+    for sector, cluster_radii in cluster_radii_by_sector.items():
+        total_weight = float(
+            sum(weight for _, weight in cluster_radii)
+        )
+        if total_weight <= 0.0:
+            continue
+        preferred_radius = sum(
+            radius * weight for radius, weight in cluster_radii
+        ) / total_weight
+        sector_mask = sectors == sector
+        if not np.any(sector_mask):
+            continue
+        # Quantize the radial band to 10 cm so pixel-discretization at the
+        # same range cannot bias a candidate sideways and widen the angular
+        # gap between fixed sectors.
+        preferred_band = round(preferred_radius / 0.10) * 0.10
+        quantized_radii = (
+            np.round(radii[sector_mask] / 0.10) * 0.10
+        )
+        scores[sector_mask] += (
+            float(cluster_bonus)
+            * np.clip(
+                1.0
+                - np.abs(quantized_radii - preferred_band),
+                0.0,
+                1.0,
+            )
+        )
 
     # Keep several spatially separated points from each reachable sector.
     # A single best point per sector is often too close to the best point in
@@ -816,9 +1320,9 @@ def build_local_bev_candidates(
             bearing = float(bearings[index])
             proposals.append(
                 {
-                    # Stable IDs follow the fixed 12-way sector, so adding
-                    # or dropping another direction never renumbers this
-                    # point.
+                    # Stable IDs follow the fixed direction sector, so
+                    # adding or dropping another direction never renumbers
+                    # this point.
                     "id": sector + 1,
                     "forward_m": round(
                         float(forward_values[index]),
@@ -922,6 +1426,31 @@ def build_local_bev_candidates(
             y,
             source_masks["panorama_visual"],
         )
+        if cluster_centers:
+            nearest_cluster = min(
+                cluster_centers,
+                key=lambda cluster: math.hypot(
+                    float(item["forward_m"])
+                    - float(cluster["forward_m"]),
+                    float(item["left_m"])
+                    - float(cluster["left_m"]),
+                ),
+            )
+            item["astra_kmeans_guided"] = True
+            item["astra_cluster_center_distance_m"] = round(
+                math.hypot(
+                    float(item["forward_m"])
+                    - float(nearest_cluster["forward_m"]),
+                    float(item["left_m"])
+                    - float(nearest_cluster["left_m"]),
+                ),
+                3,
+            )
+            item["astra_cluster_points"] = int(
+                nearest_cluster["cluster_count"]
+            )
+        else:
+            item["astra_kmeans_guided"] = False
         selected_candidates.append(item)
         selected_sectors.add(sector)
         if len(selected_candidates) >= max_candidates:
@@ -939,47 +1468,144 @@ def aggregate_candidates_by_branch(
     size,
     range_m,
     robot_separation_radius_m=0.80,
+    branch_probe_outer_radius_m=1.10,
+    open_branch_min_span_deg=120.0,
+    branch_assignment_max_angle_deg=10.0,
+    duplicate_bearing_deg=12.0,
+    max_candidates=12,
+    return_details=False,
 ):
-    """Keep one candidate per physically separate branch near the robot.
+    """Cluster sector proposals by the actual opening beside the robot.
 
-    Removing a robot-sized disk from the reachable component splits narrow
-    forks into their actual outgoing branches.  The angular sector sampler
-    can otherwise put two nearby representatives on the same broad branch.
-    In an open room the annulus remains connected, so all direction
-    candidates are preserved.
+    Fixed sectors remain the proposal source.  A narrow annulus around the
+    robot identifies the openings that are physically available before paths
+    reconnect farther away.  A narrow opening gets one representative even if
+    several sectors sampled it; a wide/open opening keeps each sector because
+    it represents several true directions rather than one branch.
     """
     items = [dict(item) for item in (candidates or [])]
+
+    def result_payload(selected, same_pairs=()):
+        selected = sorted(
+            selected,
+            key=lambda item: float(item.get("bearing_deg", 0.0)),
+        )
+        if not return_details:
+            return selected
+        selected_ids = [
+            int(item["id"])
+            for item in selected
+            if "id" in item
+        ]
+        return selected, {
+            "selected_ids": selected_ids,
+            "same_branch_pairs": [
+                [int(first), int(second)]
+                for first, second in same_pairs
+            ],
+        }
+
     if len(items) < 2 or component is None:
-        return items
+        return result_payload(items)
     try:
         size = int(size)
         range_m = float(range_m)
         separation = max(0.1, float(robot_separation_radius_m))
+        outer_radius = max(
+            separation + 0.1,
+            float(branch_probe_outer_radius_m),
+        )
+        open_span = min(
+            359.0,
+            max(30.0, float(open_branch_min_span_deg)),
+        )
+        assignment_angle = min(
+            45.0,
+            max(
+                1.0,
+                float(branch_assignment_max_angle_deg),
+            ),
+        )
+        duplicate_bearing = min(
+            45.0,
+            max(1.0, float(duplicate_bearing_deg)),
+        )
+        max_candidates = max(1, int(max_candidates))
     except (TypeError, ValueError):
-        return items
+        return result_payload(items)
     if (
         component.shape[:2] != (size, size)
         or range_m <= 1e-6
         or not math.isfinite(separation)
+        or not math.isfinite(outer_radius)
+        or not math.isfinite(open_span)
+        or not math.isfinite(assignment_angle)
+        or not math.isfinite(duplicate_bearing)
     ):
-        return items
+        return result_payload(items)
 
     center = size // 2
     pixels_per_m = float(size) / range_m
-    branch_mask = component.astype(np.uint8)
-    cv2.circle(
-        branch_mask,
-        (center, center),
-        max(1, int(round(separation * pixels_per_m))),
-        0,
-        -1,
+    yy, xx = np.indices((size, size), dtype=np.float32)
+    radius_m = np.hypot(
+        xx - float(center),
+        yy - float(center),
+    ) / pixels_per_m
+    annulus_mask = (
+        component.astype(bool)
+        & (radius_m >= separation)
+        & (radius_m <= outer_radius)
     )
-    count, labels, _, _ = cv2.connectedComponentsWithStats(
-        branch_mask,
-        8,
+    ring_mask = cv2.morphologyEx(
+        annulus_mask.astype(np.uint8),
+        cv2.MORPH_CLOSE,
+        np.ones((5, 5), dtype=np.uint8),
+    ).astype(bool) & annulus_mask
+    component_count, labels, stats, _ = (
+        cv2.connectedComponentsWithStats(
+            ring_mask.astype(np.uint8),
+            8,
+        )
     )
-    if count <= 2:
-        return items
+    branches = []
+    for label in range(1, component_count):
+        if int(stats[label, cv2.CC_STAT_AREA]) < 6:
+            continue
+        branch_y, branch_x = np.nonzero(labels == label)
+        angles = (
+            np.degrees(
+                np.arctan2(
+                    (float(center) - branch_x) / pixels_per_m,
+                    (float(center) - branch_y) / pixels_per_m,
+                )
+            )
+            % 360.0
+        )
+        angle_bins = np.zeros(360, dtype=bool)
+        angle_bins[
+            angles.astype(np.int32) % 360
+        ] = True
+        repeated_bins = np.concatenate(
+            (angle_bins, angle_bins)
+        )
+        largest_gap = 0
+        current_gap = 0
+        for occupied in repeated_bins:
+            if occupied:
+                current_gap = 0
+            else:
+                current_gap += 1
+                largest_gap = max(largest_gap, current_gap)
+        span_deg = 360.0 - min(largest_gap, 359)
+        branches.append(
+            {
+                "id": label,
+                "angle_bins": angle_bins,
+                "span_deg": span_deg,
+            }
+        )
+    if not branches:
+        return result_payload(items)
 
     source_priority = {
         "fused_local_bev": 0,
@@ -987,21 +1613,6 @@ def aggregate_candidates_by_branch(
         "panorama_ground_fallback": 2,
     }
     desired_radius = min(float(range_m) / 2.0, 2.8)
-    grouped = {}
-    for item in items:
-        try:
-            u, v = (int(value) for value in item["fused_bev_pixel"])
-            sector = int(item["sampling_sector"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not (0 <= u < size and 0 <= v < size):
-            continue
-        label = int(labels[v, u])
-        key = ("branch", label) if label > 0 else ("sector", sector)
-        grouped.setdefault(key, []).append(item)
-
-    if len(grouped) <= 1:
-        return items
 
     def branch_score(item):
         try:
@@ -1021,6 +1632,9 @@ def aggregate_candidates_by_branch(
             radius = desired_radius
             sector = 0
         return (
+            0
+            if item.get("position_locked")
+            else (1 if item.get("stabilized") else 2),
             source_priority.get(
                 str(item.get("candidate_source", "")),
                 3,
@@ -1030,14 +1644,323 @@ def aggregate_candidates_by_branch(
             sector,
         )
 
+    def nearest_branch(bearing_deg):
+        nearest = None
+        nearest_distance = math.inf
+        for branch in branches:
+            occupied = np.flatnonzero(branch["angle_bins"])
+            if occupied.size == 0:
+                continue
+            angular_distance = float(
+                np.min(
+                    np.abs(
+                        (occupied - float(bearing_deg) + 180.0)
+                        % 360.0
+                        - 180.0
+                    )
+                )
+            )
+            if angular_distance < nearest_distance:
+                nearest = branch
+                nearest_distance = angular_distance
+        if nearest_distance <= assignment_angle:
+            return nearest
+        return None
+
+    grouped = {}
+    unassigned = []
+    for item in items:
+        try:
+            u, v = (
+                int(value)
+                for value in item["fused_bev_pixel"]
+            )
+            sector = int(item["sampling_sector"])
+            bearing = float(item["bearing_deg"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 <= u < size and 0 <= v < size):
+            continue
+        label = int(labels[v, u])
+        branch = (
+            next(
+                (
+                    value
+                    for value in branches
+                    if value["id"] == label
+                ),
+                None,
+            )
+            if label > 0
+            else None
+        )
+        if branch is None:
+            branch = nearest_branch(bearing)
+        if branch is None:
+            unassigned.append(item)
+            continue
+        if branch["span_deg"] >= open_span:
+            key = ("open", branch["id"], sector)
+        else:
+            key = ("branch", branch["id"])
+        grouped.setdefault(key, []).append(item)
+
     selected = [
         min(branch_items, key=branch_score)
         for branch_items in grouped.values()
     ]
-    return sorted(
-        selected,
-        key=lambda item: float(item.get("bearing_deg", 0.0)),
-    )
+    selected.extend(unassigned)
+    direction_clusters = []
+    for item in sorted(selected, key=branch_score):
+        try:
+            bearing = float(item["bearing_deg"])
+        except (KeyError, TypeError, ValueError):
+            direction_clusters.append([item])
+            continue
+        selected_cluster = None
+        for cluster in direction_clusters:
+            if all(
+                abs(
+                    (
+                        bearing
+                        - float(member["bearing_deg"])
+                        + 180.0
+                    )
+                    % 360.0
+                    - 180.0
+                )
+                <= duplicate_bearing
+                for member in cluster
+            ):
+                selected_cluster = cluster
+                break
+        if selected_cluster is None:
+            direction_clusters.append([item])
+        else:
+            selected_cluster.append(item)
+    selected = [
+        min(cluster, key=branch_score)
+        for cluster in direction_clusters
+    ]
+    if len(selected) > max_candidates:
+        selected = sorted(
+            selected,
+            key=branch_score,
+        )[:max_candidates]
+    same_pairs = []
+    for key, branch_items in grouped.items():
+        if key[0] != "branch":
+            continue
+        candidate_ids = sorted(
+            int(item["id"])
+            for item in branch_items
+            if "id" in item
+        )
+        for first_index, first in enumerate(candidate_ids):
+            for second in candidate_ids[first_index + 1:]:
+                same_pairs.append((first, second))
+    for cluster in direction_clusters:
+        candidate_ids = sorted(
+            int(item["id"])
+            for item in cluster
+            if "id" in item
+        )
+        for first_index, first in enumerate(candidate_ids):
+            for second in candidate_ids[first_index + 1:]:
+                same_pairs.append((first, second))
+    same_pairs = sorted(set(same_pairs))
+    return result_payload(selected, same_pairs)
+
+
+class FusedBranchStabilizer:
+    """Add frame hysteresis to real-branch duplicate suppression."""
+
+    def __init__(
+        self,
+        confirm_frames=1,
+        release_frames=4,
+        retention_frames=8,
+    ):
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.release_frames = max(1, int(release_frames))
+        self.retention_frames = max(
+            self.release_frames,
+            int(retention_frames),
+        )
+        self._pairs = {}
+        self._visible_ids = set()
+
+    def reset(self):
+        self._pairs = {}
+        self._visible_ids = set()
+
+    @staticmethod
+    def _pair_key(first, second):
+        return (
+            (int(first), int(second))
+            if int(first) < int(second)
+            else (int(second), int(first))
+        )
+
+    def update(
+        self,
+        candidates,
+        stateless_selected,
+        same_branch_pairs,
+        *,
+        max_candidates=12,
+    ):
+        items = [dict(item) for item in (candidates or [])]
+        by_id = {
+            int(item["id"]): item
+            for item in items
+            if "id" in item
+        }
+        active_ids = sorted(by_id)
+        stateless_rank = {
+            int(item["id"]): index
+            for index, item in enumerate(stateless_selected or [])
+            if "id" in item
+        }
+        current_same = {
+            self._pair_key(first, second)
+            for first, second in same_branch_pairs or []
+            if int(first) in by_id and int(second) in by_id
+        }
+
+        next_pairs = {}
+        for index, first in enumerate(active_ids):
+            for second in active_ids[index + 1:]:
+                key = self._pair_key(first, second)
+                previous = self._pairs.get(key)
+                if previous is None:
+                    previous = {
+                        "same": bool(key in current_same),
+                        "same_frames": 0,
+                        "different_frames": 0,
+                    }
+                current_is_same = key in current_same
+                if current_is_same:
+                    same_frames = min(
+                        self.confirm_frames,
+                        int(previous["same_frames"]) + 1,
+                    )
+                    different_frames = 0
+                else:
+                    same_frames = 0
+                    different_frames = min(
+                        self.release_frames,
+                        int(previous["different_frames"]) + 1,
+                    )
+                is_same = bool(previous["same"])
+                if not is_same and same_frames >= self.confirm_frames:
+                    is_same = True
+                elif (
+                    is_same
+                    and different_frames >= self.release_frames
+                ):
+                    is_same = False
+                next_pairs[key] = {
+                    "same": is_same,
+                    "same_frames": same_frames,
+                    "different_frames": different_frames,
+                    "missing_frames": 0,
+                }
+        for key, previous in self._pairs.items():
+            if key in next_pairs:
+                continue
+            missing_frames = int(
+                previous.get("missing_frames", 0)
+            ) + 1
+            if missing_frames < self.retention_frames:
+                retained = dict(previous)
+                retained["missing_frames"] = missing_frames
+                next_pairs[key] = retained
+        self._pairs = next_pairs
+
+        parent = {candidate_id: candidate_id for candidate_id in active_ids}
+
+        def find(value):
+            while parent[value] != value:
+                parent[value] = parent[parent[value]]
+                value = parent[value]
+            return value
+
+        def union(first, second):
+            first_root = find(first)
+            second_root = find(second)
+            if first_root != second_root:
+                parent[second_root] = first_root
+
+        active_same_pairs = []
+        for index, first in enumerate(active_ids):
+            for second in active_ids[index + 1:]:
+                key = self._pair_key(first, second)
+                state = self._pairs.get(key)
+                if state is not None and state["same"]:
+                    union(first, second)
+                    active_same_pairs.append([first, second])
+
+        groups = {}
+        for candidate_id in active_ids:
+            groups.setdefault(find(candidate_id), []).append(candidate_id)
+
+        selected_ids = []
+        for group_ids in groups.values():
+            previous_visible = [
+                candidate_id
+                for candidate_id in group_ids
+                if candidate_id in self._visible_ids
+            ]
+            preferred = (
+                previous_visible
+                if previous_visible
+                else [
+                    candidate_id
+                    for candidate_id in group_ids
+                    if candidate_id in stateless_rank
+                ]
+            )
+            choices = preferred or group_ids
+            chosen = min(
+                choices,
+                key=lambda candidate_id: (
+                    stateless_rank.get(candidate_id, 10**6),
+                    int(
+                        by_id[candidate_id].get(
+                            "sampling_sector",
+                            candidate_id,
+                        )
+                    ),
+                    candidate_id,
+                ),
+            )
+            selected_ids.append(chosen)
+
+        if selected_ids:
+            previous_order = [
+                candidate_id
+                for candidate_id in stateless_rank
+                if candidate_id in selected_ids
+            ]
+            remaining = sorted(
+                candidate_id
+                for candidate_id in selected_ids
+                if candidate_id not in set(previous_order)
+            )
+            ordered_ids = previous_order + remaining
+            selected_ids = ordered_ids[: max(1, int(max_candidates))]
+        selected = [by_id[candidate_id] for candidate_id in selected_ids]
+        self._visible_ids = set(selected_ids)
+        return selected, {
+            "confirm_frames": self.confirm_frames,
+            "release_frames": self.release_frames,
+            "active_same_branch_pairs": active_same_pairs,
+            "selected_ids": selected_ids,
+            "removed_ids": sorted(
+                set(active_ids) - set(selected_ids)
+            ),
+        }
 
 
 class FusedCandidateStabilizer:
@@ -1056,6 +1979,8 @@ class FusedCandidateStabilizer:
     * while stationary, a supported point keeps its established pixel and
       position instead of following a one-pixel score fluctuation;
     * a new or replacement point must be observed on consecutive frames.
+    * an optional global count limit fills only free slots, so an additional
+      proposal cannot evict an already confirmed direction.
 
     A point is never moved into a stable obstacle.  Every established point
     must keep current support, allowing only the bounded road-segmentation
@@ -1065,17 +1990,18 @@ class FusedCandidateStabilizer:
     def __init__(
         self,
         hold_seconds=3.0,
-        min_range_m=1.2,
-        max_range_m=4.5,
+        min_range_m=0.35,
+        max_range_m=2.95,
         obstacle_margin_px=2,
         min_spacing_m=0.0,
-        retained_clearance_m=0.20,
-        support_grace_seconds=1.2,
-        obstruction_confirm_frames=3,
-        obstruction_confirm_seconds=0.9,
-        new_candidate_confirm_frames=2,
-        new_candidate_support_window_frames=8,
-        new_candidate_min_support_ratio=0.6,
+        retained_clearance_m=0.18,
+        support_grace_seconds=3.0,
+        obstruction_confirm_frames=5,
+        obstruction_confirm_seconds=2.8,
+        new_candidate_confirm_frames=4,
+        new_candidate_support_window_frames=4,
+        new_candidate_min_support_ratio=1.0,
+        max_candidates=None,
     ):
         self.hold_seconds = max(0.0, float(hold_seconds))
         self.min_range_m = float(min_range_m)
@@ -1107,6 +2033,11 @@ class FusedCandidateStabilizer:
             1.0,
             max(0.0, float(new_candidate_min_support_ratio)),
         )
+        self.max_candidates = (
+            None
+            if max_candidates is None
+            else max(1, int(max_candidates))
+        )
         self._cached = {}
         self._pending = {}
 
@@ -1114,14 +2045,50 @@ class FusedCandidateStabilizer:
         self._cached = {}
         self._pending = {}
 
-    def discard(self, candidates):
-        """Forget candidates rejected by the final global-BEV safety gate."""
-        for candidate in candidates or []:
-            sector = self._sector(candidate)
-            if sector is None:
+    def hold(self, result, now_s, hold_seconds=None):
+        """Keep established points through a short current-source outage."""
+        now_s = float(now_s)
+        hold = (
+            self.hold_seconds
+            if hold_seconds is None
+            else max(0.0, float(hold_seconds))
+        )
+        self._pending = {}
+        if hold <= 0.0:
+            self._cached = {}
+            return []
+        retained = []
+        next_cached = {}
+        for sector, cached in self._cached.items():
+            last_supported = float(
+                cached.get("last_supported", now_s)
+            )
+            age = max(0.0, now_s - last_supported)
+            if age > min(hold, self.support_grace_seconds):
                 continue
-            self._cached.pop(sector, None)
-            self._pending.pop(sector, None)
+            candidate = self._annotate_stability(
+                cached["candidate"],
+                stabilized=True,
+                position_locked=False,
+                hold_age_s=age,
+                support_grace=True,
+                reason="fusion_source_hold",
+            )
+            record = dict(cached)
+            record["candidate"] = candidate
+            retained.append(candidate)
+            next_cached[sector] = record
+        self._cached = next_cached
+        if isinstance(result, dict):
+            result["candidate_stability"] = {
+                "source_available": False,
+                "held_count": len(retained),
+                "reason": "waiting_for_current_fusion_sources",
+            }
+        return sorted(
+            retained,
+            key=lambda item: float(item["bearing_deg"]),
+        )
 
     def _candidate_state(self, result, candidate):
         """Return (hard_allowed, current_support, reason)."""
@@ -1164,6 +2131,42 @@ class FusedCandidateStabilizer:
         radius = math.hypot(forward, left)
         if not self.min_range_m <= radius <= self.max_range_m:
             return False, False, "outside_range"
+
+        # A Semantic-Geometric global fallback has already passed the global
+        # reachable-candidate and world-obstacle validation.  It is retained
+        # when the current local map has no obstacle at that location, even
+        # if the sparser local connected component does not cover it in this
+        # particular scan.  Requiring a local distance-transform component
+        # here caused globally valid fork directions to flash while the local
+        # map recovered the same area.
+        if (
+            candidate.get("candidate_source")
+            == "hsgm_global_bev_fallback"
+        ):
+            local_free = result.get("free_mask")
+            local_free_supported = True
+            if (
+                local_free is not None
+                and local_free.shape[:2] == (height, width)
+            ):
+                local_free_supported = bool(local_free[v, u])
+            current_supported = bool(
+                local_free_supported
+                and not confirmed_mask[y0:y1, x0:x1].any()
+            )
+            return (
+                True,
+                current_supported,
+                (
+                    "supported"
+                    if current_supported
+                    else (
+                        "outside_local_free_space"
+                        if not local_free_supported
+                        else "transient_clearance"
+                    )
+                ),
+            )
 
         # Use the stable road structure rather than the component that
         # excludes isolated LiDAR returns.  Stable obstacles are already a
@@ -1353,24 +2356,45 @@ class FusedCandidateStabilizer:
             )
 
         # Count consecutive proposals separately from established points.
-        # Locking the first pending coordinate prevents a newly appearing
-        # point from jittering before it is confirmed.
+        # The pending sample follows the latest safe proposal, but its
+        # confirmation history resets after any unsupported frame.
         pending = {}
         for sector, current in current_by_sector.items():
             previous = self._pending.get(sector)
             if previous is None:
                 count = 1
-                pending_candidate = dict(current["candidate"])
                 support_history = []
             else:
-                count = min(
-                    self.new_candidate_confirm_frames,
-                    int(previous.get("count", 1)) + 1,
-                )
-                pending_candidate = dict(previous["candidate"])
-                support_history = list(
-                    previous.get("support_history", [])
-                )
+                if (
+                    self._position_distance(
+                        previous["candidate"],
+                        current["candidate"],
+                    )
+                    > 0.60
+                ):
+                    count = 1
+                    support_history = []
+                else:
+                    count = min(
+                        self.new_candidate_confirm_frames,
+                        int(previous.get("count", 1)) + 1,
+                    )
+                    support_history = list(
+                        previous.get("support_history", [])
+                    )
+                    # A new point must be supported on consecutive frames.
+                    # Without resetting after an unsupported sample, an
+                    # alternating occlusion/free pattern could satisfy the
+                    # ratio check and flash back into the overlay.
+                    if (
+                        support_history
+                        and not bool(support_history[-1])
+                    ):
+                        count = 1
+                        support_history = []
+            # Pending state follows the newest safe proposal in its sector.
+            # Only an established candidate locks its exact pixel.
+            pending_candidate = dict(current["candidate"])
             hard_safe, current_supported, _ = (
                 self._candidate_state(result, pending_candidate)
             )
@@ -1389,6 +2413,11 @@ class FusedCandidateStabilizer:
 
         active = {}
         next_cached = {}
+        diagnostics = {
+            "proposal_count": len(current_by_sector),
+            "active_count": 0,
+            "dropped": [],
+        }
         grace = min(hold, self.support_grace_seconds)
 
         # An established candidate owns its sector while the current map
@@ -1400,6 +2429,13 @@ class FusedCandidateStabilizer:
                 self._candidate_state(result, candidate)
             )
             if not hard_safe:
+                diagnostics["dropped"].append(
+                    {
+                        "sector": int(sector),
+                        "reason": state_reason,
+                        "hard": True,
+                    }
+                )
                 continue
             last_supported = float(
                 cached.get("last_supported", now_s)
@@ -1422,6 +2458,15 @@ class FusedCandidateStabilizer:
                     )
                     or elapsed > grace
                 ):
+                    diagnostics["dropped"].append(
+                        {
+                            "sector": int(sector),
+                            "reason": state_reason,
+                            "hard": False,
+                            "unsupported_frames": unsupported_frames,
+                            "elapsed_s": round(elapsed, 3),
+                        }
+                    )
                     continue
 
             proposal = current_by_sector.get(sector)
@@ -1480,6 +2525,11 @@ class FusedCandidateStabilizer:
         )
         selected_candidates = list(active.values())
         for sector, record in replacements:
+            if (
+                self.max_candidates is not None
+                and len(selected_candidates) >= self.max_candidates
+            ):
+                break
             candidate = record["candidate"]
             hard_safe, current_supported, _ = (
                 self._candidate_state(result, candidate)
@@ -1528,6 +2578,8 @@ class FusedCandidateStabilizer:
         # visible empty frame, provided the replacement was current and safe.
         self._pending = pending
         self._cached = next_cached
+        diagnostics["active_count"] = len(active)
+        result["candidate_stability"] = diagnostics
         return sorted(
             active.values(),
             key=lambda item: float(item["bearing_deg"]),
@@ -1698,21 +2750,25 @@ def build_fused_local_bev(
     *,
     size=320,
     range_m=9.0,
-    min_range_m=1.2,
-    max_range_m=4.5,
+    min_range_m=0.35,
+    max_range_m=2.95,
     max_candidates=12,
-    visual_margin_m=0.35,
-    required_clearance_m=0.24,
+    visual_margin_m=0.18,
+    required_clearance_m=0.18,
     retained_clearance_m=None,
     previous_candidates=None,
     min_region_width_deg=8.0,
     max_region_width_deg=60.0,
-    min_spacing_m=0.8,
+    min_spacing_m=0.60,
     camera_height_m=0.45,
     horizon_fraction=0.5,
     forward_offset_deg=0.0,
     panorama_evidence=_UNSET,
     sampling_allowed_mask=None,
+    cluster_count=10,
+    cluster_iterations=64,
+    cluster_seed=42,
+    cluster_bonus=0.50,
 ):
     """Build one stateless fused BEV from the three current source frames."""
     size = _normalise_size(size)
@@ -1736,6 +2792,10 @@ def build_fused_local_bev(
             camera_height_m,
             horizon_fraction,
             forward_offset_deg,
+            cluster_count,
+            cluster_iterations,
+            cluster_seed,
+            cluster_bonus,
         )
     )
     if (
@@ -1745,6 +2805,9 @@ def build_fused_local_bev(
         or min_range_m <= 0.0
         or max_range_m <= min_range_m
         or max_candidates <= 0
+        or cluster_count < 0
+        or cluster_iterations <= 0
+        or cluster_bonus < 0.0
         or visual_margin_m < 0.0
         or required_clearance_m < 0.0
         or retained_clearance < 0.0
@@ -1778,6 +2841,7 @@ def build_fused_local_bev(
             dtype=bool,
         ),
         "lidar_obstacle_hazard": np.zeros((size, size), dtype=bool),
+        "lidar_observed": np.zeros((size, size), dtype=bool),
         "panorama_visual": np.zeros((size, size), dtype=bool),
     }
     missing = []
@@ -1839,6 +2903,7 @@ def build_fused_local_bev(
     source_masks["lidar_obstacle_hazard"] = (
         lidar_evidence["obstacle_hazard"]
     )
+    source_masks["lidar_observed"] = lidar_evidence["observed"]
     source_masks["panorama_visual"] = visual_mask
 
     # The current local BEV supplies a spatially cleaned obstacle skeleton.
@@ -1854,10 +2919,13 @@ def build_fused_local_bev(
         stable_obstacle
         | source_masks["lidar_obstacle_cluster"]
     )
-    free_score = (
+    free_score = np.clip(
         0.42 * source_masks["lidar_ground"].astype(np.float32)
         + 0.28 * source_masks["local_bev"].astype(np.float32)
         + 0.40 * source_masks["panorama_visual"].astype(np.float32)
+        + 0.08 * source_masks["lidar_observed"].astype(np.float32),
+        0.0,
+        1.0,
     )
     # The cleaned local BEV is already a current-frame LiDAR product.  Let it
     # and the calibrated panorama own the road shape; raw one-frame ground
@@ -1929,7 +2997,19 @@ def build_fused_local_bev(
         required_clearance_m=float(required_clearance_m),
         retained_clearance_m=float(retained_clearance),
         previous_candidates=previous_candidates,
+        cluster_count=int(cluster_count),
+        cluster_iterations=int(cluster_iterations),
+        cluster_seed=int(cluster_seed),
+        cluster_bonus=float(cluster_bonus),
     )
+    for candidate in candidates:
+        local_z_m = ground_height_at(
+            lidar_evidence.get("ground_plane"),
+            candidate.get("forward_m", 0.0),
+            candidate.get("left_m", 0.0),
+        )
+        if local_z_m is not None:
+            candidate["local_z_m"] = round(local_z_m, 4)
     ready = (
         local_evidence["available"]
         and lidar_evidence["available"]
@@ -1961,6 +3041,7 @@ def build_fused_local_bev(
         "clearance_m": clearance_m,
         "stable_clearance_m": stable_clearance_m,
         "candidates": candidates if ready else [],
+        "lidar_ground_plane": lidar_evidence.get("ground_plane"),
         "lidar_ground_z": lidar_evidence["ground_z"],
     }
     result["image"] = render_fused_local_bev(result)

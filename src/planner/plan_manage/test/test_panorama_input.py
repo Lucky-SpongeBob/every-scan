@@ -34,6 +34,7 @@ from panorama_camera_relay import (  # noqa: E402
 )
 from vlm_pixel_shadow import (  # noqa: E402
     VlmPixelShadow,
+    apply_transform_to_xyz,
     annotate_hsgm_candidate_prefixes,
     annotate_panorama_for_vlm,
     append_odometry_trajectory,
@@ -45,6 +46,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     global_bev_local_sampling_mask,
     merge_hsgm_fallback_candidates,
     merge_panorama_ground_fallback_candidates,
+    odometry_motion_active,
     parse_agent_candidate_choice,
     parse_instruction_decomposition,
 )
@@ -64,6 +66,56 @@ class MemorySocket:
 
     def close(self):
         pass
+
+
+def test_odometry_motion_gate_ignores_stationary_drift_with_hysteresis():
+    # The live stationary robot exhibits about 3--4 cm/s localization drift.
+    # It must not disable the fused-candidate temporal stabilizer.
+    assert not odometry_motion_active(
+        distance_m=0.042,
+        yaw_change_rad=0.02,
+        span_s=1.0,
+    )
+    assert not odometry_motion_active(
+        distance_m=0.035,
+        yaw_change_rad=0.02,
+        span_s=1.0,
+        currently_moving=True,
+    )
+    # A real navigation command still enters and leaves the moving state.
+    assert odometry_motion_active(
+        distance_m=0.18,
+        yaw_change_rad=0.02,
+        span_s=1.0,
+    )
+    assert odometry_motion_active(
+        distance_m=0.07,
+        yaw_change_rad=0.02,
+        span_s=1.0,
+        currently_moving=True,
+    )
+
+
+def test_cloud_frame_transform_preserves_scale():
+    transform = SimpleNamespace(
+        rotation=SimpleNamespace(
+            x=0.0,
+            y=0.0,
+            z=np.sqrt(0.5),
+            w=np.sqrt(0.5),
+        ),
+        translation=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+    )
+
+    transformed = apply_transform_to_xyz(
+        [[1.0, 0.0, 0.3], [1.0, 1.0, 0.3]],
+        transform,
+    )
+
+    assert np.allclose(
+        transformed,
+        [[0.0, 1.0, 0.3], [-1.0, 1.0, 0.3]],
+    )
 
 
 def test_panorama_client_decodes_v2_jpeg_frame():
@@ -1420,9 +1472,9 @@ def test_fused_candidate_defaults_are_short_and_clear():
 
     options = node._fused_local_bev_options()
 
-    assert options["max_range_m"] == 3.0
-    assert options["required_clearance_m"] == 0.45
-    assert abs(options["retained_clearance_m"] - 0.41) < 1e-9
+    assert options["max_range_m"] == 2.95
+    assert options["required_clearance_m"] == 0.18
+    assert options["retained_clearance_m"] == 0.18
 
 
 def test_fused_fusion_pipeline_applies_global_bev_obstacle_gate():
@@ -1465,21 +1517,21 @@ def test_fused_fusion_pipeline_applies_global_bev_obstacle_gate():
     )
     local_candidates = [
         {
-            "id": 1,
+            "id": 5,
             "forward_m": 2.0,
             "left_m": 0.0,
             "radius_m": 2.0,
             "bearing_deg": 0.0,
-            "sampling_sector": 6,
+            "sampling_sector": 4,
             "fused_bev_pixel": [60, 50],
         },
         {
-            "id": 2,
+            "id": 7,
             "forward_m": 0.0,
             "left_m": 2.0,
             "radius_m": 2.0,
             "bearing_deg": 90.0,
-            "sampling_sector": 9,
+            "sampling_sector": 6,
             "fused_bev_pixel": [50, 40],
         },
     ]
@@ -1537,18 +1589,18 @@ def test_fused_fusion_pipeline_applies_global_bev_obstacle_gate():
             meta,
         ) = node.build_fusion_outputs_from_snapshot(snapshot)
 
-    assert [item["id"] for item in candidates] == [4, 1]
+    assert [item["id"] for item in candidates] == [3, 5]
     assert [
         item["id"] for item in output_result["candidates"]
-    ] == [4, 1]
+    ] == [3, 5]
     assert [
         item["id"] for item in node.previous_fused_candidates
-    ] == [4, 1]
+    ] == [3, 5]
     assert meta["global_bev_filter"]["available"] is True
     assert meta["global_bev_filter"]["rejected_count"] == 1
     assert meta["global_bev_filter"]["rejected_candidates"][0][
         "id"
-    ] == 2
+    ] == 7
     assert (
         meta["candidate_fallbacks"]["hsgm_merge"]["preferred_added"]
         == 1

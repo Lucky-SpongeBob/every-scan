@@ -41,23 +41,57 @@ from hsgm_bev import (
     world_to_hsgm_pixel,
 )
 from local_bev_fusion import (
+    FusedBranchStabilizer,
     FusedCandidateStabilizer,
     aggregate_candidates_by_branch,
     build_fused_local_bev,
+    fused_direction_sector_count,
     render_fused_local_bev,
     world_xyz_to_robot_local,
 )
 from panorama_candidates import (
     annotate_panorama_candidates,
     build_panorama_candidates,
+    load_panorama_calibration,
     panorama_ground_evidence,
     project_panorama_candidates,
+    transform_panorama_calibration,
 )
 from vlm_common import load_dotenv, query_json
 
 
 def wrap_angle(angle):
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def odometry_motion_active(
+    distance_m,
+    yaw_change_rad,
+    span_s,
+    currently_moving=False,
+    *,
+    start_linear_speed_mps=0.08,
+    stop_linear_speed_mps=0.05,
+    start_yaw_rate_radps=0.12,
+    stop_yaw_rate_radps=0.08,
+):
+    """Classify real motion while ignoring stationary odometry jitter."""
+    span = float(span_s)
+    if not math.isfinite(span) or span <= 1e-6:
+        return False
+    linear_speed = abs(float(distance_m)) / span
+    yaw_rate = abs(float(yaw_change_rad)) / span
+    if not (math.isfinite(linear_speed) and math.isfinite(yaw_rate)):
+        return False
+    if currently_moving:
+        return (
+            linear_speed > float(stop_linear_speed_mps)
+            or yaw_rate > float(stop_yaw_rate_radps)
+        )
+    return (
+        linear_speed > float(start_linear_speed_mps)
+        or yaw_rate > float(start_yaw_rate_radps)
+    )
 
 
 def yaw_from_quaternion(quaternion):
@@ -401,6 +435,20 @@ def quaternion_matrix(quaternion):
         ],
         dtype=np.float64,
     )
+
+
+def apply_transform_to_xyz(points, transform):
+    values = np.asarray(points, dtype=np.float64)
+    rotation = quaternion_matrix(transform.rotation)
+    translation = np.array(
+        [
+            transform.translation.x,
+            transform.translation.y,
+            transform.translation.z,
+        ],
+        dtype=np.float64,
+    )
+    return values @ rotation.T + translation
 
 
 def annotate_query_image(image):
@@ -1152,6 +1200,7 @@ def filter_fused_candidates_with_global_bev(
 
 
 def _candidate_sector_from_bearing(bearing_deg, sector_count=12):
+    sector_count = max(1, int(sector_count))
     bearing = math.radians(float(bearing_deg))
     return int(
         math.floor(
@@ -1221,6 +1270,7 @@ def merge_hsgm_fallback_candidates(
     fallback_max_range_m,
     min_spacing_m,
     max_candidates,
+    sector_count=12,
 ):
     """Fill missing fused-BEV sectors with globally validated HSGM points."""
     merged = [
@@ -1232,6 +1282,7 @@ def merge_hsgm_fallback_candidates(
         "preferred_added": 0,
         "emergency_added": 0,
         "rejected_local_obstacle": 0,
+        "rejected_outside_local_free": 0,
         "rejected_spacing": 0,
         "reason": "",
     }
@@ -1263,7 +1314,8 @@ def merge_hsgm_fallback_candidates(
             try:
                 used_sectors.add(
                     _candidate_sector_from_bearing(
-                        item["bearing_deg"]
+                        item["bearing_deg"],
+                        sector_count=sector_count,
                     )
                 )
             except (KeyError, TypeError, ValueError):
@@ -1293,11 +1345,26 @@ def merge_hsgm_fallback_candidates(
         ):
             continue
         bearing_deg = math.degrees(math.atan2(left, forward))
-        sector = _candidate_sector_from_bearing(bearing_deg)
+        sector = _candidate_sector_from_bearing(
+            bearing_deg,
+            sector_count=sector_count,
+        )
         if sector in used_sectors:
             continue
         pixel = _fused_candidate_pixel(forward, left, result)
         if pixel is None:
+            continue
+        free_mask = result.get("free_mask")
+        if (
+            free_mask is not None
+            and free_mask.shape[:2]
+            == (
+                int(result.get("size", free_mask.shape[0])),
+                int(result.get("size", free_mask.shape[1])),
+            )
+            and not bool(free_mask[int(pixel[1]), int(pixel[0])])
+        ):
+            summary["rejected_outside_local_free"] += 1
             continue
         if _fused_candidate_hits_local_obstacle(pixel, result):
             summary["rejected_local_obstacle"] += 1
@@ -1388,6 +1455,7 @@ def merge_panorama_ground_fallback_candidates(
     *,
     min_spacing_m,
     max_candidates,
+    sector_count=12,
 ):
     """Use panorama ground regions only when geometric candidates are empty."""
     merged = [
@@ -1424,7 +1492,10 @@ def merge_panorama_ground_fallback_candidates(
         except (KeyError, TypeError, ValueError):
             continue
         bearing_deg = math.degrees(math.atan2(left, forward))
-        sector = _candidate_sector_from_bearing(bearing_deg)
+        sector = _candidate_sector_from_bearing(
+            bearing_deg,
+            sector_count=sector_count,
+        )
         if sector in used_sectors:
             continue
         pixel = _fused_candidate_pixel(forward, left, result)
@@ -2140,6 +2211,9 @@ class VlmPixelShadow(Node):
         self.latest_fused_local_bev_image = None
         self.latest_fused_local_bev_header = None
         self.latest_fused_local_bev_meta = None
+        self.latest_fused_ground_height_m = None
+        self.last_ready_fused_image = None
+        self.last_ready_fused_monotonic = 0.0
         self.fused_local_bev_revision = None
         self.fused_local_bev_last_published_revision = None
         self.fused_local_bev_last_selected_key = None
@@ -2149,7 +2223,7 @@ class VlmPixelShadow(Node):
             getattr(
                 args,
                 "fused_candidate_clearance_m",
-                0.45,
+                0.18,
             )
         )
         self.fused_candidate_stabilizer = FusedCandidateStabilizer(
@@ -2161,7 +2235,7 @@ class VlmPixelShadow(Node):
             min_range_m=getattr(
                 args,
                 "panorama_candidate_min_range_m",
-                1.2,
+                0.35,
             ),
             max_range_m=getattr(
                 args,
@@ -2170,23 +2244,35 @@ class VlmPixelShadow(Node):
                     getattr(
                         args,
                         "panorama_candidate_max_range_m",
-                        4.5,
+                        2.95,
                     ),
-                    3.0,
+                    2.95,
                 ),
             ),
             min_spacing_m=getattr(
                 args,
                 "panorama_candidate_min_spacing_m",
-                0.8,
+                0.60,
+            ),
+            max_candidates=getattr(
+                args,
+                "fused_candidate_max_count",
+                12,
             ),
             retained_clearance_m=max(
                 0.0,
                 min(
                     fused_required_clearance,
-                    max(0.20, fused_required_clearance - 0.04),
+                    max(
+                        0.18,
+                        fused_required_clearance - 0.04,
+                    ),
                 ),
             ),
+        )
+        self.fused_branch_stabilizer = FusedBranchStabilizer(
+            confirm_frames=1,
+            release_frames=4,
         )
         self.fusion_cache_lock = threading.Lock()
         self.current_panorama_decode_cache = None
@@ -2271,6 +2357,25 @@ class VlmPixelShadow(Node):
         self.bev_display_target = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.panorama_calibration = None
+        self.panorama_calibration_error = ""
+        panorama_calibration_file = str(
+            getattr(self.args, "panorama_calibration_file", "")
+            or ""
+        ).strip()
+        if panorama_calibration_file:
+            try:
+                self.panorama_calibration = (
+                    load_panorama_calibration(
+                        panorama_calibration_file
+                    )
+                )
+            except Exception as exc:
+                self.panorama_calibration_error = str(exc)
+                self.get_logger().warning(
+                    "Panorama calibration unavailable; using "
+                    "height/horizon fallback: %s" % exc
+                )
 
         image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         camera_info_qos = QoSProfile(
@@ -2914,14 +3019,83 @@ class VlmPixelShadow(Node):
                     odom.pose.pose.orientation
                 ),
             )
+            cloud_transform = {
+                "applied": True,
+                "from": "world",
+                "to": getattr(
+                    getattr(self, "args", None),
+                    "distance_frame",
+                    "base",
+                ),
+                "source": "odometry_yaw",
+            }
         else:
             points_local = points[:, :3]
+            target_frame = str(
+                getattr(
+                    getattr(self, "args", None),
+                    "distance_frame",
+                    "base",
+                )
+                or "base"
+            ).lstrip("/")
+            source_frame = str(
+                getattr(cloud_header, "frame_id", "")
+                or "body"
+            ).lstrip("/")
+            cloud_transform = {
+                "applied": False,
+                "from": source_frame,
+                "to": target_frame,
+                "source": "cloud_header",
+            }
+            tf_buffer = getattr(self, "tf_buffer", None)
+            if (
+                tf_buffer is not None
+                and source_frame
+                and source_frame != target_frame
+            ):
+                try:
+                    query_time = Time.from_msg(
+                        cloud_header.stamp
+                    )
+                except Exception:
+                    query_time = Time()
+                try:
+                    transform = tf_buffer.lookup_transform(
+                        target_frame,
+                        source_frame,
+                        query_time,
+                        timeout=Duration(seconds=0.1),
+                    )
+                except TransformException:
+                    try:
+                        transform = tf_buffer.lookup_transform(
+                            target_frame,
+                            source_frame,
+                            Time(),
+                            timeout=Duration(seconds=0.1),
+                        )
+                    except TransformException:
+                        transform = None
+                if transform is not None:
+                    points_local = apply_transform_to_xyz(
+                        points_local,
+                        transform.transform,
+                    )
+                    cloud_transform.update(
+                        {
+                            "applied": True,
+                            "source": "tf",
+                        }
+                    )
 
         snapshot.update(
             {
                 "panorama_image": panorama,
                 "local_bev_image": local_bev,
                 "lidar_points_local": points_local,
+                "cloud_transform": cloud_transform,
             }
         )
         return snapshot
@@ -3096,21 +3270,21 @@ class VlmPixelShadow(Node):
             getattr(
                 self.args,
                 "fused_candidate_clearance_m",
-                0.45,
+                0.18,
             )
         )
         panorama_max_range_m = float(
             getattr(
                 self.args,
                 "panorama_candidate_max_range_m",
-                4.5,
+                2.95,
             )
         )
         max_range_m = float(
             getattr(
                 self.args,
                 "fused_candidate_max_range_m",
-                min(panorama_max_range_m, 3.0),
+                min(panorama_max_range_m, 2.95),
             )
         )
         max_range_m = min(max_range_m, panorama_max_range_m)
@@ -3125,7 +3299,7 @@ class VlmPixelShadow(Node):
                 getattr(
                     self.args,
                     "panorama_candidate_min_range_m",
-                    1.2,
+                0.35,
                 )
             ),
             "max_range_m": max_range_m,
@@ -3140,7 +3314,7 @@ class VlmPixelShadow(Node):
                 getattr(
                     self.args,
                     "panorama_candidate_clearance_m",
-                    0.35,
+                0.18,
                 )
             ),
             "required_clearance_m": required_clearance_m,
@@ -3172,7 +3346,7 @@ class VlmPixelShadow(Node):
                 getattr(
                     self.args,
                     "panorama_candidate_min_spacing_m",
-                    0.8,
+                    0.60,
                 )
             ),
             "camera_height_m": float(
@@ -3196,10 +3370,89 @@ class VlmPixelShadow(Node):
                     0.0,
                 )
             ),
+            "cluster_count": int(
+                getattr(
+                    self.args,
+                    "fused_candidate_cluster_count",
+                    10,
+                )
+            ),
+            "cluster_iterations": int(
+                getattr(
+                    self.args,
+                    "fused_candidate_cluster_iterations",
+                    64,
+                )
+            ),
+            "cluster_seed": int(
+                getattr(
+                    self.args,
+                    "fused_candidate_cluster_seed",
+                    42,
+                )
+            ),
+            "cluster_bonus": float(
+                getattr(
+                    self.args,
+                    "fused_candidate_cluster_bonus",
+                    0.50,
+                )
+            ),
         }
+
+    def candidate_panorama_calibration(self):
+        """Return the shared calibration expressed in the candidate frame."""
+        calibration = getattr(
+            self,
+            "panorama_calibration",
+            None,
+        )
+        if calibration is None:
+            return None
+        target_frame = str(
+            getattr(
+                getattr(self, "args", None),
+                "distance_frame",
+                "base",
+            )
+            or "base"
+        ).lstrip("/")
+        if target_frame == "body":
+            return calibration
+        tf_buffer = getattr(self, "tf_buffer", None)
+        if tf_buffer is not None:
+            try:
+                transform = tf_buffer.lookup_transform(
+                    target_frame,
+                    "body",
+                    Time(),
+                    timeout=Duration(seconds=0.1),
+                )
+                base_from_body = np.eye(4, dtype=np.float64)
+                base_from_body[:3, :3] = quaternion_matrix(
+                    transform.transform.rotation
+                )
+                base_from_body[:3, 3] = [
+                    transform.transform.translation.x,
+                    transform.transform.translation.y,
+                    transform.transform.translation.z,
+                ]
+                return transform_panorama_calibration(
+                    calibration,
+                    base_from_body,
+                )
+            except TransformException:
+                pass
+        return calibration
 
     def build_fusion_outputs_from_snapshot(self, snapshot):
         options = self._fused_local_bev_options()
+        panorama_calibration = (
+            self.candidate_panorama_calibration()
+        )
+        direction_sector_count = fused_direction_sector_count(
+            options["max_region_width_deg"]
+        )
         panorama_image = snapshot.get("panorama_image")
         global_image, global_meta = self.snapshot_global_bev_geometry()
         global_obstacle_clearance_m = min(
@@ -3322,33 +3575,57 @@ class VlmPixelShadow(Node):
                 result["global_bev_filter"] = dict(global_filter)
             else:
                 if stabilizer is not None:
-                    stabilizer.reset()
-            (
-                result["candidates"],
-                hsgm_fallback_summary,
-            ) = merge_hsgm_fallback_candidates(
-                result.get("candidates") or [],
-                hsgm_fallback_candidates,
-                snapshot.get("robot_pose"),
-                result,
-                min_range_m=options["min_range_m"],
-                preferred_max_range_m=options["max_range_m"],
-                fallback_max_range_m=max(
-                    options["max_range_m"],
-                    min(
-                        float(
-                            getattr(
-                                self.args,
-                                "panorama_candidate_max_range_m",
-                                4.5,
-                            )
-                        ),
-                        4.5,
+                    result["candidates"] = stabilizer.hold(
+                        result,
+                        time.monotonic(),
+                        hold_seconds=candidate_hold_seconds,
+                    )
+            if not result["ready"] and result["candidates"]:
+                # A one-frame panorama/LiDAR/local-map gap must not replace an
+                # already confirmed overlay with a different fallback set.
+                # Keep the established tracks until their bounded hold expires.
+                hsgm_fallback_summary = {
+                    "available": False,
+                    "input_count": len(
+                        hsgm_fallback_candidates or []
                     ),
-                ),
-                min_spacing_m=options["min_spacing_m"],
-                max_candidates=options["max_candidates"],
-            )
+                    "preferred_added": 0,
+                    "emergency_added": 0,
+                    "rejected_local_obstacle": 0,
+                    "rejected_outside_local_free": 0,
+                    "rejected_spacing": 0,
+                    "reason": (
+                        "current_source_hold_preserves_confirmed_candidates"
+                    ),
+                }
+            else:
+                (
+                    result["candidates"],
+                    hsgm_fallback_summary,
+                ) = merge_hsgm_fallback_candidates(
+                    result.get("candidates") or [],
+                    hsgm_fallback_candidates,
+                    snapshot.get("robot_pose"),
+                    result,
+                    min_range_m=options["min_range_m"],
+                    preferred_max_range_m=options["max_range_m"],
+                    fallback_max_range_m=max(
+                        options["max_range_m"],
+                        min(
+                            float(
+                                getattr(
+                                    self.args,
+                                    "panorama_candidate_max_range_m",
+                                    2.95,
+                                )
+                            ),
+                            2.95,
+                        ),
+                    ),
+                    min_spacing_m=options["min_spacing_m"],
+                    max_candidates=options["max_candidates"],
+                    sector_count=direction_sector_count,
+                )
             panorama_fallback_summary = {
                 "available": panorama_image is not None,
                 "input_count": 0,
@@ -3376,6 +3653,10 @@ class VlmPixelShadow(Node):
                         forward_offset_deg=options[
                             "forward_offset_deg"
                         ],
+                    calibration=panorama_calibration,
+                    ground_height_m=result.get(
+                        "lidar_ground_z"
+                    ),
                     )
                 )
                 (
@@ -3387,6 +3668,7 @@ class VlmPixelShadow(Node):
                     result,
                     min_spacing_m=options["min_spacing_m"],
                     max_candidates=options["max_candidates"],
+                    sector_count=direction_sector_count,
                 )
             # Apply temporal stabilization to the final composed candidate
             # set, after global filtering and all fallbacks.  This keeps the
@@ -3399,67 +3681,107 @@ class VlmPixelShadow(Node):
                     time.monotonic(),
                     hold_seconds=candidate_hold_seconds,
                 )
-                before_branch_aggregation = [
-                    dict(item)
-                    for item in result.get("candidates") or []
-                ]
-                result["candidates"] = aggregate_candidates_by_branch(
-                    result.get("stable_robot_component_mask"),
-                    before_branch_aggregation,
-                    size=result.get("size", options["size"]),
-                    range_m=result.get("range_m", options["range_m"]),
-                    robot_separation_radius_m=max(
-                        0.65,
-                        min(1.0, options["min_range_m"] * 0.7),
-                    ),
-                )
-                kept_branch_ids = {
-                    int(item["id"])
-                    for item in result.get("candidates") or []
-                }
-                removed_branch_candidates = [
-                    item
-                    for item in before_branch_aggregation
-                    if int(item["id"]) not in kept_branch_ids
-                ]
-                if removed_branch_candidates:
-                    stabilizer.discard(removed_branch_candidates)
-                result["branch_aggregation"] = {
-                    "input_count": len(before_branch_aggregation),
-                    "output_count": len(result.get("candidates") or []),
-                    "removed_ids": sorted(
-                        int(item["id"])
-                        for item in removed_branch_candidates
-                    ),
-                }
-                pre_final_filter = [
+                before_branch_clustering = [
                     dict(item)
                     for item in result.get("candidates") or []
                 ]
                 (
-                    result["candidates"],
-                    global_filter,
-                ) = filter_fused_candidates_with_global_bev(
-                    pre_final_filter,
-                    snapshot.get("robot_pose"),
-                    global_image,
-                    global_meta,
-                    obstacle_clearance_m=global_obstacle_clearance_m,
+                    stateless_branch_candidates,
+                    branch_details,
+                ) = (
+                    aggregate_candidates_by_branch(
+                        result.get(
+                            "stable_robot_component_mask"
+                        ),
+                        before_branch_clustering,
+                        size=result.get(
+                            "size",
+                            options["size"],
+                        ),
+                        range_m=result.get(
+                            "range_m",
+                            options["range_m"],
+                        ),
+                        robot_separation_radius_m=max(
+                            0.65,
+                            min(
+                                1.0,
+                                options["min_range_m"] * 0.7,
+                            ),
+                        ),
+                        branch_probe_outer_radius_m=1.10,
+                        open_branch_min_span_deg=120.0,
+                        duplicate_bearing_deg=12.0,
+                        max_candidates=(
+                            stabilizer.max_candidates or 12
+                        ),
+                        return_details=True,
+                    )
                 )
-                rejected_ids = {
+                branch_stabilizer = getattr(
+                    self,
+                    "fused_branch_stabilizer",
+                    None,
+                )
+                if branch_stabilizer is not None:
+                    if robot_moving:
+                        branch_stabilizer.reset()
+                        result["candidates"] = (
+                            stateless_branch_candidates
+                        )
+                        temporal_branch_summary = {
+                            "mode": "reset_while_moving",
+                        }
+                    else:
+                        (
+                            result["candidates"],
+                            temporal_branch_summary,
+                        ) = branch_stabilizer.update(
+                            before_branch_clustering,
+                            stateless_branch_candidates,
+                            branch_details.get(
+                                "same_branch_pairs",
+                                [],
+                            ),
+                            max_candidates=(
+                                stabilizer.max_candidates or 12
+                            ),
+                        )
+                else:
+                    result["candidates"] = (
+                        stateless_branch_candidates
+                    )
+                    temporal_branch_summary = {
+                        "mode": "stateless",
+                    }
+                kept_branch_ids = {
                     int(item["id"])
-                    for item in global_filter.get(
-                        "rejected_candidates",
-                        [],
-                    )
-                    if item.get("id") is not None
+                    for item in result.get("candidates") or []
                 }
-                if rejected_ids:
-                    stabilizer.discard(
-                        item
-                        for item in pre_final_filter
-                        if int(item["id"]) in rejected_ids
-                    )
+                result["branch_aggregation"] = {
+                    "mode": (
+                        "fixed_sector_sampling_plus_branch_clustering"
+                    ),
+                    "sector_count": direction_sector_count,
+                    "max_candidates": getattr(
+                        stabilizer,
+                        "max_candidates",
+                        None,
+                    ),
+                    "branch_probe_outer_radius_m": 1.10,
+                    "open_branch_min_span_deg": 120.0,
+                    "duplicate_bearing_deg": 12.0,
+                    "input_count": len(before_branch_clustering),
+                    "output_count": len(
+                        result.get("candidates") or []
+                    ),
+                    "removed_ids": sorted(
+                        int(item["id"])
+                        for item in before_branch_clustering
+                        if int(item["id"]) not in kept_branch_ids
+                    ),
+                    "temporal": dict(temporal_branch_summary),
+                }
                 result["global_bev_filter"] = dict(global_filter)
             result["candidate_fallbacks"] = {
                 "hsgm_snapshot": dict(hsgm_snapshot_summary),
@@ -3495,6 +3817,10 @@ class VlmPixelShadow(Node):
                     forward_offset_deg=options[
                         "forward_offset_deg"
                     ],
+                    calibration=panorama_calibration,
+                    ground_height_m=result.get(
+                        "lidar_ground_z"
+                    ),
                     preserve_ids=True,
                 )
                 panorama_stamp_ns = (
@@ -3542,6 +3868,8 @@ class VlmPixelShadow(Node):
                 camera_height_m=options["camera_height_m"],
                 horizon_fraction=options["horizon_fraction"],
                 forward_offset_deg=options["forward_offset_deg"],
+                calibration=panorama_calibration,
+                ground_height_m=result.get("lidar_ground_z"),
                 preserve_ids=True,
             )
             panorama_stamp_ns = int(
@@ -3562,6 +3890,9 @@ class VlmPixelShadow(Node):
                 dict(item) for item in candidates
             ]
             result["image"] = render_fused_local_bev(result)
+            with self.fusion_cache_lock:
+                self.last_ready_fused_image = result["image"].copy()
+                self.last_ready_fused_monotonic = time.monotonic()
             hsgm_added = int(
                 hsgm_fallback_summary.get("preferred_added", 0)
             ) + int(
@@ -3580,6 +3911,40 @@ class VlmPixelShadow(Node):
                 )
             else:
                 source = "current panorama + LiDAR + local BEV fusion"
+
+        if not result["ready"] and result.get("candidates"):
+            with self.fusion_cache_lock:
+                held_image = getattr(
+                    self,
+                    "last_ready_fused_image",
+                    None,
+                )
+                held_at = float(
+                    getattr(
+                        self,
+                        "last_ready_fused_monotonic",
+                        0.0,
+                    )
+                )
+            hold_age_s = max(0.0, time.monotonic() - held_at)
+            if (
+                held_image is not None
+                and held_image.shape[:2]
+                == (int(result["size"]), int(result["size"]))
+                and hold_age_s
+                <= min(
+                    candidate_hold_seconds,
+                    stabilizer.support_grace_seconds
+                    if stabilizer is not None
+                    else 0.0,
+                )
+            ):
+                result["image"] = held_image.copy()
+                result["display_hold_age_s"] = round(hold_age_s, 3)
+                source = "%s; holding %.2fs across source gap" % (
+                    source,
+                    hold_age_s,
+                )
 
         revision = (
             result["ready"],
@@ -3614,8 +3979,29 @@ class VlmPixelShadow(Node):
             "candidate_fallbacks": dict(
                 result.get("candidate_fallbacks") or {}
             ),
+            "panorama_projection_model": (
+                "calibrated_equirectangular"
+                if panorama_calibration is not None
+                else "height_horizon_equirectangular"
+            ),
+            "panorama_calibration_loaded": bool(
+                panorama_calibration is not None
+            ),
+            "panorama_calibration_error": str(
+                getattr(
+                    self,
+                    "panorama_calibration_error",
+                    "",
+                )
+            ),
+            "cloud_transform": dict(
+                snapshot.get("cloud_transform") or {}
+            ),
             "resolution_m": result.get("resolution_m"),
             "stateless_current_frame": True,
+            "display_hold_age_s": result.get(
+                "display_hold_age_s"
+            ),
         }
         return result, candidates, source, revision, meta
 
@@ -3675,6 +4061,9 @@ class VlmPixelShadow(Node):
             self.latest_fused_local_bev_image = result["image"].copy()
             self.latest_fused_local_bev_header = header
             self.latest_fused_local_bev_meta = dict(meta)
+            self.latest_fused_ground_height_m = result.get(
+                "lidar_ground_z"
+            )
             self.fused_local_bev_revision = revision
         return {
             "ready": bool(result.get("ready") and panorama_snapshot),
@@ -3774,6 +4163,7 @@ class VlmPixelShadow(Node):
                     "forward_m": forward_m,
                     "left_m": left_m,
                     "radius_m": math.hypot(forward_m, left_m),
+                    "local_z_m": selected.get("local_z_m"),
                 }
             ],
             image_width,
@@ -3793,6 +4183,7 @@ class VlmPixelShadow(Node):
                 "panorama_forward_offset_deg",
                 0.0,
             ),
+            calibration=self.candidate_panorama_calibration(),
             preserve_ids=True,
         )
         return projected[0] if projected else None
@@ -4042,6 +4433,12 @@ class VlmPixelShadow(Node):
                 "panorama_forward_offset_deg",
                 0.0,
             ),
+            calibration=self.candidate_panorama_calibration(),
+            ground_height_m=getattr(
+                self,
+                "latest_fused_ground_height_m",
+                None,
+            ),
             preserve_ids=True,
         ) if candidates else []
         selected_candidate = self.selected_candidate_for_panorama(
@@ -4169,6 +4566,12 @@ class VlmPixelShadow(Node):
                     "panorama_forward_offset_deg",
                     0.0,
                 ),
+                calibration=self.candidate_panorama_calibration(),
+                ground_height_m=getattr(
+                    self,
+                    "latest_fused_ground_height_m",
+                    None,
+                ),
                 preserve_ids=preserve_candidate_ids,
             )
         annotated = annotate_panorama_for_vlm(
@@ -4258,9 +4661,10 @@ class VlmPixelShadow(Node):
                 "右侧，左右边缘在机器人后方相接。青色带编号圆点来自"
                 "同一时刻的全景 RGB、当前双雷达点云和当前局部 BEV "
                 "融合地图：程序先从三者互补的当前可达区域中筛出稀疏"
-                "代表点，再把它们投影回全景。融合不累积历史，任何必需"
-                "数据源不是当前帧时代码都不会沿用旧候选。连续可探索"
-                "方向按固定 12 扇区聚合，候选之间保持空间间隔。圆点按"
+                "代表点，再把它们投影回全景。融合地图本身不累积历史；"
+                "候选叠加层使用最长期限为 3 秒的短时确认，当前帧确认的"
+                "稳定障碍仍会立即否决候选。可探索方向按固定角扇区聚合，"
+                "每个方向最多一个候选，候选之间保持空间间隔。圆点按"
                 "全景位置展示，但编号绑定方向扇区，可能不连续；必须"
                 "从真实存在的编号中选择 candidate_id，"
                 "不得选择未编号位置、墙面、玻璃、家具或障碍物；如果"
@@ -5021,9 +5425,11 @@ class VlmPixelShadow(Node):
                     yaw_change = abs(
                         wrap_angle(sample[3] - oldest[3])
                     )
-                    self.is_moving = (
-                        distance / span > 0.03
-                        or yaw_change / span > 0.05
+                    self.is_moving = odometry_motion_active(
+                        distance,
+                        yaw_change,
+                        span,
+                        self.is_moving,
                     )
                     self.motion_ready = True
                     if self.is_moving:
@@ -10383,6 +10789,19 @@ def main():
         help="live annotated panorama topic for RViz",
     )
     parser.add_argument(
+        "--panorama-calibration-file",
+        default=os.path.expanduser(
+            os.getenv(
+                "SCAN_PANORAMA_CALIBRATION",
+                "~/SuperMap/calibration_panorama.yaml",
+            )
+        ),
+        help=(
+            "shared Astra/Insta360 equirectangular calibration YAML; "
+            "falls back to height/horizon projection when unavailable"
+        ),
+    )
+    parser.add_argument(
         "--fused-local-bev-topic",
         default="/vlm_pixel_shadow/fused_local_bev",
         help="current-frame panorama+LiDAR+local-BEV fused map topic",
@@ -10414,17 +10833,57 @@ def main():
     parser.add_argument(
         "--fused-candidate-clearance-m",
         type=float,
-        default=0.45,
-        help="required clearance for a fused-BEV reachable candidate",
+        default=0.18,
+        help=(
+            "required clearance for a fused-BEV reachable candidate; "
+            "matches Astra's shared Go2 robot radius"
+        ),
     )
     parser.add_argument(
         "--fused-candidate-max-range-m",
         type=float,
-        default=3.0,
+        default=2.95,
         help=(
             "farthest fused-BEV and panorama candidate range; short "
-            "waypoints reduce SCAN A* replanning and reversing"
+            "waypoints reduce SCAN A* replanning and reversing; "
+            "matches Astra's shared Go2 setting"
         ),
+    )
+    parser.add_argument(
+        "--fused-candidate-max-count",
+        type=int,
+        default=12,
+        help=(
+            "safety cap for stable fused-BEV branch candidates; fixed "
+            "direction sectors are clustered by their current connected branch"
+        ),
+    )
+    parser.add_argument(
+        "--fused-candidate-cluster-count",
+        type=int,
+        default=10,
+        help=(
+            "Astra-style K-means++ navigable center proposals per frame; "
+            "0 disables the cluster-center bonus"
+        ),
+    )
+    parser.add_argument(
+        "--fused-candidate-cluster-iterations",
+        type=int,
+        default=64,
+        help="maximum deterministic K-means++ iterations",
+    )
+    parser.add_argument(
+        "--fused-candidate-cluster-seed",
+        type=int,
+        default=42,
+        help="fixed K-means++ random seed for repeatable candidates",
+    )
+    parser.add_argument(
+        "--fused-candidate-cluster-bonus",
+        type=float,
+        default=0.50,
+        help="score bonus for an Astra-style navigable cluster center",
     )
     parser.add_argument(
         "--fused-global-obstacle-clearance-m",
@@ -10495,14 +10954,20 @@ def main():
     parser.add_argument(
         "--panorama-candidate-min-range-m",
         type=float,
-        default=1.2,
-        help="nearest valid panorama road candidate range",
+        default=0.35,
+        help=(
+            "nearest valid panorama road candidate range; matches "
+            "Astra's shared Go2 setting"
+        ),
     )
     parser.add_argument(
         "--panorama-candidate-max-range-m",
         type=float,
-        default=4.5,
-        help="farthest valid panorama road candidate range",
+        default=2.95,
+        help=(
+            "farthest valid panorama road candidate range; matches "
+            "Astra's shared Go2 setting"
+        ),
     )
     parser.add_argument(
         "--panorama-max-candidates",
@@ -10513,7 +10978,7 @@ def main():
     parser.add_argument(
         "--panorama-candidate-clearance-m",
         type=float,
-        default=0.35,
+        default=0.18,
         help=(
             "visual ground-depth margin kept before an observed obstacle "
             "when placing an RGB panorama candidate"
@@ -10537,8 +11002,11 @@ def main():
     parser.add_argument(
         "--panorama-candidate-min-spacing-m",
         type=float,
-        default=0.8,
-        help="minimum horizontal spacing between RGB panorama candidates",
+        default=0.60,
+        help=(
+            "minimum horizontal spacing between panorama candidates; "
+            "matches Astra's shared Go2 setting"
+        ),
     )
     parser.add_argument(
         "--panorama-camera-height-m",
@@ -10549,8 +11017,11 @@ def main():
     parser.add_argument(
         "--panorama-horizon-fraction",
         type=float,
-        default=0.60,
-        help="vertical image fraction corresponding to the horizon",
+        default=0.50,
+        help=(
+            "fallback vertical image fraction corresponding to the "
+            "horizon when the shared panorama calibration is unavailable"
+        ),
     )
     parser.add_argument(
         "--panorama-forward-offset-deg",
@@ -10735,6 +11206,13 @@ def main():
         or args.agent_goal_reached_radius_m <= 0.0
         or args.thinking_max_tokens < 256
         or args.fused_candidate_hold_seconds < 0.0
+        or args.fused_candidate_max_count <= 0
+        or args.fused_candidate_max_count > 12
+        or args.fused_candidate_cluster_count < 0
+        or args.fused_candidate_cluster_count > 24
+        or args.fused_candidate_cluster_iterations <= 0
+        or args.fused_candidate_cluster_iterations > 256
+        or args.fused_candidate_cluster_bonus < 0.0
         or args.panorama_candidate_min_range_m <= 0.0
         or (
             args.panorama_candidate_max_range_m
