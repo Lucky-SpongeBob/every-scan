@@ -217,6 +217,356 @@ def project_body_points_to_panorama(
     return u, v, valid
 
 
+def panorama_pixel_to_body_ray(
+    calibration,
+    u_norm,
+    v_norm,
+    *,
+    align=True,
+):
+    """Invert the calibrated equirectangular projection to a body-frame ray.
+
+    The returned origin and unit direction use the same candidate/base frame
+    as :func:`project_body_points_to_panorama`.  Removing the shared yaw
+    alignment is essential so projecting a ground point and then intersecting
+    its pixel ray with the same ground plane are exact inverses.
+    """
+    if calibration is None:
+        return None
+    try:
+        u_value = float(u_norm)
+        v_value = float(v_norm)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(u_value) or not math.isfinite(v_value):
+        return None
+
+    column = u_value * float(calibration.width)
+    if align:
+        column -= panorama_alignment(calibration)["shift_px"]
+    azimuth = _wrap_angle(
+        (column - float(calibration.forward_column))
+        / float(calibration.width)
+        * math.radians(calibration.horizontal_fov_deg)
+    )
+    # Equirectangular projection stores rows in image-height units; the
+    # public normalized coordinates follow the same convention.
+    row = v_value * float(calibration.height)
+    elevation = (
+        (float(calibration.horizon_row) - row)
+        / float(calibration.height)
+        * math.radians(calibration.vertical_fov_deg)
+    )
+    if not math.isfinite(elevation):
+        return None
+
+    # The optical convention in project_body_points_to_panorama uses
+    # +x=right, +y=down, +z=forward and elevation measured above the horizon.
+    cos_elevation = math.cos(elevation)
+    ray_panorama = np.array(
+        [
+            math.sin(azimuth) * cos_elevation,
+            -math.sin(elevation),
+            math.cos(azimuth) * cos_elevation,
+        ],
+        dtype=np.float64,
+    )
+    ray_body = calibration.rotation @ ray_panorama
+    norm = float(np.linalg.norm(ray_body))
+    if norm <= 1e-9 or not math.isfinite(norm):
+        return None
+    return (
+        np.asarray(calibration.translation, dtype=np.float64).copy(),
+        ray_body / norm,
+    )
+
+
+def panorama_bbox_to_local_ground(
+    calibration,
+    bbox_norm,
+    ground_height_m,
+    *,
+    min_range_m=0.25,
+    max_range_m=15.0,
+    align=True,
+):
+    """Map the bottom-centre of a panorama target box onto the local floor.
+
+    A standing object's bottom centre is the best monocular estimate of where
+    its footprint touches the ground.  The returned XYZ is in the same local
+    candidate/base frame used by the panorama calibration and ground plane.
+    """
+    if calibration is None:
+        return None
+    try:
+        left, top, right, bottom = (
+            float(value) for value in bbox_norm
+        )
+        ground_z = float(ground_height_m)
+        minimum = float(min_range_m)
+        maximum = float(max_range_m)
+    except (TypeError, ValueError):
+        return None
+    if not all(
+        math.isfinite(value)
+        for value in (
+            left,
+            top,
+            right,
+            bottom,
+            ground_z,
+            minimum,
+            maximum,
+        )
+    ):
+        return None
+    if right <= left or bottom <= top or minimum <= 0.0:
+        return None
+
+    ray = panorama_pixel_to_body_ray(
+        calibration,
+        0.5 * (left + right),
+        bottom,
+        align=align,
+    )
+    if ray is None:
+        return None
+    origin, direction = ray
+    # A horizontal or upward ray has no reliable floor intersection.
+    if float(direction[2]) >= -1e-5:
+        return None
+    distance_along_ray = (
+        ground_z - float(origin[2])
+    ) / float(direction[2])
+    if (
+        not math.isfinite(distance_along_ray)
+        or distance_along_ray <= 0.0
+        or distance_along_ray > max(maximum * 2.0, 30.0)
+    ):
+        return None
+    point = origin + distance_along_ray * direction
+    point[2] = ground_z
+    horizontal_range = math.hypot(
+        float(point[0]),
+        float(point[1]),
+    )
+    if not minimum <= horizontal_range <= maximum:
+        return None
+    return point
+
+
+def estimate_panorama_bbox_lidar_range(
+    calibration,
+    bbox_norm,
+    points,
+    image_width,
+    image_height,
+    *,
+    min_range_m=0.25,
+    max_range_m=15.0,
+    bin_size_m=0.25,
+):
+    """Estimate target-to-robot range from LiDAR points inside a panorama box.
+
+    This measures the visible support/object surface in the same image-space
+    box instead of intersecting the box bottom with the floor.  The latter is
+    systematically wrong for bottles, dishes and other objects on desks or
+    tables because the ray continues behind the elevated support surface.
+    """
+    if calibration is None:
+        return None
+    try:
+        left, top, right, bottom = (
+            float(value) for value in bbox_norm
+        )
+        width = int(image_width)
+        height = int(image_height)
+        minimum = float(min_range_m)
+        maximum = float(max_range_m)
+        bin_size = float(bin_size_m)
+    except (TypeError, ValueError):
+        return None
+    if (
+        width < 2
+        or height < 2
+        or not all(
+            math.isfinite(value)
+            for value in (
+                left,
+                top,
+                right,
+                bottom,
+                minimum,
+                maximum,
+                bin_size,
+            )
+        )
+        or right <= left
+        or bottom <= top
+        or minimum < 0.0
+        or maximum <= minimum
+        or bin_size <= 0.0
+    ):
+        return None
+    cloud = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    finite = np.isfinite(cloud).all(axis=1)
+    cloud = cloud[finite]
+    if cloud.shape[0] < 2:
+        return None
+    ranges = np.hypot(cloud[:, 0], cloud[:, 1])
+    usable = (ranges >= minimum) & (ranges <= maximum)
+    if not np.any(usable):
+        return None
+    cloud = cloud[usable]
+    ranges = ranges[usable]
+    columns, rows, valid = project_body_points_to_panorama(
+        calibration,
+        cloud,
+        width,
+        height,
+    )
+    if not np.any(valid):
+        return None
+    u_norm = columns / float(width)
+    v_norm = rows / float(height)
+    box_width = right - left
+    box_height = bottom - top
+    margin_u = max(0.002, min(0.010, box_width * 0.12))
+    margin_v = max(0.004, min(0.015, box_height * 0.10))
+    inside = (
+        valid
+        & (u_norm >= max(0.0, left - margin_u))
+        & (u_norm <= min(1.0, right + margin_u))
+        & (v_norm >= max(0.0, top - margin_v))
+        & (v_norm <= min(1.0, bottom + margin_v))
+    )
+    inside_ranges = ranges[inside]
+    if inside_ranges.size < 2:
+        return None
+
+    # A panorama box can contain both the visible target/support surface and
+    # farther scenery.  Keep the nearest sufficiently supported range cluster;
+    # isolated one-point returns are ignored as noise.
+    bin_indices = np.floor(
+        inside_ranges / bin_size
+    ).astype(np.int64)
+    max_bin = int(bin_indices.max())
+    counts = np.bincount(
+        bin_indices,
+        minlength=max_bin + 1,
+    )
+    smoothed = counts.copy()
+    smoothed[1:] += counts[:-1]
+    smoothed[:-1] += counts[1:]
+    support_threshold = max(
+        2,
+        int(math.ceil(0.20 * inside_ranges.size)),
+    )
+    supported = np.flatnonzero(
+        smoothed >= support_threshold
+    )
+    if supported.size:
+        selected_bin = int(supported[0])
+    else:
+        selected_bin = int(np.argmax(smoothed))
+    center = (selected_bin + 0.5) * bin_size
+    cluster = inside_ranges[
+        np.abs(inside_ranges - center)
+        <= max(0.35, bin_size * 1.5)
+    ]
+    if cluster.size < 2:
+        return None
+    distance = float(np.median(cluster))
+    return {
+        "distance_m": round(distance, 3),
+        "source": "lidar_panorama_bbox",
+        "point_count": int(inside_ranges.size),
+        "cluster_point_count": int(cluster.size),
+        "min_cluster_m": round(
+            float(np.percentile(cluster, 10)),
+            3,
+        ),
+        "max_cluster_m": round(
+            float(np.percentile(cluster, 90)),
+            3,
+        ),
+    }
+
+
+def panorama_bbox_to_local_at_range(
+    calibration,
+    bbox_norm,
+    horizontal_range_m,
+    ground_height_m,
+    *,
+    align=True,
+):
+    """Place a boxed target on its observed bearing at a known range.
+
+    For distant targets whose range comes from LiDAR or the VLM estimate,
+    this avoids the elevated-support error of intersecting the box-bottom
+    ray with the floor.  The returned point is the target footprint projected
+    onto the ground below it.
+    """
+    if calibration is None:
+        return None
+    try:
+        left, top, right, bottom = (
+            float(value) for value in bbox_norm
+        )
+        target_range = float(horizontal_range_m)
+        ground_z = float(ground_height_m)
+    except (TypeError, ValueError):
+        return None
+    if not all(
+        math.isfinite(value)
+        for value in (
+            left,
+            top,
+            right,
+            bottom,
+            target_range,
+            ground_z,
+        )
+    ) or right <= left or bottom <= top or target_range <= 0.0:
+        return None
+    ray = panorama_pixel_to_body_ray(
+        calibration,
+        0.5 * (left + right),
+        bottom,
+        align=align,
+    )
+    if ray is None:
+        return None
+    origin, direction = ray
+    horizontal_squared = float(
+        direction[0] ** 2 + direction[1] ** 2
+    )
+    if horizontal_squared <= 1e-9:
+        return None
+    linear = 2.0 * float(
+        origin[0] * direction[0]
+        + origin[1] * direction[1]
+    )
+    constant = float(
+        origin[0] ** 2
+        + origin[1] ** 2
+        - target_range ** 2
+    )
+    discriminant = linear ** 2 - 4.0 * horizontal_squared * constant
+    if discriminant < -1e-9:
+        return None
+    along_ray = (
+        -linear
+        + math.sqrt(max(0.0, discriminant))
+    ) / (2.0 * horizontal_squared)
+    if along_ray <= 0.0:
+        return None
+    point = origin + along_ray * direction
+    point[2] = ground_z
+    return point
+
+
 def _wrap_angle(angle):
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 

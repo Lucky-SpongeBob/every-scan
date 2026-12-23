@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Bridge the SCAN visualization graph across the Go2 Wi-Fi link over TCP.
+"""Bridge the SCAN visualization graph across the Go2 Wi-Fi link.
 
 The Go2 runs this file with --server and keeps its ROS graph on eth0.  The
 workstation runs --client with its ROS graph on lo.  Only selected state topics
-cross the Wi-Fi link; goals are sent back on the same TCP connection. The
-server supports multiple concurrent clients with per-client topic filters.
+cross the Wi-Fi link.  State, odometry, TF and goals use reliable TCP; large
+point-cloud frames use a separate fragmented UDP channel. The server supports
+multiple concurrent clients with per-client topic filters.
 """
 
 import argparse
@@ -47,6 +48,11 @@ MAX_PAYLOAD = 128 * 1024 * 1024
 CLOCK_PROBE = "__scan_wifi_clock_probe__"
 CLOCK_ACK = "__scan_wifi_clock_ack__"
 CLOCK_APPLY = "__scan_wifi_clock_apply__"
+UDP_FRAGMENT_MAGIC = b"SCWU"
+UDP_FRAGMENT_HEADER = struct.Struct("!4sIHHI")
+UDP_FRAGMENT_SIZE = 1200
+UDP_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+UDP_SUBSCRIPTION_KEY = "scan_wifi_udp_v1"
 ENABLE_COMPRESSION = False
 BATTERY_TOPIC = "/go2/battery_percent"
 BATTERY_STATE_URL = os.environ.get(
@@ -88,7 +94,14 @@ UPLINK = [
         Odometry,
         "sensor",
     ),
-    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.20),
+    Topic(
+        "/LIO/clouds_lidar",
+        "sensor_msgs/msg/PointCloud2",
+        PointCloud2,
+        "cloud",
+        0.18,
+        True,
+    ),
     Topic("/relocalization/map", "sensor_msgs/msg/PointCloud2", PointCloud2, "latched"),
     Topic("/relocalization/status", "std_msgs/msg/String", String, "latched"),
     Topic("/relocalization/fitness", "std_msgs/msg/Float32", Float32, "latched"),
@@ -99,7 +112,14 @@ UPLINK = [
         "latched",
     ),
     Topic("/planning/cautious_mode", "std_msgs/msg/Bool", Bool, "latched"),
-    Topic("/grid_map/occupancy", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.50),
+    Topic(
+        "/grid_map/occupancy",
+        "sensor_msgs/msg/PointCloud2",
+        PointCloud2,
+        "cloud",
+        0.50,
+        True,
+    ),
     Topic(
         "/grid_map/occupancy_inflate",
         "sensor_msgs/msg/PointCloud2",
@@ -134,6 +154,7 @@ TYPE_MAP = {topic.type_name: topic.message_cls for topic in UPLINK + DOWNLINK}
 HEAVY_TOPIC_NAMES = frozenset(
     topic.name for topic in UPLINK if topic.message_cls is PointCloud2
 )
+UDP_HEAVY_TOPIC_NAMES = frozenset({"/LIO/clouds_lidar"})
 SCAN_RVIZ_TOPICS = frozenset(
     {
         "/robot_description",
@@ -243,7 +264,7 @@ def recv_exact(sock, size, deadline=None):
         try:
             chunk = sock.recv(remaining)
         except socket.timeout:
-            if deadline is not None:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("bridge receive timed out")
             continue
         if not chunk:
@@ -268,6 +289,85 @@ def recv_frame(sock, deadline=None):
     if flags & FLAG_ZLIB:
         payload = zlib.decompress(payload)
     return topic_bytes.decode("utf-8"), type_bytes.decode("utf-8"), payload
+
+
+def decode_frame_bytes(wire):
+    """Decode one complete bridge frame received as a UDP byte string."""
+    if len(wire) < HEADER.size:
+        raise ValueError("short bridge frame")
+    magic, version, flags, type_size, topic_size, payload_size = (
+        HEADER.unpack_from(wire)
+    )
+    if magic != MAGIC or version != VERSION or payload_size > MAX_PAYLOAD:
+        raise ValueError("invalid bridge frame")
+    offset = HEADER.size
+    type_end = offset + type_size
+    topic_end = type_end + topic_size
+    payload_end = topic_end + payload_size
+    if payload_end != len(wire):
+        raise ValueError("bridge frame length mismatch")
+    type_name = wire[offset:type_end].decode("utf-8")
+    topic = wire[type_end:topic_end].decode("utf-8")
+    payload = wire[topic_end:payload_end]
+    if flags & FLAG_ZLIB:
+        payload = zlib.decompress(payload)
+    return topic, type_name, payload
+
+
+def udp_frame_fragments(sequence, wire):
+    """Split one encoded bridge frame into MTU-safe UDP datagrams."""
+    fragments = [
+        wire[offset:offset + UDP_FRAGMENT_SIZE]
+        for offset in range(0, len(wire), UDP_FRAGMENT_SIZE)
+    ]
+    if not fragments or len(fragments) > 65535:
+        raise ValueError("bridge frame cannot be UDP-fragmented")
+    return [
+        UDP_FRAGMENT_HEADER.pack(
+            UDP_FRAGMENT_MAGIC,
+            int(sequence) & 0xFFFFFFFF,
+            index,
+            len(fragments),
+            len(wire),
+        ) + fragment
+        for index, fragment in enumerate(fragments)
+    ]
+
+
+def decode_udp_fragment(datagram):
+    """Return sequence, index, count, total size and payload for one slice."""
+    if len(datagram) <= UDP_FRAGMENT_HEADER.size:
+        raise ValueError("short UDP bridge fragment")
+    magic, sequence, index, count, total_size = (
+        UDP_FRAGMENT_HEADER.unpack_from(datagram)
+    )
+    if (
+        magic != UDP_FRAGMENT_MAGIC
+        or count <= 0
+        or index >= count
+        or total_size > MAX_PAYLOAD
+    ):
+        raise ValueError("invalid UDP bridge fragment")
+    return (
+        sequence,
+        index,
+        count,
+        total_size,
+        datagram[UDP_FRAGMENT_HEADER.size:],
+    )
+
+
+def tune_udp_socket(sock):
+    """Request enough kernel buffering to absorb Wi-Fi burst loss."""
+    for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                option,
+                UDP_SOCKET_BUFFER_BYTES,
+            )
+        except OSError:
+            pass
 
 
 class ClientSession:
@@ -346,6 +446,45 @@ class ClientSession:
             self._fast_pending.clear()
             self._heavy_pending.clear()
             self._condition.notify_all()
+
+
+class UdpClientSession:
+    """Stateless latest-frame UDP sender for one heavy-topic client."""
+
+    def __init__(self, sock, peer, subscriptions):
+        self.sock = sock
+        self.peer = peer
+        self.subscriptions = set(subscriptions)
+        self.last_seen = time.monotonic()
+        self.sent = 0
+        self.dropped_frames = 0
+        self._sequence = 0
+        self._send_lock = threading.Lock()
+        self._closed = False
+
+    def accepts(self, topic):
+        return topic in self.subscriptions
+
+    def offer(self, frame):
+        if self._closed or not self.accepts(frame.topic):
+            return
+        self._sequence = (self._sequence + 1) & 0xFFFFFFFF
+        if self._sequence == 0:
+            self._sequence = 1
+        try:
+            fragments = udp_frame_fragments(
+                self._sequence,
+                frame.wire,
+            )
+            with self._send_lock:
+                for datagram in fragments:
+                    self.sock.sendto(datagram, self.peer)
+            self.sent += 1
+        except (OSError, ValueError):
+            self.dropped_frames += 1
+
+    def close(self):
+        self._closed = True
 
 
 class FrameStore:
@@ -612,7 +751,7 @@ class ServerNode(Node):
             self.get_logger().error("downlink failed for %s\n%s" % (topic, traceback.format_exc()))
 
 
-def serve_connection(conn, peer, node):
+def serve_connection(conn, peer, node, allowed_topics=None):
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     conn.settimeout(10.0)
@@ -624,8 +763,13 @@ def serve_connection(conn, peer, node):
         conn.close()
         return
 
+    known = {topic.name for topic in UPLINK}
+    allowed = (
+        None
+        if allowed_topics is None
+        else set(allowed_topics) & known
+    )
     if subscriptions is not None:
-        known = {topic.name for topic in UPLINK}
         unknown = subscriptions - known
         if unknown:
             node.get_logger().warning(
@@ -633,12 +777,19 @@ def serve_connection(conn, peer, node):
                 % (peer, ", ".join(sorted(unknown)))
             )
         subscriptions &= known
+    if allowed is not None:
+        subscriptions = (
+            set(allowed)
+            if subscriptions is None
+            else subscriptions & allowed
+        )
 
     session = ClientSession(conn, peer, subscriptions)
     node.get_logger().info(
-        "Wi-Fi client %s: native timestamps, topics=%s"
+        "Wi-Fi client %s on port %d: native timestamps, topics=%s"
         % (
             peer,
+            conn.getsockname()[1],
             "all" if subscriptions is None else len(subscriptions),
         )
     )
@@ -675,6 +826,91 @@ def serve_connection(conn, peer, node):
         )
 
 
+def serve_udp_heavy(sock, node, stop_event):
+    """Maintain lightweight UDP subscriptions and transmit heavy frames."""
+    allowed = set(HEAVY_TOPIC_NAMES)
+    sessions = {}
+    expires_after = 8.0
+    last_expiry = time.monotonic()
+    try:
+        while not stop_event.is_set() and rclpy.ok():
+            readable, _, _ = select.select([sock], [], [], 0.2)
+            if readable:
+                while True:
+                    try:
+                        datagram, peer = sock.recvfrom(4096)
+                    except BlockingIOError:
+                        break
+                    try:
+                        request = json.loads(
+                            datagram.decode("utf-8")
+                        )
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    if request.get("bridge") != UDP_SUBSCRIPTION_KEY:
+                        continue
+                    requested = {
+                        str(topic)
+                        for topic in (request.get("topics") or [])
+                    }
+                    subscriptions = requested & allowed
+                    if not subscriptions:
+                        continue
+                    now = time.monotonic()
+                    existing = sessions.get(peer)
+                    if (
+                        existing is not None
+                        and existing.subscriptions == subscriptions
+                    ):
+                        existing.last_seen = now
+                        continue
+                    if existing is not None:
+                        node.unregister_client(existing)
+                        existing.close()
+                    session = UdpClientSession(
+                        sock,
+                        peer,
+                        subscriptions,
+                    )
+                    session.last_seen = now
+                    sessions[peer] = session
+                    node.register_client(session)
+                    node.get_logger().info(
+                        "UDP heavy client %s: topics=%s"
+                        % (peer, ", ".join(sorted(subscriptions)))
+                    )
+            now = time.monotonic()
+            if now - last_expiry < 1.0:
+                continue
+            last_expiry = now
+            expired = [
+                peer
+                for peer, session in sessions.items()
+                if now - session.last_seen > expires_after
+            ]
+            for peer in expired:
+                session = sessions.pop(peer)
+                node.unregister_client(session)
+                session.close()
+                node.get_logger().info(
+                    "UDP heavy client %s expired (sent=%d, dropped=%d)"
+                    % (
+                        peer,
+                        session.sent,
+                        session.dropped_frames,
+                    )
+                )
+    finally:
+        for peer, session in list(sessions.items()):
+            node.unregister_client(session)
+            session.close()
+            node.get_logger().info(
+                "UDP heavy client %s disconnected "
+                "(sent=%d, dropped=%d)"
+                % (peer, session.sent, session.dropped_frames)
+            )
+
+
 def run_server(args):
     rclpy.init()
     node = ServerNode()
@@ -683,35 +919,83 @@ def run_server(args):
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
 
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind((args.bind, args.port))
-    server.listen(8)
-    server.settimeout(1.0)
+    heavy_port = int(getattr(args, "heavy_port", 0))
+    if heavy_port < 0:
+        heavy_port = args.port + 1
+    listener_specs = [(args.port, None)]
+    if heavy_port > 0 and heavy_port != args.port:
+        listener_specs.append((heavy_port, HEAVY_TOPIC_NAMES))
+    listeners = []
+    for port, allowed_topics in listener_specs:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((args.bind, port))
+        listener.listen(8)
+        listener.settimeout(0.2)
+        listeners.append((listener, allowed_topics))
+    udp_socket = None
+    udp_stop = threading.Event()
+    udp_thread = None
+    if heavy_port > 0 and heavy_port != args.port:
+        udp_socket = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_DGRAM,
+        )
+        tune_udp_socket(udp_socket)
+        udp_socket.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1,
+        )
+        udp_socket.bind((args.bind, heavy_port))
+        udp_socket.setblocking(False)
+        udp_thread = threading.Thread(
+            target=serve_udp_heavy,
+            args=(udp_socket, node, udp_stop),
+            name="bridge-udp-heavy",
+            daemon=True,
+        )
+        udp_thread.start()
     node.get_logger().info(
-        "listening on %s:%d (compression=%s, multi-client)"
-        % (args.bind, args.port, "on" if ENABLE_COMPRESSION else "off")
+        "listening on %s state=TCP%d heavy=UDP+TCP%s "
+        "(per-topic compression=%s, multi-client)"
+        % (
+            args.bind,
+            args.port,
+            str(heavy_port) if heavy_port > 0 else "disabled",
+            "on" if ENABLE_COMPRESSION else "per-topic",
+        )
     )
     client_threads = set()
     try:
         while rclpy.ok():
-            try:
-                conn, peer = server.accept()
-            except socket.timeout:
-                continue
-            client_threads = {thread for thread in client_threads if thread.is_alive()}
-            thread = threading.Thread(
-                target=serve_connection,
-                args=(conn, peer, node),
-                name="bridge-client-%s" % (peer,),
-                daemon=True,
-            )
-            client_threads.add(thread)
-            thread.start()
+            for listener, allowed_topics in listeners:
+                try:
+                    conn, peer = listener.accept()
+                except socket.timeout:
+                    continue
+                client_threads = {
+                    thread for thread in client_threads
+                    if thread.is_alive()
+                }
+                thread = threading.Thread(
+                    target=serve_connection,
+                    args=(conn, peer, node, allowed_topics),
+                    name="bridge-client-%s" % (peer,),
+                    daemon=True,
+                )
+                client_threads.add(thread)
+                thread.start()
     except KeyboardInterrupt:
         pass
     finally:
-        server.close()
+        udp_stop.set()
+        if udp_thread is not None:
+            udp_thread.join(timeout=1.0)
+        if udp_socket is not None:
+            udp_socket.close()
+        for listener, _ in listeners:
+            listener.close()
         for thread in client_threads:
             thread.join(timeout=1.0)
         node.stop()
@@ -795,6 +1079,12 @@ class ClientNode(Node):
         self._fast_queue.clear()
         self._heavy_queue.clear()
 
+    def clear_fast_queue(self):
+        self._fast_queue.clear()
+
+    def clear_heavy_queue(self):
+        self._heavy_queue.clear()
+
     def publish_loop(self, queue):
         while rclpy.ok():
             frame = queue.get(0.5)
@@ -865,6 +1155,27 @@ def parse_topic_filter(value):
     return {item.strip() for item in value.split(",") if item.strip()}
 
 
+def split_client_topics(requested_topics):
+    """Separate state/control traffic from large point-cloud frames."""
+    known = {topic.name for topic in UPLINK}
+    selected = (
+        set(known)
+        if requested_topics is None
+        else set(requested_topics) & known
+    )
+    heavy = selected & HEAVY_TOPIC_NAMES
+    fast = selected - heavy
+    return fast, heavy
+
+
+def split_heavy_transports(heavy_topics, transport):
+    """Keep live scans lossy/UDP while sending large maps reliably."""
+    if transport == "udp":
+        udp_topics = set(heavy_topics) & UDP_HEAVY_TOPIC_NAMES
+        return udp_topics, set(heavy_topics) - udp_topics
+    return set(), set(heavy_topics)
+
+
 def run_client(args):
     rclpy.init()
     node = ClientNode()
@@ -872,8 +1183,6 @@ def run_client(args):
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
-    count = 0
-    last_report = time.monotonic()
     requested_topics = parse_topic_filter(args.topics)
     if requested_topics is not None:
         unknown = requested_topics - {topic.name for topic in UPLINK}
@@ -883,58 +1192,303 @@ def run_client(args):
                 % ", ".join(sorted(unknown))
             )
         requested_topics &= {topic.name for topic in UPLINK}
-    node.get_logger().info(
-        "requested uplink topics: %s"
-        % ("all" if requested_topics is None else len(requested_topics))
+    fast_topics, heavy_topics = split_client_topics(requested_topics)
+    heavy_port = int(getattr(args, "heavy_port", -1))
+    if heavy_port < 0:
+        heavy_port = args.port + 1
+    if heavy_port <= 0:
+        fast_topics |= heavy_topics
+        heavy_topics = set()
+    heavy_transport = str(
+        getattr(args, "heavy_transport", "udp")
+    ).strip().lower()
+    if heavy_transport not in ("udp", "tcp"):
+        raise ValueError(
+            "heavy transport must be udp or tcp"
+        )
+
+    channels = [
+        ("state", args.port, fast_topics, True),
+    ]
+    udp_heavy_topics, tcp_heavy_topics = split_heavy_transports(
+        heavy_topics,
+        heavy_transport,
     )
-    try:
-        while rclpy.ok():
+    if tcp_heavy_topics:
+        channels.append(
+            ("heavy", heavy_port, tcp_heavy_topics, False)
+        )
+    node.get_logger().info(
+        "requested uplink topics: %d state + %d heavy "
+        "(%d UDP, %d reliable TCP)"
+        % (
+            len(fast_topics),
+            len(udp_heavy_topics) + len(tcp_heavy_topics),
+            len(udp_heavy_topics),
+            len(tcp_heavy_topics),
+        )
+    )
+
+    idle_timeout = max(
+        3.0,
+        float(getattr(args, "channel_idle_timeout", 12.0)),
+    )
+    stop_event = threading.Event()
+    active_lock = threading.Lock()
+    active_connections = {}
+    stats_lock = threading.Lock()
+    counters = {"frames": 0, "reported": 0}
+
+    def record_frame():
+        with stats_lock:
+            counters["frames"] += 1
+
+    def report_loop():
+        while not stop_event.wait(10.0):
+            with stats_lock:
+                total = counters["frames"]
+                delta = total - counters["reported"]
+                counters["reported"] = total
+            node.get_logger().info(
+                "uplink frames=%d (+%d in 10s)" % (total, delta)
+            )
+
+    def run_channel(role, port, topics, primary):
+        while rclpy.ok() and not stop_event.is_set():
             try:
-                conn = socket.create_connection((args.host, args.port), timeout=5.0)
+                conn = socket.create_connection(
+                    (args.host, port),
+                    timeout=5.0,
+                )
             except OSError as exc:
                 node.get_logger().warning(
-                    "waiting for Go2 Wi-Fi bridge %s:%d (%s)" % (args.host, args.port, exc)
+                    "waiting for Go2 Wi-Fi bridge %s:%d (%s)"
+                    % (args.host, port, exc)
                 )
-                time.sleep(2.0)
+                stop_event.wait(2.0)
                 continue
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            conn.settimeout(30.0)
-            node.get_logger().info("connected to Go2 Wi-Fi bridge %s:%d" % (args.host, args.port))
+            conn.settimeout(1.0)
+            with active_lock:
+                active_connections[role] = conn
+            node.get_logger().info(
+                "connected %s channel to Go2 Wi-Fi bridge %s:%d"
+                % (role, args.host, port)
+            )
             try:
-                while rclpy.ok():
-                    frame = recv_frame(conn)
+                while rclpy.ok() and not stop_event.is_set():
+                    frame = recv_frame(
+                        conn,
+                        time.monotonic() + idle_timeout,
+                    )
                     if frame is None:
                         break
                     topic, type_name, payload = frame
                     if topic == CLOCK_PROBE and type_name == "clock":
                         conn.sendall(
-                            clock_ack_frame(time.time(), requested_topics)
+                            clock_ack_frame(time.time(), topics)
                         )
                         continue
                     if topic == CLOCK_APPLY and type_name == "clock":
-                        node.attach(conn)
+                        if primary:
+                            node.attach(conn)
                         node.get_logger().info(
-                            "Wi-Fi timestamps: native Go2 time (no offset)"
+                            "%s channel timestamps: native Go2 time"
+                            % role
                         )
                         continue
                     node.enqueue_uplink((topic, type_name, payload))
-                    count += 1
-                    now = time.monotonic()
-                    if now - last_report >= 10.0:
-                        node.get_logger().info("uplink frames=%d" % count)
-                        last_report = now
+                    record_frame()
             except (ConnectionResetError, OSError, ValueError) as exc:
-                if rclpy.ok():
-                    node.get_logger().warning("Go2 Wi-Fi bridge disconnected: %s" % exc)
+                if rclpy.ok() and not stop_event.is_set():
+                    node.get_logger().warning(
+                        "%s channel disconnected: %s"
+                        % (role, exc)
+                    )
             finally:
-                node.detach()
-                node.clear_queues()
-                conn.close()
-            time.sleep(1.0)
+                with active_lock:
+                    if active_connections.get(role) is conn:
+                        active_connections.pop(role, None)
+                if primary:
+                    node.detach()
+                    node.clear_fast_queue()
+                else:
+                    node.clear_heavy_queue()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            stop_event.wait(1.0)
+
+    def run_udp_heavy_channel(port, topics):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tune_udp_socket(sock)
+        sock.bind(("", 0))
+        sock.settimeout(0.5)
+        expected_host = socket.gethostbyname(args.host)
+        subscription = json.dumps(
+            {
+                "bridge": UDP_SUBSCRIPTION_KEY,
+                "topics": sorted(topics),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        node.get_logger().info(
+            "subscribing UDP heavy channel to Go2 Wi-Fi bridge "
+            "%s:%d (%s)"
+            % (
+                args.host,
+                port,
+                ", ".join(sorted(topics)),
+            )
+        )
+        assemblies = collections.OrderedDict()
+        next_subscription = 0.0
+        last_complete = time.monotonic()
+        last_warning = 0.0
+        subscription_ok = False
+        try:
+            while rclpy.ok() and not stop_event.is_set():
+                now = time.monotonic()
+                if now >= next_subscription:
+                    try:
+                        sock.sendto(
+                            subscription,
+                            (expected_host, port),
+                        )
+                    except OSError as exc:
+                        if now - last_warning >= 5.0:
+                            node.get_logger().warning(
+                                "UDP heavy subscription failed: %s"
+                                % exc
+                            )
+                            last_warning = now
+                    next_subscription = now + 2.0
+                try:
+                    datagram, peer = sock.recvfrom(65535)
+                except socket.timeout:
+                    if (
+                        now - last_complete > idle_timeout
+                        and now - last_warning >= 5.0
+                    ):
+                        node.get_logger().warning(
+                            "no complete UDP heavy frame for %.1fs"
+                            % (now - last_complete)
+                        )
+                        last_warning = now
+                    continue
+                except OSError as exc:
+                    if not stop_event.is_set():
+                        node.get_logger().warning(
+                            "UDP heavy receive failed: %s" % exc
+                        )
+                    break
+                if (
+                    peer[0] != expected_host
+                    or peer[1] != port
+                ):
+                    continue
+                if not subscription_ok:
+                    subscription_ok = True
+                    node.get_logger().info(
+                        "UDP heavy channel is receiving from %s:%d"
+                        % (expected_host, port)
+                    )
+                try:
+                    (
+                        sequence,
+                        index,
+                        count,
+                        total_size,
+                        fragment,
+                    ) = decode_udp_fragment(datagram)
+                except ValueError:
+                    continue
+                entry = assemblies.get(sequence)
+                if entry is None:
+                    entry = {
+                        "count": count,
+                        "total_size": total_size,
+                        "fragments": {},
+                        "updated": now,
+                    }
+                    assemblies[sequence] = entry
+                    while len(assemblies) > 8:
+                        assemblies.popitem(last=False)
+                elif (
+                    entry["count"] != count
+                    or entry["total_size"] != total_size
+                ):
+                    continue
+                entry["fragments"][index] = fragment
+                entry["updated"] = now
+                if len(entry["fragments"]) != count:
+                    continue
+                assemblies.pop(sequence, None)
+                wire = b"".join(
+                    entry["fragments"][part]
+                    for part in range(count)
+                )
+                if len(wire) != total_size:
+                    continue
+                try:
+                    frame = decode_frame_bytes(wire)
+                except (ValueError, zlib.error):
+                    continue
+                node.enqueue_uplink(frame)
+                record_frame()
+                last_complete = now
+                for old_sequence in [
+                    key
+                    for key, value in assemblies.items()
+                    if now - value["updated"] > 2.0
+                ]:
+                    assemblies.pop(old_sequence, None)
+        finally:
+            sock.close()
+
+    threads = []
+    for role, port, topics, primary in channels:
+        thread = threading.Thread(
+            target=run_channel,
+            args=(role, port, topics, primary),
+            name="bridge-%s-client" % role,
+            daemon=True,
+        )
+        threads.append(thread)
+        thread.start()
+    if udp_heavy_topics:
+        thread = threading.Thread(
+            target=run_udp_heavy_channel,
+            args=(heavy_port, udp_heavy_topics),
+            name="bridge-heavy-udp-client",
+            daemon=True,
+        )
+        threads.append(thread)
+        thread.start()
+    reporter = threading.Thread(
+        target=report_loop,
+        name="bridge-stats-client",
+        daemon=True,
+    )
+    reporter.start()
+    try:
+        while rclpy.ok():
+            time.sleep(0.25)
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        with active_lock:
+            connections = list(active_connections.values())
+        for conn in connections:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for thread in threads:
+            thread.join(timeout=1.5)
         node.close_publishers()
         executor.shutdown()
         node.destroy_node()
@@ -953,6 +1507,33 @@ def main():
         "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.76.1")
     )
     parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument(
+        "--heavy-port",
+        type=int,
+        default=-1,
+        help=(
+            "separate point-cloud channel port; default is --port + 1; "
+            "set 0 to multiplex heavy frames onto the state channel"
+        ),
+    )
+    parser.add_argument(
+        "--heavy-transport",
+        choices=("udp", "tcp"),
+        default="udp",
+        help=(
+            "transport for point-cloud frames; UDP uses sequenced "
+            "MTU-safe fragments, while state/control always stays on TCP"
+        ),
+    )
+    parser.add_argument(
+        "--channel-idle-timeout",
+        type=float,
+        default=12.0,
+        help=(
+            "seconds without a complete frame before a client channel "
+            "reconnects; protects against USB/Wi-Fi adapter resets"
+        ),
+    )
     # Accept legacy launch commands without restoring their single-IP restriction.
     parser.add_argument("--allow-client", default="", help=argparse.SUPPRESS)
     parser.add_argument(
@@ -965,6 +1546,8 @@ def main():
     )
     parser.add_argument("--compress", action="store_true")
     args = parser.parse_args()
+    if args.heavy_port < 0:
+        args.heavy_port = args.port + 1
     ENABLE_COMPRESSION = args.compress
     if args.server:
         run_server(args)

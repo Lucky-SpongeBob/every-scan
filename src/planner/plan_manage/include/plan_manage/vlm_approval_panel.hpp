@@ -45,24 +45,20 @@ private Q_SLOTS:
   void rotateRight30();
   void decomposeInstruction();
   void selectionModeChanged(int index);
-  void startCruise();
-  void stopCruise();
-  void clearWaypoints();
   void clearBevClick();
   void startInstructionNavigation();
   void stopInstructionNavigation();
+  void findObject();
   void startAutoExecution();
   void stopAutoExecution();
   void refreshStatus();
 
 private:
   void publishCommand(const std::string & command);
-  void publishCruiseCommand(const std::string & command);
   void updateMotionLabel();
   void refreshAutoStatus();
   void refreshInstructionTasks();
   void refreshVlmReasoning();
-  void refreshCruiseStatus();
   void refreshBevClickStatus();
   void refreshBattery();
   void refreshBevPlanStatus();
@@ -105,13 +101,12 @@ private:
   QPushButton * instruction_start_button_{nullptr};
   QPushButton * instruction_stop_button_{nullptr};
   QPushButton * instruction_decompose_button_{nullptr};
+  QLineEdit * object_search_input_{nullptr};
+  QPushButton * object_search_button_{nullptr};
+  QLabel * object_search_result_label_{nullptr};
   QTextEdit * subtask_output_{nullptr};
   QTextEdit * vlm_reasoning_output_{nullptr};
   QLabel * subtask_progress_label_{nullptr};
-  QLabel * cruise_label_{nullptr};
-  QPushButton * cruise_start_button_{nullptr};
-  QPushButton * cruise_stop_button_{nullptr};
-  QPushButton * cruise_clear_button_{nullptr};
   QLabel * bev_click_label_{nullptr};
   QCheckBox * bev_waypoint_split_checkbox_{nullptr};
   QPushButton * bev_click_clear_button_{nullptr};
@@ -120,7 +115,6 @@ private:
   QPushButton * auto_stop_button_{nullptr};
   QTimer * status_timer_{nullptr};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr command_pub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cruise_control_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr
     bev_click_goal_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
@@ -135,7 +129,6 @@ private:
     instruction_tasks_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
     vlm_reasoning_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cruise_status_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr battery_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
@@ -151,7 +144,6 @@ private:
   std::mutex auto_status_mutex_;
   std::mutex instruction_tasks_mutex_;
   std::mutex vlm_reasoning_mutex_;
-  std::mutex cruise_status_mutex_;
   std::mutex bev_click_mutex_;
   std::mutex bev_plan_mutex_;
   std::mutex bev_path_mutex_;
@@ -163,7 +155,6 @@ private:
   std::string last_rendered_instruction_tasks_;
   std::string latest_vlm_reasoning_;
   std::string last_rendered_vlm_reasoning_;
-  std::string latest_cruise_status_;
   bool has_pending_bev_click_{false};
   double pending_bev_x_{0.0};
   double pending_bev_y_{0.0};

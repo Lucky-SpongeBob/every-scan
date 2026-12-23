@@ -1,0 +1,17 @@
+[Unit]
+Description=Go2 FAST-LIO2 Scan Context pose-graph loop closure
+After=go2-fastlio.service
+Wants=go2-fastlio.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/unitree/SCAN-Planner
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch lio_sc_pgo sc_pgo.launch.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

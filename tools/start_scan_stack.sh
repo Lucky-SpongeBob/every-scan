@@ -45,6 +45,7 @@ GO2_RESIDENT_UNITS=(
   go2-livox.service
   go2-l1.service
   go2-fastlio.service
+  go2-lio-pgo.service
   go2-lio-bridge.service
   go2-scan.service
   go2-sport-bridge.service
@@ -342,7 +343,7 @@ remote_stack_running() {
 if pgrep -f 'native_wifi_relay_cpp\.new --(source|wifi)' >/dev/null 2>&1; then
   exit 0
 fi
-if timeout 4 ros2 node list --no-daemon 2>/dev/null | grep -FxEq -- '/(scan_planner_node|lio_bridge|fastlio_mapping|livox_lidar_publisher)'; then
+if timeout 4 ros2 node list --no-daemon 2>/dev/null | grep -FxEq -- '/(scan_planner_node|lio_bridge|lio_sc_pgo|fastlio_mapping|livox_lidar_publisher)'; then
   exit 0
 fi
 exit 1
@@ -490,12 +491,13 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_CAMERA_ENABLE=1                 1/0，默认把 Go2 前置相机接入 RViz
   SCAN_CAMERA_URL=...                  默认 http://$GO2_WIFI_HOST:8765/frame.jpg
   SCAN_CAMERA_FPS=5                    相机显示帧率，约 94 KB/帧
-  SCAN_PANORAMA_ENABLE=1               1/0，是否接入 A4000 全景相机 TCP 流
+  SCAN_PANORAMA_ENABLE=1               1/0，是否接入 A4000 全景相机流
   SCAN_PANORAMA_HOST=10.126.56.7       全景采集/拼接服务器地址
-  SCAN_PANORAMA_PORT=9997              带时间戳全景帧 TCP 端口
+  SCAN_PANORAMA_PORT=9997              带时间戳全景帧 TCP/UDP 端口
+  SCAN_PANORAMA_TRANSPORT=auto         auto/tcp/udp；auto 自动匹配 A4000 输出协议
   SCAN_PANORAMA_MAX_WIDTH=1920         发布到 ROS/VLM 的最大全景宽度
   SCAN_PANORAMA_MAX_SOURCE_AGE=5.0     丢弃超过该秒数的 A4000 缓存旧帧
-  SCAN_PANORAMA_STREAM_TIMEOUT=1.0     全景 TCP 收帧超时，超时后切换通道
+  SCAN_PANORAMA_STREAM_TIMEOUT=1.0     全景收帧超时，超时后切换通道
   SCAN_PANORAMA_RECONNECT_DELAY=0.5    全景断开后的重连等待（秒）
   SCAN_PANORAMA_FALLBACK_HOST=127.0.0.1 主通道失败时的 A4000 SSH 隧道地址
   SCAN_PANORAMA_FALLBACK_PORT=19997     主通道失败时的 A4000 SSH 隧道端口
@@ -503,7 +505,13 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_PANORAMA_DIRECT_HOST=10.126.56.7 Go2 直连的 A4000 地址
   SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT=9998 A4000 全景采集端口
   SCAN_VLM_PANORAMA_MAX_AGE=3.0        VLM 使用全景图的最大帧龄（秒）
-  SCAN_VLM_PANORAMA_WIDTH=768          发送给 VLM 的最大全景图宽度
+  SCAN_VLM_PANORAMA_WIDTH=1280         发送给 VLM 的最大全景图宽度
+  SCAN_VLM_PANORAMA_JPEG_QUALITY=85    全景图送入 VLM 时的 JPEG 质量
+  SCAN_PANORAMA_TARGET_MIN_CONFIDENCE=0.60 映射到雷达地图的目标最低置信度
+  SCAN_PANORAMA_TARGET_MAX_RANGE=15.0  全景目标地面反投影的最大距离（米）
+  SCAN_PANORAMA_TARGET_STANDOFF=1.10   安全观察终点与目标本体的期望距离（米）
+  SCAN_PANORAMA_TARGET_NEAR_DISTANCE=2.0 目标估算距离不超过此值时只判为已找到，不投影雷达地图或生成观察点
+  SCAN_PANORAMA_TARGET_MIN_CLEARANCE=0.70 候选观察点与目标本体的最小距离（米）
   SCAN_PANORAMA_OVERLAY_WIDTH=960      RViz 实时候选全景叠加图宽度
   SCAN_PANORAMA_OVERLAY_INTERVAL=0.1   候选缓存刷新检查间隔（秒）
   SCAN_PANORAMA_MAX_CANDIDATES=12      全景候选点安全上限（按当前真实分支聚合）
@@ -594,6 +602,10 @@ if (( resident_go2 == 1 )); then
     die "Go2 常驻 TCP 桥未监听端口 $BRIDGE_PORT"
   wait_for_remote_node /scan_planner_node 120 || \
     die "Go2 常驻 SCAN-Planner 未启动"
+  wait_for_remote_topic /LIO/pgo/odom 120 || \
+    die "Go2 常驻 SC-PGO 未发布 /LIO/pgo/odom"
+  wait_for_remote_topic /LIO/pgo/health 120 || \
+    die "Go2 常驻 SC-PGO 未发布 /LIO/pgo/health"
   wait_for_remote_topic /LIO/odom_vehicle 120 || \
     die "Go2 常驻 LIO 未发布 /LIO/odom_vehicle"
   wait_for_remote_topic /LIO/clouds_lidar 120 || \
@@ -619,8 +631,14 @@ wait_for_remote_topic /Odometry 40 || { show_remote_log "$REMOTE_LOG_DIR/fastlio
 wait_for_remote_log "$REMOTE_LOG_DIR/fastlio.log" "Initialize the map kdtree" 25 || \
   { show_remote_log "$REMOTE_LOG_DIR/fastlio.log"; die "FAST-LIO2 地图初始化未完成"; }
 
+printf '启动 SC-PGO 回环与漂移恢复\n'
+start_remote lio_pgo "$REMOTE_ROOT" "ros2 launch lio_sc_pgo sc_pgo.launch.py"
+wait_for_remote_topic /LIO/pgo/odom 30 || { show_remote_log "$REMOTE_LOG_DIR/lio_pgo.log"; die "SC-PGO 未发布 /LIO/pgo/odom"; }
+wait_for_remote_topic /LIO/pgo/health 30 || { show_remote_log "$REMOTE_LOG_DIR/lio_pgo.log"; die "SC-PGO 未发布 /LIO/pgo/health"; }
+
 printf '[3/8] 启动 lio_bridge\n'
-start_remote bridge "$REMOTE_ROOT" "ros2 launch lio_bridge fastlio_bridge.launch.py"
+start_remote bridge "$REMOTE_ROOT" \
+  "ros2 launch lio_bridge fastlio_bridge.launch.py odom_topic:=/LIO/pgo/odom input_health_topic:=/LIO/pgo/health"
 wait_for_remote_topic /LIO/odom_vehicle 25 || { show_remote_log "$REMOTE_LOG_DIR/bridge.log"; die "bridge 未发布 /LIO/odom_vehicle"; }
 wait_for_remote_topic /LIO/clouds_lidar 25 || { show_remote_log "$REMOTE_LOG_DIR/bridge.log"; die "bridge 未发布 /LIO/clouds_lidar"; }
 wait_for_remote_log "$REMOTE_LOG_DIR/bridge.log" "rx/s odom=" 25 || \
@@ -670,7 +688,7 @@ fi
 fi
 start_local wifi_bridge \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT --topics $(printf '%q' "$BRIDGE_CLIENT_TOPICS")"
-wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps" 25 || \
+wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "channel timestamps: native Go2 time" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
@@ -797,10 +815,10 @@ export SCAN_CAMERA_URL="$CAMERA_URL"
 printf '启动完成。Go2 服务模式: '
 if (( resident_go2 == 1 )); then
   printf 'systemd 开机常驻\n'
-  printf '  ssh %s systemctl --user status go2-livox go2-fastlio go2-lio-bridge go2-scan go2-sport-bridge\n' "$GO2_HOST"
+  printf '  ssh %s systemctl --user status go2-livox go2-fastlio go2-lio-pgo go2-lio-bridge go2-scan go2-sport-bridge\n' "$GO2_HOST"
 else
   printf '本脚本临时管理\n'
-  printf '  ssh %s tail -f %s/{livox,fastlio,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
+  printf '  ssh %s tail -f %s/{livox,fastlio,lio_pgo,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
 fi
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"
 if clicked_waypoints_enabled; then

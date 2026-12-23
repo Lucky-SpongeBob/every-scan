@@ -94,6 +94,8 @@ tunnel_log="$LOCAL_LOG_DIR/campus_login_socks.log"
 : >"$tunnel_log"
 ssh -N -D "127.0.0.1:$socks_port" \
   -o BatchMode=yes \
+  -o ControlMaster=no \
+  -o ControlPath=none \
   -o ConnectTimeout=5 \
   -o ExitOnForwardFailure=yes \
   -o ServerAliveInterval=15 \

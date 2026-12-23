@@ -1,0 +1,54 @@
+diff --git a/ikd_Tree.cpp b/ikd_Tree.cpp
+index e8c4e86..a8b1626 100644
+--- a/ikd_Tree.cpp
++++ b/ikd_Tree.cpp
+@@ -422,6 +422,37 @@ void KD_TREE<PointType>::Build(PointVector point_cloud)
+     Root_Node = STATIC_ROOT_NODE->left_son_ptr;
+ }
+ 
++template <typename PointType>
++void KD_TREE<PointType>::Clear()
++{
++    pthread_mutex_lock(&rebuild_ptr_mutex_lock);
++    pthread_mutex_lock(&working_flag_mutex);
++    Rebuild_Ptr = nullptr;
++    rebuild_flag = false;
++    Rebuild_Logger.clear();
++
++    delete_tree_nodes(&Root_Node);
++    if (STATIC_ROOT_NODE != nullptr)
++    {
++        STATIC_ROOT_NODE->left_son_ptr = nullptr;
++        pthread_mutex_destroy(&STATIC_ROOT_NODE->push_down_mutex_lock);
++        delete STATIC_ROOT_NODE;
++        STATIC_ROOT_NODE = nullptr;
++    }
++    Root_Node = nullptr;
++
++    PointVector().swap(Rebuild_PCL_Storage);
++    PointVector().swap(Points_deleted);
++    PointVector().swap(Downsample_Storage);
++    PointVector().swap(Multithread_Points_deleted);
++    PointVector().swap(PCL_Storage);
++    Treesize_tmp = 0;
++    Validnum_tmp = 0;
++
++    pthread_mutex_unlock(&working_flag_mutex);
++    pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
++}
++
+ template <typename PointType>
+ void KD_TREE<PointType>::Nearest_Search(PointType point, int k_nearest, PointVector &Nearest_Points, vector<float> &Point_Distance, float max_dist)
+ {
+diff --git a/ikd_Tree.h b/ikd_Tree.h
+index d4b302e..643e3cc 100644
+--- a/ikd_Tree.h
++++ b/ikd_Tree.h
+@@ -325,6 +325,7 @@ public:
+     int validnum();
+     void root_alpha(float &alpha_bal, float &alpha_del);
+     void Build(PointVector point_cloud);
++    void Clear();
+     void Nearest_Search(PointType point, int k_nearest, PointVector &Nearest_Points, vector<float> &Point_Distance, float max_dist = INFINITY);
+     void Box_Search(const BoxPointType &Box_of_Point, PointVector &Storage);
+     void Radius_Search(PointType point, const float radius, PointVector &Storage);

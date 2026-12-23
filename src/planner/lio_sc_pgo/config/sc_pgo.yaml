@@ -1,0 +1,78 @@
+lio_sc_pgo:
+  ros__parameters:
+    input_odom_topic: /Odometry
+    input_cloud_topic: /cloud_registered_body
+    input_health_topic: /fastlio/valid
+    drift_signal_topic: /LIO/bridge/drift
+    chassis_speed_topic: /LIO/bridge/chassis_speed
+    fastlio_reset_service: /fastlio/reset_localization
+    fastlio_reset_epoch_topic: /fastlio/reset_epoch
+    output_odom_topic: /LIO/pgo/odom
+    reset_epoch_topic: /LIO/pgo/pose_reset_epoch
+    health_topic: /LIO/pgo/health
+    status_topic: /LIO/pgo/status
+    loop_marker_topic: /LIO/pgo/loop_markers
+    map_frame: camera_init
+    output_child_frame: body
+
+    # Public FAST_LIO_SLAM SC-PGO keyframe and cloud settings.
+    keyframe_distance: 0.5
+    keyframe_angle_deg: 10.0
+    keyframe_voxel_size: 0.4
+    max_cloud_range: 25.0
+    # Fixed-lag bound for keyframe clouds, Scan Context, and the GTSAM graph.
+    max_keyframes: 500
+    max_global_keyframes: 2000
+
+    # Go2 body-frame cloud is about 0.22 m above the floor.
+    scan_context_lidar_height: 0.22
+    scan_context_max_radius: 25.0
+    scan_context_distance_threshold: 0.30
+    scan_context_exclude_recent: 30
+
+    # Public SC-PGO ICP settings.
+    loop_history_search_radius: 25
+    icp_voxel_size: 0.4
+    # A local 0.4 m voxel map needs a local correspondence gate, not a
+    # 150 m gate that pairs unrelated walls and furniture.
+    icp_max_correspondence_distance: 1.0
+    icp_max_iterations: 100
+    icp_transformation_epsilon: 1.0e-6
+    icp_euclidean_fitness_epsilon: 1.0e-6
+    # Mean squared nearest-neighbour error over inliers, in m^2.
+    loop_fitness_score_threshold: 0.05
+    loop_min_inlier_ratio: 0.45
+    # Also used as the retry period while stationary relocalization is required.
+    loop_detection_period_sec: 1.0
+
+    # GTSAM Pose3 tangent order is [rotation (3), translation (3)].
+    # Odometry covariance grows quadratically with the keyframe motion.
+    prior_variance: 1.0e-12
+    odom_translation_variance: 1.0e-4
+    odom_rotation_variance: 1.0e-4
+    odom_translation_variance_per_m2: 2.5e-3
+    odom_rotation_variance_per_rad2: 2.5e-3
+    loop_noise_variance: 1.0e-4
+    loop_cauchy_scale: 1.0
+
+    # SCAN integration safety and continuity settings.
+    max_input_position_m: 1000.0
+    max_input_step_m: 3.0
+    max_input_gap_sec: 2.0
+    input_timeout_sec: 0.6
+    pose_reset_translation_m: 0.25
+    pose_reset_rotation_deg: 5.0
+
+    # A correction larger than the continuity gate freezes corrected output
+    # until a live scan relocalizes against the frozen historical submap.
+    relocalization_enabled: true
+    relocalization_fitness_threshold: 0.04
+    relocalization_min_inlier_ratio: 0.55
+    relocalization_consensus_count: 2
+    relocalization_consensus_translation_m: 0.20
+    relocalization_consensus_rotation_deg: 3.0
+    relocalization_stationary_window_sec: 0.8
+    relocalization_stationary_translation_m: 0.03
+    relocalization_stationary_rotation_deg: 1.5
+    relocalization_stationary_chassis_speed_mps: 0.05
+    chassis_speed_max_age_sec: 0.30

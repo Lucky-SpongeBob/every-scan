@@ -428,7 +428,7 @@ Visualization Manager:
       Channel Name: intensity
       Class: rviz_default_plugins/PointCloud2
       Color: 255; 255; 255
-      Color Transformer: FlatColor
+      Color Transformer: AxisColor
       Decay Time: 0
       Enabled: true
       Invert Rainbow: false
@@ -436,7 +436,7 @@ Visualization Manager:
       Max Intensity: 199
       Min Color: 0; 0; 0
       Min Intensity: 199
-      Name: Current Scan
+      Name: Lidar Obstacle Cloud
       Position Transformer: XYZ
       Selectable: true
       Size (Pixels): 4

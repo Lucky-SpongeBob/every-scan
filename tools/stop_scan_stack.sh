@@ -158,6 +158,7 @@ ssh "$GO2_HOST" '
   systemctl --user stop \
     go2-scan.service \
     go2-lio-bridge.service \
+    go2-lio-pgo.service \
     go2-fastlio.service \
     go2-livox.service \
     go2-l1.service \
@@ -179,6 +180,8 @@ remote_stop_group "SCAN-Planner" \
   'scan_planner_node|closed_loop_controller|open_loop_controller|go2_robot_state_publisher|cmd_vel_sport_bridge|scan_planner run\.launch\.py|cmd_vel_sport_bridge\.launch\.py'
 remote_stop_group "lio_bridge" \
   'lio_bridge_node|lio_bridge fastlio_bridge\.launch\.py'
+remote_stop_group "SC-PGO" \
+  'lio_sc_pgo_node|lio_sc_pgo sc_pgo\.launch\.py'
 printf '保存 FAST-LIO2 全局点云...\n'
 remote_save_map || printf '  警告: /map_save 调用失败\n' >&2
 remote_stop_group "FAST-LIO2" \
@@ -189,7 +192,7 @@ remote_stop_group "Livox driver" \
 # 清掉可能仍挂着的本地 SSH 启动包装进程，不匹配普通交互式 SSH。
 printf '清理工作站 SSH 启动包装...\n'
 go2_host_pattern=$(printf '%s' "$GO2_HOST" | sed 's/\./\\./g')
-ssh_pattern="^ssh .*${go2_host_pattern} .*(scan_planner|lio_bridge|fast_lio|fastlio|livox_ros_driver2)"
+ssh_pattern="^ssh .*${go2_host_pattern} .*(scan_planner|lio_bridge|lio_sc_pgo|fast_lio|fastlio|livox_ros_driver2)"
 stop_local_pgids "SSH launcher" "$ssh_pattern"
 
 printf '清理完成。\n'

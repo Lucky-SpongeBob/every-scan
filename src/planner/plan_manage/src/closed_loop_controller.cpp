@@ -57,6 +57,21 @@ public:
     pause_sub_ = create_subscription<std_msgs::msg::Bool>(
         "planning/go2_execution_pause", 10,
         std::bind(&ClosedLoopController::pauseCallback, this, std::placeholders::_1));
+    cancel_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/cancel_execution", 10,
+        [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+          if (!msg || !msg->data)
+            return;
+          cancelled_at_ = now();
+          receive_traj_ = false;
+          recovery_active_ = false;
+          stop_hold_ticks_ = 10;
+          publishStop();
+          publishExecutionFrozen(false);
+          RCLCPP_WARN(
+              get_logger(),
+              "Execution cancelled because LIO health or pose changed");
+        });
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
     recovery_done_pub_ = create_publisher<std_msgs::msg::Bool>("planning/recovery_done", 10);
@@ -149,6 +164,8 @@ private:
 
   void bsplineCallback(const scan_planner_msgs::msg::Bspline::ConstSharedPtr msg)
   {
+    if (rclcpp::Time(msg->start_time) <= cancelled_at_)
+      return;
     if (msg->pos_pts.empty() || msg->knots.empty() || msg->order <= 0)
     {
       RCLCPP_WARN(get_logger(), "Ignoring invalid B-spline");
@@ -259,6 +276,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr recovery_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr pause_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   bool receive_traj_{false};
   bool have_odom_{false};
@@ -273,6 +291,7 @@ private:
   int stop_hold_ticks_{0};
   rclcpp::Time recovery_end_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time cancelled_at_{0, 0, RCL_ROS_TIME};
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
   double recovery_speed_, recovery_max_distance_;

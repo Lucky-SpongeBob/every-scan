@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Subscribe to the SuperMap timed panorama TCP stream and publish ROS 2 images."""
+"""Subscribe to the SuperMap timed panorama TCP/UDP stream and publish ROS 2 images."""
 
 import argparse
 from array import array
+from collections import OrderedDict
 import json
 import math
 import os
@@ -28,6 +29,11 @@ CODEC_JPEG = 1
 PREFIX = struct.Struct(">IHH")
 TIMING_FIELDS = struct.Struct(">8q")
 HEADER_V2 = struct.Struct(">IHH8qII")
+UDP_SUBSCRIPTION_PACKET = b"SUPF\x00\x03\xff\xff"
+UDP_VERSION = 3
+UDP_HEADER = struct.Struct(">4sHHQIIII8q")
+UDP_MAX_FRAGMENT = 1200
+UDP_SUBSCRIPTION_INTERVAL = 1.0
 MAX_RAW_FRAME = 64 * 1024 * 1024
 MAX_COMPRESSED_FRAME = 16 * 1024 * 1024
 
@@ -50,7 +56,7 @@ def panorama_endpoints(
     fallback_host=None,
     fallback_port=0,
 ):
-    """Return unique primary/fallback TCP endpoints in preference order."""
+    """Return unique primary/fallback panorama endpoints in preference order."""
     endpoints = []
     for candidate_host, candidate_port in (
         (host, port),
@@ -67,6 +73,110 @@ def panorama_endpoints(
         if endpoint not in endpoints:
             endpoints.append(endpoint)
     return endpoints
+
+
+class TimedPanoramaUdpAssembler:
+    """Reassemble the SuperMap SUPF v3 JPEG-over-UDP frame fragments."""
+
+    def __init__(self, max_pending=6, stale_after=5.0):
+        self.max_pending = max(1, int(max_pending))
+        self.stale_after = max(0.5, float(stale_after))
+        self.frames = OrderedDict()
+
+    def offer(self, datagram, now=None):
+        if len(datagram) <= UDP_HEADER.size:
+            return None
+        try:
+            values = UDP_HEADER.unpack_from(datagram)
+        except struct.error:
+            return None
+        (
+            magic,
+            version,
+            codec,
+            sequence,
+            index,
+            count,
+            total_size,
+            _reserved,
+            width,
+            height,
+            media_ms,
+            host_ns,
+            go2_ns,
+            exposure_ms,
+            duration_ns,
+            rtt_ns,
+        ) = values
+        if (
+            magic != b"SUPF"
+            or version != UDP_VERSION
+            or not (1 <= width <= 8192 and 1 <= height <= 8192)
+            or count <= 0
+            or index >= count
+            or count > 16384
+            or len(datagram) - UDP_HEADER.size > UDP_MAX_FRAGMENT
+        ):
+            return None
+        if codec == CODEC_RAW_RGBA:
+            expected = width * height * 4
+            if total_size != expected or expected > MAX_RAW_FRAME:
+                return None
+        elif codec == CODEC_JPEG:
+            if not 1 <= total_size <= MAX_COMPRESSED_FRAME:
+                return None
+        else:
+            return None
+
+        current = time.monotonic() if now is None else float(now)
+        stale_sequences = [
+            key
+            for key, entry in self.frames.items()
+            if current - entry["updated"] > self.stale_after
+        ]
+        for key in stale_sequences:
+            self.frames.pop(key, None)
+
+        # Every fragment of one frame shares all fields except the chunk index.
+        header = values[:4] + values[5:]
+        entry = self.frames.get(sequence)
+        if entry is None:
+            entry = {
+                "header": header,
+                "fragments": {},
+                "updated": current,
+            }
+            self.frames[sequence] = entry
+            while len(self.frames) > self.max_pending:
+                self.frames.popitem(last=False)
+        elif entry["header"] != header:
+            self.frames.pop(sequence, None)
+            return None
+
+        entry["fragments"][index] = datagram[UDP_HEADER.size:]
+        entry["updated"] = current
+        if len(entry["fragments"]) != count:
+            return None
+        payload = b"".join(
+            entry["fragments"][part]
+            for part in range(count)
+        )
+        self.frames.pop(sequence, None)
+        if len(payload) != total_size:
+            return None
+        timing = {
+            "width": width,
+            "height": height,
+            "media_ms": media_ms,
+            "host_ns": host_ns,
+            "go2_ns": go2_ns,
+            "exposure_ms": exposure_ms,
+            "duration_ns": duration_ns,
+            "rtt_ns": rtt_ns,
+            "codec": "jpeg" if codec == CODEC_JPEG else "rgba",
+            "payload_size": total_size,
+        }
+        return payload, timing, codec
 
 
 class TimedPanoramaClient:
@@ -199,6 +309,123 @@ class TimedPanoramaClient:
         return bytes(chunks)
 
 
+class TimedPanoramaUdpClient(TimedPanoramaClient):
+    """Receive fragmented panorama frames using the SUPF v3 UDP protocol."""
+
+    transport_name = "udp"
+
+    def __init__(self, host, port, timeout):
+        super().__init__(host, port, timeout)
+        self._assembler = None
+        self._next_subscription = 0.0
+
+    def connect(self):
+        self.close()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            try:
+                sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    option,
+                    4 * 1024 * 1024,
+                )
+            except OSError:
+                pass
+        sock.connect((self.host, self.port))
+        sock.settimeout(self.timeout)
+        self.socket = sock
+        self._assembler = TimedPanoramaUdpAssembler(
+            stale_after=max(5.0, self.timeout * 2.0),
+        )
+        self._next_subscription = 0.0
+        self._send_subscription()
+
+    def _send_subscription(self):
+        if self.socket is None:
+            return
+        self.socket.send(UDP_SUBSCRIPTION_PACKET)
+        self._next_subscription = (
+            time.monotonic()
+            + min(
+                UDP_SUBSCRIPTION_INTERVAL,
+                max(0.25, self.timeout),
+            )
+        )
+
+    def _read_packet(self):
+        if self.socket is None:
+            self.connect()
+        deadline = time.monotonic() + max(2.0, self.timeout * 3.0)
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= self._next_subscription:
+                self._send_subscription()
+            try:
+                datagram = self.socket.recv(65535)
+            except socket.timeout:
+                continue
+            complete = self._assembler.offer(datagram, now=now)
+            if complete is not None:
+                return complete
+        raise TimeoutError("timed panorama UDP frame timed out")
+
+
+class AutoTimedPanoramaClient:
+    """Use legacy TCP when listening, otherwise use the current UDP server."""
+
+    def __init__(self, host, port, timeout, transport="auto"):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.transport = transport
+        self.client = None
+
+    @property
+    def transport_name(self):
+        if self.client is None:
+            return self.transport
+        return getattr(
+            self.client,
+            "transport_name",
+            "tcp",
+        )
+
+    def connect(self):
+        self.close()
+        if self.transport in ("auto", "tcp"):
+            tcp = TimedPanoramaClient(
+                self.host,
+                self.port,
+                self.timeout,
+            )
+            try:
+                tcp.connect()
+            except OSError:
+                if self.transport == "tcp":
+                    raise
+            else:
+                self.client = tcp
+                return
+        udp = TimedPanoramaUdpClient(
+            self.host,
+            self.port,
+            self.timeout,
+        )
+        udp.connect()
+        self.client = udp
+
+    def read(self):
+        return self.client.read()
+
+    def read_encoded(self):
+        return self.client.read_encoded()
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+
+
 class PanoramaCameraRelay(Node):
     def __init__(
         self,
@@ -216,6 +443,7 @@ class PanoramaCameraRelay(Node):
         max_source_age=5.0,
         fallback_host=None,
         fallback_port=0,
+        transport="auto",
     ):
         super().__init__("go2_panorama_relay")
         self.host = host
@@ -229,6 +457,7 @@ class PanoramaCameraRelay(Node):
         self.max_source_age = max_source_age
         self.fallback_host = fallback_host
         self.fallback_port = fallback_port
+        self.transport = transport
         self.stop_event = threading.Event()
         self.frame_lock = threading.Lock()
         self.pending_frame = None
@@ -270,12 +499,13 @@ class PanoramaCameraRelay(Node):
             self._publish_pending,
         )
         self.get_logger().info(
-            "panorama TCP %s:%d -> %s (%s)"
+            "panorama stream %s:%d -> %s (%s, transport=%s)"
             % (
                 host,
                 port,
                 compressed_topic if compressed_passthrough else raw_topic,
                 "JPEG passthrough" if compressed_passthrough else "decoded",
+                transport,
             )
         )
 
@@ -300,10 +530,11 @@ class PanoramaCameraRelay(Node):
         endpoint_index = 0
         while not self.stop_event.is_set() and rclpy.ok():
             host, port = endpoints[endpoint_index]
-            client = TimedPanoramaClient(
+            client = AutoTimedPanoramaClient(
                 host,
                 port,
                 self.timeout,
+                self.transport,
             )
             try:
                 client.connect()
@@ -341,9 +572,10 @@ class PanoramaCameraRelay(Node):
                         self.pending_frame = pending
                     if now - self.last_frame_log_at >= 30.0:
                         self.get_logger().info(
-                            "panorama frame received: %dx%d "
+                            "panorama frame received over %s: %dx%d "
                             "source_age=%.2fs"
                             % (
+                                client.transport_name.upper(),
                                 timing["width"],
                                 timing["height"],
                                 source_age,
@@ -579,6 +811,15 @@ def main():
         ),
     )
     parser.add_argument(
+        "--transport",
+        choices=("auto", "tcp", "udp"),
+        default=os.environ.get("SCAN_PANORAMA_TRANSPORT", "auto"),
+        help=(
+            "panorama stream transport; auto uses TCP when listening "
+            "and otherwise falls back to the current SUPF v3 UDP stream"
+        ),
+    )
+    parser.add_argument(
         "--max-source-age",
         type=float,
         default=float(
@@ -633,6 +874,7 @@ def main():
         args.max_source_age,
         args.fallback_host,
         args.fallback_port,
+        args.transport,
     )
     try:
         rclpy.spin(node)

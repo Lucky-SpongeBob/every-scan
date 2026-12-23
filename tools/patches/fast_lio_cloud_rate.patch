@@ -1,0 +1,42 @@
+diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -855,6 +855,7 @@
+         this->declare_parameter<bool>("publish.scan_publish_en", true);
+         this->declare_parameter<bool>("publish.dense_publish_en", true);
+         this->declare_parameter<bool>("publish.scan_bodyframe_pub_en", true);
++        this->declare_parameter<int>("publish.scan_publish_divisor", 1);
+         this->declare_parameter<int>("max_iteration", 4);
+         this->declare_parameter<string>("map_file_path", "");
+         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
+@@ -896,6 +897,8 @@
+         this->get_parameter_or<bool>("publish.scan_publish_en", scan_pub_en, true);
+         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
+         this->get_parameter_or<bool>("publish.scan_bodyframe_pub_en", scan_body_pub_en, true);
++        this->get_parameter_or<int>("publish.scan_publish_divisor", scan_pub_divisor, 1);
++        if (scan_pub_divisor < 1) scan_pub_divisor = 1;
+         this->get_parameter_or<int>("max_iteration", NUM_MAX_ITERATIONS, 4);
+         this->get_parameter_or<string>("map_file_path", map_file_path, "");
+         this->get_parameter_or<string>("common.lid_topic", lid_topic, "/livox/lidar");
+@@ -1349,8 +1351,10 @@
+             
+             /******* Publish points *******/
+             if (path_en)                         publish_path(pubPath_);
+-            if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
+-            if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
++            if (scan_pub_en && scan_pub_counter++ % scan_pub_divisor == 0) {
++                publish_frame_world(pubLaserCloudFull_);
++                if (scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
++            }
+             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
+             // if (map_pub_en) publish_map(pubLaserCloudMap_);
+ 
+@@ -1430,6 +1438,8 @@
+     bool last_published_health_ = false;
+ 
+     bool effect_pub_en = false, map_pub_en = false;
++    int scan_pub_divisor = 1;
++    std::uint64_t scan_pub_counter = 0;
+     int effect_feat_num = 0, frame_num = 0;
+     double deltaT, deltaR, aver_time_consu = 0, aver_time_icp = 0, aver_time_match = 0, aver_time_incre = 0, aver_time_solve = 0, aver_time_const_H_time = 0;
+     bool flg_EKF_converged, EKF_stop_flg = 0;

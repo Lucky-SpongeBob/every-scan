@@ -8,9 +8,12 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from hsgm_bev import (  # noqa: E402
+    HSGM_CANDIDATE_OUTLINE_RADIUS,
+    HSGM_CANDIDATE_OUTLINE_THICKNESS,
     HSGM_OBSTACLE_BGR,
     HSGM_WALKABLE_BGR,
     SEMANTIC_GEOMETRIC_BEV_TITLE,
+    annotate_hsgm,
     build_hsgm_candidates,
     hsgm_pixel_to_world,
     render_hsgm_base,
@@ -226,6 +229,95 @@ def test_geometry_render_uses_only_supplied_fused_candidates():
     )
     assert empty_meta["candidates"] == []
     assert not np.array_equal(rendered, empty)
+
+
+def test_geometry_render_marks_detected_target_and_safe_observation():
+    image, meta = _synthetic_global_bev()
+    detected_target = {
+        "label": "饮水机",
+        "confidence": 0.95,
+        "world_xyz": [-2.5, 0.0, 0.0],
+        "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+    }
+    observation_world = [-3.6, 0.0]
+
+    rendered, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        target_world=observation_world,
+        build_candidates=False,
+        include_semantics=False,
+        detected_target=detected_target,
+        target_label="OBSERVE",
+    )
+    empty, empty_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+    )
+
+    assert not np.array_equal(rendered, empty)
+    assert output_meta["detected_target"]["label"] == "饮水机"
+    assert output_meta["detected_target"]["world_xyz"] == [-2.5, 0.0, 0.0]
+    assert output_meta["target_world_xyz"] == [-3.6, 0.0]
+    assert output_meta["target_label"] == "OBSERVE"
+    assert "detected_target" not in empty_meta
+
+
+def test_global_candidate_markers_are_compact_numbered_points():
+    image, meta = _synthetic_global_bev()
+    canvas, layout, _ = render_hsgm_base(
+        image,
+        meta,
+        output_size=768,
+    )
+    pixel = world_to_hsgm_pixel(-3.0, -3.0, layout)
+    assert pixel is not None
+    candidate = {
+        "id": 12,
+        "canvas_u": pixel[0],
+        "canvas_v": pixel[1],
+    }
+
+    annotated = annotate_hsgm(
+        canvas,
+        layout,
+        [],
+        [candidate],
+        include_semantics=False,
+        trajectory=[],
+    )
+
+    u = int(round(pixel[0]))
+    v = int(round(pixel[1]))
+    margin = 18
+    y0 = max(0, v - margin)
+    y1 = min(annotated.shape[0], v + margin + 1)
+    x0 = max(0, u - margin)
+    x1 = min(annotated.shape[1], u + margin + 1)
+    changed = np.any(
+        annotated[y0:y1, x0:x1] != canvas[y0:y1, x0:x1],
+        axis=2,
+    )
+    changed_y, changed_x = np.nonzero(changed)
+    radii = np.hypot(
+        changed_x + x0 - u,
+        changed_y + y0 - v,
+    )
+
+    assert changed_y.size > 0
+    assert (
+        float(radii.max())
+        <= HSGM_CANDIDATE_OUTLINE_RADIUS
+        + HSGM_CANDIDATE_OUTLINE_THICKNESS
+        + 2.0
+    )
+    assert changed_y.size < 300
 
 
 def test_geometry_render_draws_approved_goal_history():

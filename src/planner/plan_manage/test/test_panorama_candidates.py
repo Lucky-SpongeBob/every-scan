@@ -4,6 +4,7 @@ import sys
 
 import cv2
 import numpy as np
+import pytest
 import yaml
 
 
@@ -14,7 +15,10 @@ from panorama_candidates import (  # noqa: E402
     PanoramaCalibration,
     annotate_panorama_candidates,
     build_panorama_candidates,
+    estimate_panorama_bbox_lidar_range,
     load_panorama_calibration,
+    panorama_bbox_to_local_at_range,
+    panorama_bbox_to_local_ground,
     project_panorama_candidates,
     project_body_points_to_panorama,
     transform_panorama_calibration,
@@ -476,6 +480,103 @@ def test_calibrated_candidate_projection_preserves_ids_and_metadata():
         item["panorama_y"] > 0.5
         for item in projected
     )
+
+
+def test_panorama_target_box_bottom_inverts_ground_projection():
+    calibration = _aligned_test_calibration()
+    point = np.asarray([2.0, 1.5, -0.45], dtype=np.float64)
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        [point],
+    )
+    assert valid[0]
+    u_norm = float(u[0]) / float(calibration.width)
+    v_norm = float(v[0]) / float(calibration.height - 1)
+
+    recovered = panorama_bbox_to_local_ground(
+        calibration,
+        [u_norm - 0.02, v_norm - 0.12, u_norm + 0.02, v_norm],
+        ground_height_m=-0.45,
+    )
+
+    assert recovered is not None
+    assert np.allclose(recovered, point, atol=1e-6)
+
+
+def test_panorama_target_ray_rejects_non_floor_intersection():
+    calibration = _aligned_test_calibration()
+    # Looking above the horizon can never justify a floor target position.
+    assert (
+        panorama_bbox_to_local_ground(
+            calibration,
+            [0.48, 0.10, 0.52, 0.25],
+            ground_height_m=-0.45,
+        )
+        is None
+    )
+
+
+def test_panorama_target_range_uses_lidar_points_inside_box():
+    calibration = _aligned_test_calibration()
+    close_points = np.asarray(
+        [
+            [0.48 + 0.01 * index, -0.04 + 0.01 * index, -0.10]
+            for index in range(12)
+        ],
+        dtype=np.float64,
+    )
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        close_points,
+    )
+    assert valid.all()
+    u_norm = u / float(calibration.width)
+    v_norm = v / float(calibration.height)
+    bbox = [
+        float(np.min(u_norm)) - 0.02,
+        float(np.min(v_norm)) - 0.04,
+        float(np.max(u_norm)) + 0.02,
+        float(np.max(v_norm)) + 0.04,
+    ]
+
+    estimate = estimate_panorama_bbox_lidar_range(
+        calibration,
+        bbox,
+        close_points,
+        calibration.width,
+        calibration.height,
+    )
+
+    assert estimate is not None
+    assert estimate["source"] == "lidar_panorama_bbox"
+    assert 0.48 <= estimate["distance_m"] <= 0.60
+    assert estimate["point_count"] == len(close_points)
+
+
+def test_elevated_target_uses_measured_range_not_floor_intersection():
+    calibration = _aligned_test_calibration()
+    elevated_point = np.asarray([0.52, 0.0, -0.10], dtype=np.float64)
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        [elevated_point],
+    )
+    assert valid[0]
+    u_norm = float(u[0]) / float(calibration.width)
+    v_norm = float(v[0]) / float(calibration.height)
+
+    recovered = panorama_bbox_to_local_at_range(
+        calibration,
+        [u_norm - 0.02, v_norm - 0.08, u_norm + 0.02, v_norm],
+        horizontal_range_m=0.52,
+        ground_height_m=-0.45,
+    )
+
+    assert recovered is not None
+    assert math.hypot(recovered[0], recovered[1]) == pytest.approx(
+        0.52,
+        abs=1e-6,
+    )
+    assert recovered[2] == pytest.approx(-0.45)
 
 
 def test_transform_calibration_uses_base_from_body_matrix():

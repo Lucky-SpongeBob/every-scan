@@ -1,13 +1,13 @@
 [Unit]
 Description=Go2 shared LIO bridge
-After=go2-l1.service go2-fastlio.service
-Wants=go2-l1.service go2-fastlio.service
+After=go2-l1.service go2-fastlio.service go2-lio-pgo.service
+Wants=go2-l1.service go2-fastlio.service go2-lio-pgo.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=/home/unitree/SCAN-Planner
-ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch lio_bridge fastlio_bridge.launch.py
+ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch lio_bridge fastlio_bridge.launch.py odom_topic:=/LIO/pgo/odom input_health_topic:=/LIO/pgo/health
 Restart=always
 RestartSec=3
 TimeoutStopSec=15

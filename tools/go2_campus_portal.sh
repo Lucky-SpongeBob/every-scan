@@ -6,7 +6,10 @@ set -Eeuo pipefail
 CONFIG_FILE=${BJTU_CAMPUS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/bjtu-campus-portal.conf}
 INTERFACE=${BJTU_CAMPUS_INTERFACE:-wlan1}
 CONNECTION=${BJTU_CAMPUS_CONNECTION:-go2-uplink}
-CHECK_URL=${BJTU_CAMPUS_CHECK_URL:-http://connectivitycheck.gstatic.com/generate_204}
+# gstatic is blocked by some campus routes.  A China-hosted 204 endpoint keeps
+# the online/portal distinction reliable while still being intercepted by the
+# campus captive portal when authentication is actually required.
+CHECK_URL=${BJTU_CAMPUS_CHECK_URL:-http://connect.rom.miui.com/generate_204}
 PORTAL_URL=${BJTU_CAMPUS_PORTAL_URL:-http://login.bjtu.edu.cn/drcom/login}
 FORCE_LOGIN=0
 MODE=auto

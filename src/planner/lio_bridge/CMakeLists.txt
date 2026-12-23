@@ -11,12 +11,34 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(unitree_go QUIET)
 
-add_executable(lio_bridge_node src/lio_bridge_node.cpp)
+add_executable(lio_bridge_node
+  src/lio_bridge_node.cpp
+  src/bridge_core.cpp)
 ament_target_dependencies(
-  lio_bridge_node builtin_interfaces geometry_msgs nav_msgs rclcpp sensor_msgs tf2 tf2_ros)
+  lio_bridge_node builtin_interfaces geometry_msgs nav_msgs rclcpp sensor_msgs std_msgs tf2 tf2_ros)
+if(unitree_go_FOUND)
+  ament_target_dependencies(lio_bridge_node unitree_go)
+  target_compile_definitions(
+    lio_bridge_node PRIVATE LIO_BRIDGE_HAS_UNITREE_GO=1)
+endif()
+
+option(BUILD_TESTING "Build package tests" OFF)
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_bridge_core
+    test/bridge_core_test.cpp
+    src/bridge_core.cpp)
+  target_include_directories(test_bridge_core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  ament_target_dependencies(
+    test_bridge_core builtin_interfaces sensor_msgs tf2)
+  add_test(NAME bridge_core COMMAND test_bridge_core)
+endif()
 
 install(TARGETS lio_bridge_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})

@@ -15,7 +15,7 @@ from urllib.request import urlopen
 import cv2
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import Point, PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -52,7 +52,10 @@ from local_bev_fusion import (
 from panorama_candidates import (
     annotate_panorama_candidates,
     build_panorama_candidates,
+    estimate_panorama_bbox_lidar_range,
     load_panorama_calibration,
+    panorama_bbox_to_local_ground,
+    panorama_bbox_to_local_at_range,
     panorama_ground_evidence,
     project_panorama_candidates,
     transform_panorama_calibration,
@@ -527,6 +530,94 @@ def annotate_temporal_image(image, label, stamp, age_s):
     return annotated
 
 
+_CJK_FONT_CANDIDATES = (
+    (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        2,
+    ),
+    (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        2,
+    ),
+    # DroidSansFallbackFull contains CJK glyphs but lacks a complete Latin
+    # alphabet and digits.  Keep it only as the final fallback; using it
+    # first turns "TRACK" and "95%" into tofu boxes beside the Chinese label.
+    (
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        0,
+    ),
+)
+
+
+def _load_cjk_label_font(font_size):
+    """Load a font whose base face covers Chinese, Latin and digits."""
+    from PIL import ImageFont
+
+    for path, face_index in _CJK_FONT_CANDIDATES:
+        if not os.path.isfile(path):
+            continue
+        try:
+            return ImageFont.truetype(
+                path,
+                int(font_size),
+                index=int(face_index),
+            )
+        except (OSError, TypeError, ValueError):
+            continue
+    raise OSError("no mixed-script label font")
+
+
+def _draw_unicode_label(image, text, origin, color_bgr, font_size=18):
+    """Draw a compact label with non-ASCII class names when Pillow is present."""
+    height, width = image.shape[:2]
+    x = max(2, min(width - 8, int(round(origin[0]))))
+    y = max(2, min(height - 8, int(round(origin[1]))))
+    try:
+        from PIL import Image as PillowImage
+        from PIL import ImageDraw
+
+        font = _load_cjk_label_font(font_size)
+        text_width, text_height = font.getsize(str(text))
+        panel_width = min(width - x, int(text_width) + 14)
+        panel_height = min(height - y, int(text_height) + 10)
+        panel_rgb = PillowImage.new(
+            "RGB",
+            (panel_width, panel_height),
+            (18, 18, 20),
+        )
+        draw = ImageDraw.Draw(panel_rgb)
+        rgb = tuple(int(value) for value in reversed(color_bgr))
+        draw.text((7, 4), str(text), font=font, fill=rgb)
+        panel = np.asarray(panel_rgb)[:, :, ::-1]
+        image[y:y + panel_height, x:x + panel_width] = panel
+        cv2.rectangle(
+            image,
+            (x, y),
+            (x + panel_width - 1, y + panel_height - 1),
+            color_bgr,
+            1,
+            cv2.LINE_AA,
+        )
+        return image
+    except Exception:
+        fallback = str(text).encode(
+            "ascii",
+            errors="replace",
+        ).decode("ascii")
+        fallback = fallback.replace("?", "").strip() or "TARGET"
+        cv2.putText(
+            image,
+            fallback[:38],
+            (x + 4, min(height - 4, y + int(font_size))),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            max(0.42, float(font_size) / 34.0),
+            color_bgr,
+            2,
+            cv2.LINE_AA,
+        )
+        return image
+
+
 def annotate_panorama_for_vlm(
     image,
     stamp,
@@ -534,6 +625,7 @@ def annotate_panorama_for_vlm(
     candidates=None,
     selected_candidate=None,
     candidate_label_prefix="",
+    target_boxes=None,
 ):
     annotated = image.copy()
     height, width = annotated.shape[:2]
@@ -591,6 +683,95 @@ def annotate_panorama_for_vlm(
             2,
             cv2.LINE_AA,
         )
+    for target in target_boxes or []:
+        if not isinstance(target, dict):
+            continue
+        bbox = target.get(
+            "bbox_norm",
+            target.get("bbox"),
+        )
+        try:
+            left, top, right, bottom = (
+                float(value) for value in bbox
+            )
+        except (TypeError, ValueError):
+            continue
+        if not all(
+            math.isfinite(value)
+            for value in (left, top, right, bottom)
+        ):
+            continue
+        if right <= left or bottom <= top:
+            continue
+        x1 = int(round(min(1.0, max(0.0, left)) * (width - 1)))
+        y1 = int(round(min(1.0, max(0.0, top)) * (height - 1)))
+        x2 = int(round(min(1.0, max(0.0, right)) * (width - 1)))
+        y2 = int(round(min(1.0, max(0.0, bottom)) * (height - 1)))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        color = (
+            (40, 225, 80)
+            if target.get("tracked", False)
+            else (35, 190, 255)
+        )
+        thickness = 3 if width >= 900 else 2
+        cv2.rectangle(
+            annotated,
+            (x1, y1),
+            (x2, y2),
+            (15, 15, 18),
+            thickness + 3,
+            cv2.LINE_AA,
+        )
+        cv2.rectangle(
+            annotated,
+            (x1, y1),
+            (x2, y2),
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+        center_x = (x1 + x2) // 2
+        cv2.drawMarker(
+            annotated,
+            (center_x, y2),
+            color,
+            cv2.MARKER_CROSS,
+            max(12, min(24, width // 60)),
+            thickness,
+            cv2.LINE_AA,
+        )
+        label = str(
+            target.get(
+                "label",
+                target.get("class", "target"),
+            )
+        )[:32]
+        confidence = max(
+            0.0,
+            min(1.0, float(target.get("confidence", 0.0))),
+        )
+        prefix = "TRACK" if target.get("tracked", False) else "TARGET"
+        text = "%s: %s %.0f%%" % (
+            prefix,
+            label,
+            confidence * 100.0,
+        )
+        label_y = (
+            y1 - 8
+            if y1 > bar_height + 30
+            else min(height - 30, y2 + 8)
+        )
+        _draw_unicode_label(
+            annotated,
+            text,
+            (
+                max(8, min(width - 260, x1)),
+                max(bar_height + 4, label_y),
+            ),
+            color,
+            font_size=max(16, min(22, width // 58)),
+        )
     if candidates or selected_candidate:
         annotated = annotate_panorama_candidates(
             annotated,
@@ -617,30 +798,30 @@ def annotate_hsgm_candidate_prefixes(
             candidate_id = int(candidate["id"])
         except (KeyError, TypeError, ValueError):
             continue
-        radius = 15
+        radius = 9
         cv2.circle(
             annotated,
             (u, v),
             radius,
             (18, 20, 24),
-            -1,
+            2,
             cv2.LINE_AA,
         )
         cv2.circle(
             annotated,
             (u, v),
-            radius,
+            radius - 1,
             (255, 225, 30),
-            3,
+            -1,
             cv2.LINE_AA,
         )
         text = "%s%d" % (prefix, candidate_id)
-        scale = 0.40 if len(text) > 2 else 0.48
+        scale = 0.24 if len(text) > 2 else 0.30
         size = cv2.getTextSize(
             text,
             cv2.FONT_HERSHEY_SIMPLEX,
             scale,
-            2,
+            1,
         )[0]
         cv2.putText(
             annotated,
@@ -651,8 +832,8 @@ def annotate_hsgm_candidate_prefixes(
             ),
             cv2.FONT_HERSHEY_SIMPLEX,
             scale,
-            (250, 250, 250),
-            2,
+            (18, 20, 24),
+            1,
             cv2.LINE_AA,
         )
     return annotated
@@ -729,6 +910,245 @@ def parse_agent_candidate_choice(decision):
             except ValueError:
                 candidate_id = None
     return source, candidate_id
+
+
+def parse_panorama_target_detection(
+    decision,
+    image_width=None,
+    image_height=None,
+):
+    """Normalize the VLM's optional detected object and panorama box."""
+    if not isinstance(decision, dict):
+        return None
+    raw = None
+    for key in (
+        "detected_target",
+        "target_detection",
+        "detected_object",
+    ):
+        if key in decision:
+            raw = decision[key]
+            break
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    label = str(
+        raw.get(
+            "label",
+            raw.get("class", raw.get("name", "")),
+        )
+        or ""
+    ).strip()
+    if not label:
+        return None
+    label = " ".join(label.split())[:48]
+    try:
+        confidence = float(
+            raw.get("confidence", raw.get("score", 0.0))
+        )
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(confidence):
+        return None
+    confidence = max(0.0, min(1.0, confidence))
+
+    bbox = raw.get(
+        "bbox_norm",
+        raw.get("bbox_xyxy", raw.get("bbox")),
+    )
+    if isinstance(bbox, dict):
+        left = bbox.get("left", bbox.get("x1"))
+        top = bbox.get("top", bbox.get("y1"))
+        right = bbox.get("right", bbox.get("x2"))
+        bottom = bbox.get("bottom", bbox.get("y2"))
+        bbox = [left, top, right, bottom]
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        left, top, right, bottom = (
+            float(value) for value in bbox
+        )
+    except (TypeError, ValueError):
+        return None
+    if not all(
+        math.isfinite(value)
+        for value in (left, top, right, bottom)
+    ):
+        return None
+    if (
+        max(left, top, right, bottom) > 1.0
+        and image_width is not None
+        and image_height is not None
+    ):
+        try:
+            width = int(image_width)
+            height = int(image_height)
+        except (TypeError, ValueError):
+            return None
+        if width < 2 or height < 2:
+            return None
+        left /= float(width)
+        right /= float(width)
+        top /= float(height)
+        bottom /= float(height)
+    if any(
+        value < -0.01 or value > 1.01
+        for value in (left, top, right, bottom)
+    ):
+        return None
+    left = min(1.0, max(0.0, left))
+    top = min(1.0, max(0.0, top))
+    right = min(1.0, max(0.0, right))
+    bottom = min(1.0, max(0.0, bottom))
+    if right - left < 0.005 or bottom - top < 0.005:
+        return None
+    detection = {
+        "label": label,
+        "confidence": round(confidence, 4),
+        "bbox_norm": [
+            round(left, 6),
+            round(top, 6),
+            round(right, 6),
+            round(bottom, 6),
+        ],
+    }
+    raw_distance = raw.get(
+        "estimated_distance_m",
+        raw.get("distance_to_robot_m"),
+    )
+    try:
+        raw_distance = float(raw_distance)
+    except (TypeError, ValueError):
+        raw_distance = None
+    if (
+        raw_distance is not None
+        and math.isfinite(raw_distance)
+        and 0.05 <= raw_distance <= 50.0
+    ):
+        detection["estimated_distance_m"] = round(
+            raw_distance,
+            3,
+        )
+    return detection
+
+
+def parse_object_search_response(
+    decision,
+    requested_name,
+    image_width=None,
+    image_height=None,
+):
+    """Validate the VLM's response to a one-shot object search.
+
+    A positive answer is accepted only when it has a matching, usable
+    panorama box.  A negative answer is rejected when it also fabricates a
+    detection box.  This keeps the search result fail-closed instead of
+    turning contradictory model output into a navigation target.
+    """
+    if not isinstance(decision, dict):
+        return None
+    requested = " ".join(str(requested_name or "").split())[:64]
+    if not requested:
+        return None
+
+    exists_value = decision.get(
+        "object_exists",
+        decision.get("exists"),
+    )
+    if isinstance(exists_value, bool):
+        object_exists = exists_value
+    elif isinstance(exists_value, (int, float)) and math.isfinite(
+        float(exists_value)
+    ) and float(exists_value) in (0.0, 1.0):
+        object_exists = bool(exists_value)
+    elif isinstance(exists_value, str):
+        normalized = exists_value.strip().lower()
+        if normalized in ("true", "yes", "1", "存在"):
+            object_exists = True
+        elif normalized in ("false", "no", "0", "不存在"):
+            object_exists = False
+        else:
+            return None
+    else:
+        return None
+
+    try:
+        confidence = float(decision.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(confidence):
+        return None
+    confidence = max(0.0, min(1.0, confidence))
+    reason = " ".join(
+        str(decision.get("reason", "") or "").split()
+    )[:180]
+
+    detection = parse_panorama_target_detection(
+        decision,
+        image_width=image_width,
+        image_height=image_height,
+    )
+    if not object_exists:
+        if detection is not None:
+            return None
+        return {
+            "object_exists": False,
+            "answer": "不存在",
+            "object_name": requested,
+            "confidence": round(confidence, 4),
+            "reason": reason or "当前全景中没有看到所查询的对象",
+            "detected_target": None,
+        }
+
+    if detection is None:
+        return None
+    expected_label = "".join(requested.split()).casefold()
+    detected_label = "".join(
+        detection["label"].split()
+    ).casefold()
+    if detected_label != expected_label:
+        return None
+
+    estimated_distance_m = None
+    raw_detection = decision.get("detected_target")
+    for container in (decision, raw_detection):
+        if not isinstance(container, dict):
+            continue
+        raw_distance = container.get(
+            "estimated_distance_m",
+            container.get("distance_to_robot_m"),
+        )
+        if raw_distance is None:
+            continue
+        try:
+            value = float(raw_distance)
+        except (TypeError, ValueError):
+            continue
+        if (
+            math.isfinite(value)
+            and 0.05 <= value <= 50.0
+        ):
+            estimated_distance_m = round(value, 3)
+            break
+    if estimated_distance_m is not None:
+        detection["estimated_distance_m"] = estimated_distance_m
+
+    # Prefer the conservative value when both the response and the nested
+    # detection carry a confidence score.
+    detection["confidence"] = round(
+        min(confidence, float(detection["confidence"])),
+        4,
+    )
+    return {
+        "object_exists": True,
+        "answer": "存在",
+        "object_name": requested,
+        "confidence": detection["confidence"],
+        "reason": reason or "当前全景中可见所查询的对象",
+        "detected_target": detection,
+    }
 
 
 def parse_instruction_decomposition(decision):
@@ -898,6 +1318,254 @@ def fused_candidates_to_world(candidates, robot_pose):
             }
         )
     return world_candidates
+
+
+def choose_safe_observation_candidate(
+    candidates,
+    robot_pose,
+    target_world,
+    *,
+    standoff_m=1.10,
+    min_target_clearance_m=None,
+):
+    """Choose a validated route candidate for safely observing a target.
+
+    The target footprint is never used directly as an A* goal.  Instead, the
+    ideal observation position is one standoff radius in front of the target
+    on the robot-facing side, and the closest already validated, connected
+    route candidate is selected.  When the target is beyond the local
+    candidate horizon this naturally chooses the safe waypoint making the
+    most useful progress toward it.
+    """
+    items = [
+        dict(item)
+        for item in (candidates or [])
+        if isinstance(item, dict)
+    ]
+    try:
+        reported_standoff = round(float(standoff_m), 3)
+    except (TypeError, ValueError):
+        reported_standoff = None
+    summary = {
+        "available": False,
+        "reason": "no_candidates",
+        "standoff_m": reported_standoff,
+        "candidate_count": len(items),
+        "selected_candidate_id": None,
+        "target_distance_m": None,
+        "ideal_observation_xyz": None,
+    }
+    if not items:
+        return None, summary
+    try:
+        robot_x, robot_y, robot_yaw = (
+            float(value) for value in robot_pose[:3]
+        )
+        target_x, target_y = (
+            float(target_world[0]),
+            float(target_world[1]),
+        )
+        target_z = (
+            float(target_world[2])
+            if len(target_world) > 2
+            else 0.0
+        )
+        standoff = float(standoff_m)
+    except (IndexError, TypeError, ValueError):
+        summary["reason"] = "invalid_pose_or_target"
+        return None, summary
+    if not all(
+        math.isfinite(value)
+        for value in (
+            robot_x,
+            robot_y,
+            robot_yaw,
+            target_x,
+            target_y,
+            target_z,
+            standoff,
+        )
+    ) or standoff <= 0.0:
+        summary["reason"] = "invalid_pose_or_target"
+        return None, summary
+
+    target_range = math.hypot(
+        target_x - robot_x,
+        target_y - robot_y,
+    )
+    if target_range <= 1e-4:
+        summary["reason"] = "target_at_robot"
+        return None, summary
+    approach_x = (target_x - robot_x) / target_range
+    approach_y = (target_y - robot_y) / target_range
+    ideal_observation = np.array(
+        [
+            target_x - approach_x * standoff,
+            target_y - approach_y * standoff,
+            target_z,
+        ],
+        dtype=np.float64,
+    )
+    minimum_target_clearance = (
+        max(0.60, standoff * 0.55)
+        if min_target_clearance_m is None
+        else max(0.0, float(min_target_clearance_m))
+    )
+    summary.update(
+        {
+            "available": True,
+            "reason": "no_safe_candidate",
+            "target_distance_m": round(target_range, 3),
+            "minimum_target_clearance_m": round(
+                minimum_target_clearance,
+                3,
+            ),
+            "ideal_observation_xyz": [
+                round(float(value), 4)
+                for value in ideal_observation
+            ],
+        }
+    )
+
+    cos_yaw = math.cos(robot_yaw)
+    sin_yaw = math.sin(robot_yaw)
+    evaluated = []
+    for item in items:
+        try:
+            if (
+                item.get("world_x") is not None
+                and item.get("world_y") is not None
+            ):
+                world_x = float(item["world_x"])
+                world_y = float(item["world_y"])
+            else:
+                forward = float(item["forward_m"])
+                left = float(item["left_m"])
+                world_x = (
+                    robot_x
+                    + forward * cos_yaw
+                    - left * sin_yaw
+                )
+                world_y = (
+                    robot_y
+                    + forward * sin_yaw
+                    + left * cos_yaw
+                )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(world_x) or not math.isfinite(world_y):
+            continue
+        dx = world_x - robot_x
+        dy = world_y - robot_y
+        robot_distance = math.hypot(dx, dy)
+        if robot_distance <= 0.16:
+            continue
+        progress = dx * approach_x + dy * approach_y
+        lateral = abs(dx * approach_y - dy * approach_x)
+        target_distance = math.hypot(
+            world_x - target_x,
+            world_y - target_y,
+        )
+        ideal_distance = math.hypot(
+            world_x - float(ideal_observation[0]),
+            world_y - float(ideal_observation[1]),
+        )
+        try:
+            clearance = float(item.get("clearance_m", 0.0))
+        except (TypeError, ValueError):
+            clearance = 0.0
+        if not math.isfinite(clearance):
+            clearance = 0.0
+        lateral_limit = max(0.55, 0.26 * target_range)
+        excess_lateral = max(0.0, lateral - lateral_limit)
+        backward_penalty = max(0.0, -progress) * 0.50
+        behind_target_penalty = (
+            max(0.0, progress - target_range) * 0.65
+        )
+        score = (
+            ideal_distance
+            + excess_lateral * 1.8
+            + backward_penalty
+            + behind_target_penalty
+            - min(clearance, 1.0) * 0.20
+        )
+        evaluation = {
+            "item": item,
+            "world_x": world_x,
+            "world_y": world_y,
+            "distance_to_ideal_m": ideal_distance,
+            "target_distance_m": target_distance,
+            "progress_m": progress,
+            "lateral_m": lateral,
+            "clearance_m": clearance,
+            "score": score,
+            "safe_standoff": (
+                target_distance >= minimum_target_clearance
+                and robot_distance >= 0.20
+            ),
+        }
+        if evaluation["safe_standoff"]:
+            evaluated.append(evaluation)
+
+    if not evaluated:
+        summary["reason"] = "no_candidate_outside_target_clearance"
+        return None, summary
+    selected_evaluation = min(
+        evaluated,
+        key=lambda value: (
+            value["score"],
+            int(value["item"].get("id", 999999)),
+        ),
+    )
+    selected = dict(selected_evaluation["item"])
+    selected["observation_goal"] = True
+    selected["observation_world_xy"] = [
+        round(selected_evaluation["world_x"], 4),
+        round(selected_evaluation["world_y"], 4),
+    ]
+    selected["observation_target_distance_m"] = round(
+        selected_evaluation["target_distance_m"],
+        3,
+    )
+    selected["observation_progress_m"] = round(
+        selected_evaluation["progress_m"],
+        3,
+    )
+    selected["observation_lateral_m"] = round(
+        selected_evaluation["lateral_m"],
+        3,
+    )
+    selected["observation_standoff_m"] = round(standoff, 3)
+    summary.update(
+        {
+            "reason": "safe_observation_candidate",
+            "selected_candidate_id": int(
+                selected.get("id", -1)
+            ),
+            "selected_world_xyz": [
+                round(selected_evaluation["world_x"], 4),
+                round(selected_evaluation["world_y"], 4),
+                round(target_z, 4),
+            ],
+            "selected_target_distance_m": round(
+                selected_evaluation["target_distance_m"],
+                3,
+            ),
+            "selected_ideal_distance_m": round(
+                selected_evaluation["distance_to_ideal_m"],
+                3,
+            ),
+            "selected_lateral_m": round(
+                selected_evaluation["lateral_m"],
+                3,
+            ),
+            "selected_clearance_m": round(
+                selected_evaluation["clearance_m"],
+                3,
+            ),
+        }
+    )
+    return selected, summary
 
 
 def global_bev_local_sampling_mask(
@@ -2203,6 +2871,13 @@ class VlmPixelShadow(Node):
         self.panorama_candidate_source = ""
         self.panorama_candidate_revision = None
         self.selected_panorama_target = None
+        self.detected_target = None
+        # A VLM box is valid visual evidence even when its floor contact
+        # cannot be projected into the LiDAR map.  Keep the two states
+        # separate so a mapping failure never erases the visible box.
+        self.panorama_detected_box = None
+        self.detected_target_revision = 0
+        self.last_observation_selection = {}
         # Session-only spatial memory of goals that were approved and sent to
         # SCAN.  It never changes the current-frame fused/HSGM maps.
         self.spatial_memory = []
@@ -2280,6 +2955,7 @@ class VlmPixelShadow(Node):
         self.panorama_overlay_last_frame_stamp_ns = None
         self.panorama_overlay_last_candidate_revision = None
         self.panorama_overlay_last_selected_key = None
+        self.panorama_overlay_last_target_revision = None
         self.panorama_overlay_stop_event = threading.Event()
         self.panorama_overlay_wake_event = threading.Event()
         self.panorama_overlay_thread = None
@@ -2854,6 +3530,1937 @@ class VlmPixelShadow(Node):
             "header": header,
             "age_s": age_s,
         }
+
+    def clear_detected_target(self):
+        with self.lock:
+            had_target = (
+                getattr(self, "detected_target", None) is not None
+            )
+            had_visual_box = (
+                getattr(self, "panorama_detected_box", None)
+                is not None
+            )
+            self.detected_target = None
+            self.panorama_detected_box = None
+            self.last_observation_selection = {}
+            self.hsgm_display_target = None
+            if had_target or had_visual_box:
+                self.detected_target_revision = int(
+                    getattr(self, "detected_target_revision", 0)
+                ) + 1
+        if had_target or had_visual_box:
+            wake_event = getattr(
+                self,
+                "panorama_overlay_wake_event",
+                None,
+            )
+            if wake_event is not None:
+                wake_event.set()
+        return had_target
+
+    def remember_panorama_detection_box(
+        self,
+        detection,
+        panorama_snapshot,
+    ):
+        """Persist the VLM's image-space box independently of 3-D mapping."""
+        if not isinstance(detection, dict):
+            return None
+        panorama_stamp_ns = None
+        if (
+            isinstance(panorama_snapshot, dict)
+            and panorama_snapshot.get("header") is not None
+        ):
+            panorama_stamp_ns = stamp_ns(
+                panorama_snapshot["header"].stamp
+            )
+        box = {
+            "label": str(detection.get("label", "target")),
+            "confidence": float(
+                detection.get("confidence", 0.0)
+            ),
+            "bbox_norm": [
+                float(value)
+                for value in detection.get("bbox_norm") or []
+            ],
+            "panorama_frame_stamp_ns": panorama_stamp_ns,
+            "tracked": False,
+        }
+        with self.lock:
+            self.panorama_detected_box = box
+            self.detected_target_revision = int(
+                getattr(self, "detected_target_revision", 0)
+            ) + 1
+        wake_event = getattr(
+            self,
+            "panorama_overlay_wake_event",
+            None,
+        )
+        if wake_event is not None:
+            wake_event.set()
+        return dict(box)
+
+    def estimate_panorama_target_distance(
+        self,
+        detection,
+        panorama_snapshot,
+    ):
+        """Estimate target range before deciding whether map projection is needed."""
+        if (
+            not isinstance(detection, dict)
+            or not isinstance(panorama_snapshot, dict)
+            or panorama_snapshot.get("image") is None
+        ):
+            return None
+        bbox = detection.get("bbox_norm")
+        image = panorama_snapshot["image"]
+        estimate = None
+        with self.lock:
+            cloud = getattr(self, "latest_cloud", None)
+            cloud_header = getattr(
+                self,
+                "latest_cloud_header",
+                None,
+            )
+            odom = getattr(self, "latest_odom", None)
+        if cloud is not None and cloud_header is not None:
+            try:
+                cloud_stamp = stamp_ns(cloud_header.stamp)
+                panorama_stamp = stamp_ns(
+                    panorama_snapshot["header"].stamp
+                )
+                maximum_age_ns = int(
+                    max(
+                        1.5,
+                        float(
+                            getattr(
+                                self.args,
+                                "panorama_max_age",
+                                3.0,
+                            )
+                        ),
+                    )
+                    * 1e9
+                )
+                cloud_fresh = (
+                    abs(cloud_stamp - panorama_stamp)
+                    <= maximum_age_ns
+                )
+                points = pointcloud_xyz(cloud)
+                if (
+                    cloud_fresh
+                    and points is not None
+                    and points.shape[0] >= 2
+                ):
+                    frame = str(
+                        getattr(cloud_header, "frame_id", "")
+                        or "body"
+                    ).lstrip("/")
+                    coordinate_mode = str(
+                        getattr(
+                            self.args,
+                            "fused_cloud_coordinate_frame",
+                            "body",
+                        )
+                        or "body"
+                    )
+                    calibration = None
+                    points_local = points
+                    if frame == "body" and coordinate_mode != "world":
+                        calibration = getattr(
+                            self,
+                            "panorama_calibration",
+                            None,
+                        )
+                    elif (
+                        coordinate_mode == "world"
+                        or frame in ("world", "map")
+                    ):
+                        if odom is not None:
+                            position = odom.pose.pose.position
+                            points_local = world_xyz_to_robot_local(
+                                points,
+                                float(position.x),
+                                float(position.y),
+                                yaw_from_quaternion(
+                                    odom.pose.pose.orientation
+                                ),
+                            )
+                            if points_local.size:
+                                points_local[:, 2] -= float(
+                                    position.z
+                                )
+                            calibration = (
+                                self.candidate_panorama_calibration()
+                            )
+                    else:
+                        target_frame = str(
+                            getattr(
+                                self.args,
+                                "distance_frame",
+                                "base",
+                            )
+                            or "base"
+                        ).lstrip("/")
+                        if frame == target_frame:
+                            calibration = (
+                                self.candidate_panorama_calibration()
+                            )
+                    if calibration is not None:
+                        estimate = (
+                            estimate_panorama_bbox_lidar_range(
+                                calibration,
+                                bbox,
+                                points_local,
+                                image.shape[1],
+                                image.shape[0],
+                                min_range_m=0.25,
+                                max_range_m=float(
+                                    getattr(
+                                        self.args,
+                                        "panorama_target_max_range_m",
+                                        15.0,
+                                    )
+                                ),
+                            )
+                        )
+            except Exception as exc:
+                self.get_logger().warning(
+                    "Panorama target LiDAR depth estimate failed: %s"
+                    % exc
+                )
+
+        vlm_estimate = detection.get("estimated_distance_m")
+        try:
+            vlm_estimate = float(vlm_estimate)
+        except (TypeError, ValueError):
+            vlm_estimate = None
+        if vlm_estimate is not None:
+            if not (
+                math.isfinite(vlm_estimate)
+                and 0.05 <= vlm_estimate <= 50.0
+            ):
+                vlm_estimate = None
+        if estimate is not None:
+            if vlm_estimate is not None:
+                estimate["vlm_estimated_distance_m"] = round(
+                    vlm_estimate,
+                    3,
+                )
+        elif vlm_estimate is not None:
+            estimate = {
+                "distance_m": round(vlm_estimate, 3),
+                "source": "vlm_estimated",
+                "point_count": 0,
+                "cluster_point_count": 0,
+            }
+        if estimate is not None:
+            with self.lock:
+                box = getattr(
+                    self,
+                    "panorama_detected_box",
+                    None,
+                )
+                if isinstance(box, dict):
+                    box = dict(box)
+                    box.update(estimate)
+                    self.panorama_detected_box = box
+        return estimate
+
+    def update_detected_target_from_decision(
+        self,
+        decision,
+        panorama_snapshot,
+        *,
+        accept_near_target=False,
+    ):
+        """Persist one VLM panorama target and project its floor contact."""
+        detection = parse_panorama_target_detection(
+            decision,
+            image_width=(
+                None
+                if panorama_snapshot is None
+                else panorama_snapshot["image"].shape[1]
+            ),
+            image_height=(
+                None
+                if panorama_snapshot is None
+                else panorama_snapshot["image"].shape[0]
+            ),
+        )
+        if detection is None:
+            with self.lock:
+                existing = getattr(self, "detected_target", None)
+                return (
+                    None
+                    if existing is None
+                    else dict(existing)
+                )
+        min_confidence = float(
+            getattr(
+                self.args,
+                "panorama_target_min_confidence",
+                0.60,
+            )
+        )
+        if detection["confidence"] < min_confidence:
+            self.get_logger().warning(
+                "Ignoring low-confidence panorama target %s: "
+                "%.2f < %.2f"
+                % (
+                    detection["label"],
+                    detection["confidence"],
+                    min_confidence,
+                )
+            )
+            with self.lock:
+                existing = getattr(self, "detected_target", None)
+                return (
+                    None
+                    if existing is None
+                    else dict(existing)
+                )
+        # The image-space box is already useful evidence.  Persist it before
+        # attempting calibration/floor projection so a failed 3-D mapping can
+        # no longer remove the box the user asked VLM to display.
+        self.remember_panorama_detection_box(
+            detection,
+            panorama_snapshot,
+        )
+        distance_estimate = self.estimate_panorama_target_distance(
+            detection,
+            panorama_snapshot,
+        )
+        near_distance_m = float(
+            getattr(
+                self.args,
+                "panorama_target_near_distance_m",
+                2.0,
+            )
+        )
+        if (
+            accept_near_target
+            and distance_estimate is not None
+            and float(distance_estimate["distance_m"])
+            <= near_distance_m
+        ):
+            distance_m = float(distance_estimate["distance_m"])
+            distance_source = str(
+                distance_estimate.get(
+                    "source",
+                    "unknown",
+                )
+            )
+            with self.lock:
+                box = dict(
+                    getattr(
+                        self,
+                        "panorama_detected_box",
+                        {},
+                    )
+                    or {}
+                )
+                box.update(
+                    {
+                        "estimated_distance_m": round(
+                            distance_m,
+                            3,
+                        ),
+                        "distance_source": distance_source,
+                        "distance_band": "near",
+                        "near_target": True,
+                        "tracked": False,
+                        "world_xyz": [],
+                    }
+                )
+                self.panorama_detected_box = box
+                near_target = dict(box)
+            self.get_logger().info(
+                "Panorama target is already near: %s distance=%.2fm "
+                "source=%s; skipping LiDAR-map projection"
+                % (
+                    detection["label"],
+                    distance_m,
+                    distance_source,
+                )
+            )
+            return near_target
+        if panorama_snapshot is None:
+            return None
+        calibration = self.candidate_panorama_calibration()
+        if calibration is None:
+            self.get_logger().warning(
+                "Panorama target %s cannot be mapped to the LiDAR map: "
+                "shared panorama calibration is unavailable"
+                % detection["label"]
+            )
+            return None
+        ground_height = getattr(
+            self,
+            "latest_fused_ground_height_m",
+            None,
+        )
+        if ground_height is None:
+            ground_height = -abs(
+                float(
+                    getattr(
+                        self.args,
+                        "panorama_camera_height_m",
+                        0.45,
+                    )
+                )
+            )
+        try:
+            local_point = None
+            projection_model = "calibrated_equirectangular_floor"
+            if distance_estimate is not None:
+                local_point = panorama_bbox_to_local_at_range(
+                    calibration,
+                    detection["bbox_norm"],
+                    float(distance_estimate["distance_m"]),
+                    ground_height,
+                )
+                if local_point is not None:
+                    projection_model = "calibrated_range_bearing"
+            if local_point is None:
+                local_point = panorama_bbox_to_local_ground(
+                    calibration,
+                    detection["bbox_norm"],
+                    ground_height,
+                    min_range_m=0.25,
+                    max_range_m=float(
+                        getattr(
+                            self.args,
+                            "panorama_target_max_range_m",
+                            15.0,
+                        )
+                    ),
+                )
+            if local_point is None:
+                raise RuntimeError(
+                    "box-bottom ray does not meet the floor inside "
+                    "the allowed range"
+                )
+            panorama_stamp_ns = stamp_ns(
+                panorama_snapshot["header"].stamp
+            )
+            world_point, debug = self.panorama_target_to_world(
+                float(local_point[0]),
+                float(local_point[1]),
+                panorama_stamp_ns,
+                max_distance_m=float(
+                    getattr(
+                        self.args,
+                        "panorama_target_max_range_m",
+                        15.0,
+                    )
+                ),
+            )
+        except Exception as exc:
+            self.get_logger().warning(
+                "Panorama target %s was boxed but could not be projected "
+                "onto the LiDAR map: %s"
+                % (detection["label"], exc)
+            )
+            return None
+
+        world_point = np.asarray(world_point, dtype=np.float64)
+        if distance_estimate is None:
+            distance_estimate = {
+                "distance_m": round(
+                    float(debug["target_distance_m"]),
+                    3,
+                ),
+                "source": "floor_ray_fallback",
+                "point_count": 0,
+                "cluster_point_count": 0,
+            }
+        detection_range = float(
+            distance_estimate["distance_m"]
+        )
+        near_distance_m = float(
+            getattr(
+                self.args,
+                "panorama_target_near_distance_m",
+                2.0,
+            )
+        )
+        distance_band = (
+            "near"
+            if detection_range <= near_distance_m
+            else "far"
+        )
+        detection_stamp = int(panorama_stamp_ns)
+        now = time.time()
+        with self.lock:
+            previous = (
+                None
+                if getattr(self, "detected_target", None) is None
+                else dict(self.detected_target)
+            )
+            observations = 1
+            smoothed_world = world_point.copy()
+            if previous is not None:
+                same_label = (
+                    str(previous.get("label", "")).strip().casefold()
+                    == detection["label"].strip().casefold()
+                )
+                previous_world = np.asarray(
+                    previous.get("world_xyz") or [],
+                    dtype=np.float64,
+                )
+                if (
+                    same_label
+                    and previous_world.shape == (3,)
+                    and np.isfinite(previous_world).all()
+                    and float(
+                        np.linalg.norm(
+                            previous_world[:2] - world_point[:2]
+                        )
+                    )
+                    <= 3.0
+                ):
+                    observations = int(
+                        previous.get("observations", 1)
+                    ) + 1
+                    smoothed_world = (
+                        0.65 * previous_world + 0.35 * world_point
+                    )
+            target = {
+                "label": detection["label"],
+                "confidence": detection["confidence"],
+                "bbox_norm": list(detection["bbox_norm"]),
+                "world_xyz": [
+                    round(float(value), 4)
+                    for value in smoothed_world
+                ],
+                "measurement_world_xyz": [
+                    round(float(value), 4)
+                    for value in world_point
+                ],
+                "detection_range_m": round(detection_range, 3),
+                "estimated_distance_m": round(
+                    detection_range,
+                    3,
+                ),
+                "distance_source": str(
+                    distance_estimate.get("source", "unknown")
+                ),
+                "distance_band": distance_band,
+                "panorama_frame_stamp_ns": detection_stamp,
+                "observations": observations,
+                "updated_unix_time": now,
+                "projection_model": projection_model,
+                "robot_origin": list(debug.get("robot_origin") or []),
+            }
+            self.detected_target = target
+            visual_box = getattr(
+                self,
+                "panorama_detected_box",
+                None,
+            )
+            if isinstance(visual_box, dict):
+                visual_box = dict(visual_box)
+                visual_box["world_xyz"] = list(
+                    target["world_xyz"]
+                )
+                visual_box["detection_range_m"] = (
+                    target["detection_range_m"]
+                )
+                visual_box["estimated_distance_m"] = (
+                    target["estimated_distance_m"]
+                )
+                visual_box["distance_source"] = (
+                    target["distance_source"]
+                )
+                visual_box["distance_band"] = (
+                    target["distance_band"]
+                )
+                visual_box["tracked"] = observations > 1
+                self.panorama_detected_box = visual_box
+            self.last_observation_selection = {}
+            self.hsgm_display_target = None
+            result = dict(target)
+        wake_event = getattr(
+            self,
+            "panorama_overlay_wake_event",
+            None,
+        )
+        if wake_event is not None:
+            wake_event.set()
+        self.get_logger().info(
+            "Panorama target mapped to LiDAR map: %s bbox=%s "
+            "world=[%.3f, %.3f, %.3f] range=%.2fm confidence=%.2f"
+            % (
+                target["label"],
+                target["bbox_norm"],
+                target["world_xyz"][0],
+                target["world_xyz"][1],
+                target["world_xyz"][2],
+                detection_range,
+                target["confidence"],
+            )
+        )
+        return result
+
+    def detected_target_boxes_for_panorama(
+        self,
+        image_width,
+        image_height,
+        frame_stamp_ns=None,
+    ):
+        """Return the target box, falling back to the VLM's source box."""
+        with self.lock:
+            target = (
+                None
+                if getattr(self, "detected_target", None) is None
+                else dict(self.detected_target)
+            )
+            visual_box = (
+                None
+                if getattr(self, "panorama_detected_box", None)
+                is None
+                else dict(self.panorama_detected_box)
+            )
+            odom = getattr(self, "latest_odom", None)
+
+        def box_payload(record):
+            if not isinstance(record, dict):
+                return []
+            bbox = record.get("bbox_norm")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                return []
+            try:
+                normalized = [float(value) for value in bbox]
+            except (TypeError, ValueError):
+                return []
+            if not all(
+                math.isfinite(value) for value in normalized
+            ):
+                return []
+            return [
+                {
+                    "label": record.get("label", "target"),
+                    "confidence": float(
+                        record.get("confidence", 0.0)
+                    ),
+                    "bbox_norm": normalized,
+                    "tracked": bool(record.get("tracked", False)),
+                    "world_xyz": list(
+                        record.get("world_xyz") or []
+                    ),
+                }
+            ]
+
+        fallback = box_payload(visual_box)
+        if target is None:
+            return fallback
+        bbox = target.get("bbox_norm")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            return fallback
+        try:
+            source_stamp = int(
+                target.get("panorama_frame_stamp_ns")
+            )
+        except (TypeError, ValueError):
+            source_stamp = None
+        if (
+            frame_stamp_ns is not None
+            and source_stamp is not None
+            and int(frame_stamp_ns) == source_stamp
+        ):
+            record = dict(target)
+            record["tracked"] = bool(
+                int(target.get("observations", 1)) > 1
+            )
+            return box_payload(record)
+        if odom is None or not target.get("world_xyz"):
+            return fallback
+        position = odom.pose.pose.position
+        world = np.asarray(
+            [target["world_xyz"]],
+            dtype=np.float64,
+        )
+        local = world_xyz_to_robot_local(
+            world,
+            float(position.x),
+            float(position.y),
+            yaw_from_quaternion(odom.pose.pose.orientation),
+        )
+        if not local.size:
+            return fallback
+        local_point = local[0].copy()
+        local_point[2] -= float(position.z)
+        if math.hypot(
+            float(local_point[0]),
+            float(local_point[1]),
+        ) <= 0.05:
+            return fallback
+        projected = project_panorama_candidates(
+            [
+                {
+                    "id": 0,
+                    "forward_m": float(local_point[0]),
+                    "left_m": float(local_point[1]),
+                    "radius_m": math.hypot(
+                        float(local_point[0]),
+                        float(local_point[1]),
+                    ),
+                    "local_z_m": float(local_point[2]),
+                }
+            ],
+            int(image_width),
+            int(image_height),
+            camera_height_m=float(
+                getattr(
+                    self.args,
+                    "panorama_camera_height_m",
+                    0.45,
+                )
+            ),
+            horizon_fraction=float(
+                getattr(
+                    self.args,
+                    "panorama_horizon_fraction",
+                    0.5,
+                )
+            ),
+            forward_offset_deg=float(
+                getattr(
+                    self.args,
+                    "panorama_forward_offset_deg",
+                    0.0,
+                )
+            ),
+            calibration=self.candidate_panorama_calibration(),
+            preserve_ids=True,
+        )
+        if not projected:
+            return fallback
+        current_range = math.hypot(
+            float(local_point[0]),
+            float(local_point[1]),
+        )
+        source_range = float(
+            target.get("detection_range_m", current_range)
+        )
+        scale = (
+            max(0.30, min(2.20, source_range / current_range))
+            if current_range > 0.10
+            else 1.0
+        )
+        original_width = float(bbox[2]) - float(bbox[0])
+        original_height = float(bbox[3]) - float(bbox[1])
+        box_width = max(0.018, min(0.48, original_width * scale))
+        box_height = max(0.022, min(0.82, original_height * scale))
+        center_u = float(projected[0]["panorama_x"])
+        bottom_v = float(projected[0]["panorama_y"])
+        left = max(0.0, min(1.0 - box_width, center_u - box_width * 0.5))
+        right = min(1.0, left + box_width)
+        bottom = max(0.02, min(1.0, bottom_v))
+        top = max(0.0, bottom - box_height)
+        if right - left < 0.01 or bottom - top < 0.01:
+            return fallback
+        return [
+            {
+                "label": target.get("label", "target"),
+                "confidence": float(target.get("confidence", 0.0)),
+                "bbox_norm": [
+                    round(left, 6),
+                    round(top, 6),
+                    round(right, 6),
+                    round(bottom, 6),
+                ],
+                "tracked": True,
+                "world_xyz": list(target.get("world_xyz") or []),
+            }
+        ]
+
+    def target_detection_prompt_block(self):
+        with self.lock:
+            target = (
+                None
+                if getattr(self, "detected_target", None) is None
+                else dict(self.detected_target)
+            )
+        if target is None:
+            return ""
+        return (
+            "\n系统当前会话已跟踪目标「%s」（置信度 %.2f）。"
+            "如果它在本张全景中仍可见，请返回更新后的 detected_target "
+            "边界框；不可见时不要编造箱子。导航终点仍由程序在已验证"
+            "候选点中选择安全观察位置，不会直接设到目标本体上。\n"
+            % (
+                target.get("label", "object"),
+                float(target.get("confidence", 0.0)),
+            )
+        )
+
+    def detected_target_payload(self, target):
+        if not isinstance(target, dict):
+            return None
+        return {
+            "label": str(target.get("label", "object")),
+            "confidence": float(target.get("confidence", 0.0)),
+            "bbox_norm": list(target.get("bbox_norm") or []),
+            "world_xyz": list(target.get("world_xyz") or []),
+            "detection_range_m": target.get("detection_range_m"),
+            "estimated_distance_m": target.get(
+                "estimated_distance_m"
+            ),
+            "distance_source": target.get("distance_source"),
+            "distance_band": target.get("distance_band"),
+            "near_target": bool(target.get("near_target", False)),
+            "observations": int(target.get("observations", 1)),
+            "panorama_frame_stamp_ns": target.get(
+                "panorama_frame_stamp_ns"
+            ),
+        }
+
+    def select_target_observation_candidate(
+        self,
+        candidates,
+        detected_target,
+        robot_pose,
+    ):
+        if (
+            not isinstance(detected_target, dict)
+            or detected_target.get("world_xyz") is None
+        ):
+            return None, {"reason": "no_detected_target"}
+        selected, diagnostics = choose_safe_observation_candidate(
+            candidates,
+            robot_pose,
+            detected_target["world_xyz"],
+            standoff_m=float(
+                getattr(
+                    self.args,
+                    "panorama_target_standoff_m",
+                    1.10,
+                )
+            ),
+            min_target_clearance_m=float(
+                getattr(
+                    self.args,
+                    "panorama_target_min_clearance_m",
+                    0.70,
+                )
+            ),
+        )
+        if selected is None:
+            return None, diagnostics
+        selected["observation_target_label"] = str(
+            detected_target.get("label", "object")
+        )
+        return selected, diagnostics
+
+    def observation_goal_payload(
+        self,
+        selected_candidate,
+        diagnostics,
+        detected_target,
+        original_candidate_id,
+    ):
+        if not selected_candidate.get("observation_goal"):
+            return None
+        target_world = list(detected_target.get("world_xyz") or [])
+        observation_world = list(
+            selected_candidate.get("observation_world_xy") or []
+        )
+        if len(target_world) >= 2:
+            target_world = [
+                round(float(target_world[0]), 4),
+                round(float(target_world[1]), 4),
+                round(
+                    float(target_world[2])
+                    if len(target_world) > 2
+                    else 0.0,
+                    4,
+                ),
+            ]
+        if len(observation_world) >= 2:
+            observation_world = [
+                round(float(observation_world[0]), 4),
+                round(float(observation_world[1]), 4),
+                round(
+                    float(target_world[2])
+                    if len(target_world) > 2
+                    else 0.0,
+                    4,
+                ),
+            ]
+        payload = {
+            "target_label": str(
+                detected_target.get("label", "object")
+            ),
+            "target_confidence": float(
+                detected_target.get("confidence", 0.0)
+            ),
+            "target_world_xyz": target_world,
+            "observation_world_xyz": observation_world,
+            "standoff_m": float(
+                diagnostics.get(
+                    "standoff_m",
+                    detected_target.get(
+                        "observation_standoff_m",
+                        0.0,
+                    ),
+                )
+            ),
+            "candidate_id": int(
+                selected_candidate.get("id", -1)
+            ),
+            "vlm_selected_candidate_id": original_candidate_id,
+            "selected_target_distance_m": float(
+                selected_candidate.get(
+                    "observation_target_distance_m",
+                    0.0,
+                )
+            ),
+            "selection_reason": str(
+                diagnostics.get("reason", "")
+            ),
+        }
+        return payload
+
+    def observation_unavailable_result(
+        self,
+        detected_target,
+        diagnostics,
+        elapsed_ms,
+        original_candidate_id,
+    ):
+        """Fail closed when a detected target has no safe reachable viewpoint."""
+        diagnostics = dict(diagnostics or {})
+        label = str(detected_target.get("label", "object"))
+        reason = (
+            "已识别目标“%s”，但当前候选点中不存在同时满足可达性和"
+            "安全观察距离的位置；未发布导航目标"
+            % label
+        )
+        with self.lock:
+            self.bev_display_target = None
+            self.hsgm_display_target = None
+            self.selected_panorama_target = None
+            self.last_observation_selection = dict(diagnostics)
+        wake_event = getattr(
+            self,
+            "panorama_overlay_wake_event",
+            None,
+        )
+        if wake_event is not None:
+            wake_event.set()
+        self.get_logger().warning(reason)
+        return {
+            "ok": True,
+            "walkable": False,
+            "action": "none",
+            "goal_publishing": False,
+            "target_source": "safe_observation_unavailable",
+            "detected_target": self.detected_target_payload(
+                detected_target
+            ),
+            "observation_goal": None,
+            "observation_diagnostics": diagnostics,
+            "vlm_selected_candidate_id": original_candidate_id,
+            "confidence": max(
+                0.0,
+                min(
+                    1.0,
+                    float(detected_target.get("confidence", 0.0)),
+                ),
+            ),
+            "reason": reason[:80],
+            "elapsed_ms": round(float(elapsed_ms), 1),
+        }
+
+    def clear_object_search_map_display(self):
+        """Clear map-only search state while keeping any visible VLM box."""
+        with self.lock:
+            self.locked_result = None
+            self.goal_published = False
+            self.bev_display_target = None
+            self.hsgm_display_target = None
+            self.selected_panorama_target = None
+            self.last_observation_selection = {}
+        wake_event = getattr(
+            self,
+            "panorama_overlay_wake_event",
+            None,
+        )
+        if wake_event is not None:
+            wake_event.set()
+        publisher = getattr(self, "marker_pub", None)
+        if publisher is not None:
+            markers = MarkerArray()
+            clear = Marker()
+            clear.action = Marker.DELETEALL
+            markers.markers.append(clear)
+            publisher.publish(markers)
+
+    def clear_object_search_display(self):
+        """Clear the selected goal and its panorama box without commanding."""
+        self.clear_detected_target()
+        self.clear_object_search_map_display()
+
+    def object_search_prompt(self, object_name):
+        """Prompt a one-image, no-navigation existence check."""
+        quoted_name = json.dumps(
+            object_name,
+            ensure_ascii=False,
+        )
+        return (
+            "你正在执行一次单帧目标存在性检查。只观察 IMAGE 1 当前全景相机"
+            "图像，不要使用历史记忆、地图、GPS 或常识补全画面。\n"
+            "要查找的对象是：" + quoted_name + "。\n"
+            "图像是完整360度等距柱状全景图，中心为机械狗正前方，25%处为"
+            "左方，50%处为前方，75%处为右方，左右边缘为后方。\n"
+            "只有当目标在当前画面中清晰可见时才能回答存在。必须区分相似"
+            "类别和编号，例如“编号3的椅子”不能匹配其他椅子；目标被遮挡、"
+            "模糊、过小或无法确认时不得猜测，应返回不存在。\n"
+            "存在时必须返回紧贴目标可见区域的全景归一化边界框，左上角为"
+            "(0,0)，右下角为(1,1)，bbox_norm=[left,top,right,bottom]，"
+            "底部中心尽量落在目标与地面的可见接触位置。label 必须与用户"
+            "查询名称一字不差。还必须用 estimated_distance_m 给出目标可见"
+            "表面到机械狗的近似水平距离（米），结合目标视尺寸、透视和桌面/"
+            "地面等支撑面判断；物体放在桌上时必须按桌面高度估计，不能把"
+            "框底射线延伸到远处地板。无法可靠估计时填 null。不要返回像素"
+            "坐标，不要选路，不要输出导航候选点。\n"
+            "严格只输出JSON。存在时格式："
+            '{"object_exists":true,"answer":"存在","object_name":'
+            + quoted_name
+            + ',"confidence":0.95,"estimated_distance_m":1.20,'
+            '"reason":"简短说明可见依据",'
+            '"detected_target":{"label":'
+            + quoted_name
+            + ',"confidence":0.95,'
+            '"bbox_norm":[0.62,0.32,0.66,0.65]}}。'
+            "不存在时格式："
+            '{"object_exists":false,"answer":"不存在","object_name":'
+            + quoted_name
+            + ',"confidence":0.90,"reason":"当前全景中未看到该对象",'
+            '"detected_target":null}。'
+            "object_exists=false 时绝不能附带检测框。"
+        )
+
+    def select_object_observation_candidate(
+        self,
+        detected_target,
+        robot_pose,
+    ):
+        """Try current fused candidates, then Semantic-Geometric BEV."""
+        diagnostics = {
+            "reason": "no_candidate_source_available",
+            "sources": {},
+        }
+        fused_selection = None
+        try:
+            fused_selection = self.snapshot_live_fused_selection()
+            fused_candidates = (
+                [dict(item) for item in fused_selection["candidates"]]
+                if fused_selection.get("ready")
+                else []
+            )
+            selected, fused_diagnostics = (
+                choose_safe_observation_candidate(
+                    fused_candidates,
+                    robot_pose,
+                    detected_target["world_xyz"],
+                    standoff_m=float(
+                        getattr(
+                            self.args,
+                            "panorama_target_standoff_m",
+                            1.10,
+                        )
+                    ),
+                    min_target_clearance_m=float(
+                        getattr(
+                            self.args,
+                            "panorama_target_min_clearance_m",
+                            0.70,
+                        )
+                    ),
+                )
+            )
+            diagnostics["sources"]["fused_local_bev"] = (
+                dict(fused_diagnostics)
+            )
+            if selected is not None:
+                selected["observation_goal"] = True
+                selected["selected_map_source"] = "fused_local_bev"
+                return (
+                    selected,
+                    dict(fused_diagnostics),
+                    "fused_local_bev",
+                )
+        except Exception as exc:
+            diagnostics["sources"]["fused_local_bev"] = {
+                "available": False,
+                "reason": "snapshot_error",
+                "error": str(exc)[:160],
+            }
+
+        try:
+            bev_selection = self.snapshot_vlm_bev()
+            bev_candidates = [
+                dict(item)
+                for item in (bev_selection.get("candidates") or [])
+                if isinstance(item, dict)
+            ]
+            selected, bev_diagnostics = (
+                choose_safe_observation_candidate(
+                    bev_candidates,
+                    robot_pose,
+                    detected_target["world_xyz"],
+                    standoff_m=float(
+                        getattr(
+                            self.args,
+                            "panorama_target_standoff_m",
+                            1.10,
+                        )
+                    ),
+                    min_target_clearance_m=float(
+                        getattr(
+                            self.args,
+                            "panorama_target_min_clearance_m",
+                            0.70,
+                        )
+                    ),
+                )
+            )
+            diagnostics["sources"][
+                "semantic_geometric_global_bev"
+            ] = dict(bev_diagnostics)
+            if selected is not None:
+                selected["observation_goal"] = True
+                selected["selected_map_source"] = "hsgm"
+                return (
+                    selected,
+                    dict(bev_diagnostics),
+                    "hsgm",
+                )
+        except Exception as exc:
+            diagnostics["sources"][
+                "semantic_geometric_global_bev"
+            ] = {
+                "available": False,
+                "reason": "snapshot_error",
+                "error": str(exc)[:160],
+            }
+        diagnostics["reason"] = "no_safe_observation_candidate"
+        return None, diagnostics, ""
+
+    def publish_object_search_markers(self, result):
+        """Show the object and its approved observation goal on the map."""
+        publisher = getattr(self, "marker_pub", None)
+        if publisher is None:
+            return
+        markers = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        markers.markers.append(clear)
+        if not result.get("walkable") or not result.get("target_xyz"):
+            publisher.publish(markers)
+            return
+
+        stamp = self.get_clock().now().to_msg()
+        target = [float(value) for value in result["target_xyz"]]
+        observation = result.get("observation_goal") or {}
+        detected = (
+            observation.get("target_world_xyz")
+            or (result.get("detected_target") or {}).get("world_xyz")
+            or target
+        )
+        detected = [float(value) for value in detected]
+        if len(detected) < 3:
+            detected.append(float(target[2]) if len(target) > 2 else 0.0)
+        origin = result.get("robot_origin") or target
+
+        def marker(namespace, marker_id, marker_type):
+            value = Marker()
+            value.header.frame_id = self.args.frame_id
+            value.header.stamp = stamp
+            value.ns = namespace
+            value.id = marker_id
+            value.type = marker_type
+            value.action = Marker.ADD
+            value.pose.orientation.w = 1.0
+            return value
+
+        route = marker("vlm_object_search_route", 1, Marker.LINE_LIST)
+        route.scale.x = 0.035
+        route.color.r, route.color.g = 1.0, 0.75
+        route.color.b, route.color.a = 0.05, 0.95
+        route.points = [
+            Point(x=origin[0], y=origin[1], z=origin[2] + 0.04),
+            Point(x=target[0], y=target[1], z=target[2] + 0.04),
+        ]
+        markers.markers.append(route)
+
+        observe = marker(
+            "vlm_object_search_goal",
+            2,
+            Marker.CYLINDER,
+        )
+        observe.pose.position.x = target[0]
+        observe.pose.position.y = target[1]
+        observe.pose.position.z = target[2] + 0.02
+        observe.scale.x = observe.scale.y = 0.22
+        observe.scale.z = 0.04
+        observe.color.r, observe.color.g = 0.10, 0.90
+        observe.color.b, observe.color.a = 0.20, 0.95
+        markers.markers.append(observe)
+
+        link = marker(
+            "vlm_object_search_observation",
+            3,
+            Marker.LINE_LIST,
+        )
+        link.scale.x = 0.035
+        link.color.r, link.color.g = 0.10, 0.90
+        link.color.b, link.color.a = 0.20, 0.95
+        link.points = [
+            Point(
+                x=detected[0],
+                y=detected[1],
+                z=detected[2] + 0.04,
+            ),
+            Point(
+                x=target[0],
+                y=target[1],
+                z=target[2] + 0.04,
+            ),
+        ]
+        markers.markers.append(link)
+
+        target_marker = marker(
+            "vlm_object_search_target",
+            4,
+            Marker.SPHERE,
+        )
+        target_marker.pose.position.x = detected[0]
+        target_marker.pose.position.y = detected[1]
+        target_marker.pose.position.z = detected[2] + 0.45
+        target_marker.scale.x = target_marker.scale.y = 0.18
+        target_marker.scale.z = 0.18
+        target_marker.color.r, target_marker.color.g = 1.0, 0.20
+        target_marker.color.b, target_marker.color.a = 0.08, 0.95
+        markers.markers.append(target_marker)
+
+        label = str(observation.get("target_label", "TARGET"))
+        target_text = marker(
+            "vlm_object_search_target",
+            5,
+            Marker.TEXT_VIEW_FACING,
+        )
+        target_text.pose.position.x = detected[0]
+        target_text.pose.position.y = detected[1]
+        target_text.pose.position.z = detected[2] + 0.76
+        target_text.scale.z = 0.18
+        target_text.color.r, target_text.color.g = 1.0, 0.35
+        target_text.color.b, target_text.color.a = 0.15, 0.98
+        target_text.text = "OBJECT: %s" % label
+        markers.markers.append(target_text)
+
+        observe_text = marker(
+            "vlm_object_search_goal",
+            6,
+            Marker.TEXT_VIEW_FACING,
+        )
+        observe_text.pose.position.x = target[0]
+        observe_text.pose.position.y = target[1]
+        observe_text.pose.position.z = target[2] + 0.78
+        observe_text.scale.z = 0.18
+        observe_text.color.r, observe_text.color.g = 0.10, 0.90
+        observe_text.color.b, observe_text.color.a = 0.20, 0.98
+        observe_text.text = "OBSERVE %s" % label
+        markers.markers.append(observe_text)
+        publisher.publish(markers)
+
+    def object_search_worker(self, object_name):
+        """Check one fresh panorama and lock a safe observation for approval."""
+        started = time.monotonic()
+        query_diagnostics = {}
+        try:
+            reference_stamp = self.get_clock().now().to_msg()
+            panorama = self.snapshot_vlm_panorama(reference_stamp)
+            if panorama is None:
+                result = {
+                    "ok": False,
+                    "request_kind": "object_search",
+                    "object_search": {
+                        "query": object_name,
+                        "state": "error",
+                        "exists": None,
+                        "answer": "无法检查",
+                    },
+                    "walkable": False,
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "error": (
+                        "当前全景相机画面不可用或已过期，未发送给 VLM"
+                    ),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.get_logger().warning(result["error"])
+                return
+
+            image = panorama["image"].copy()
+            target_width = int(
+                getattr(
+                    self.args,
+                    "panorama_vlm_image_width",
+                    1280,
+                )
+                or 0
+            )
+            if target_width > 0 and image.shape[1] > target_width:
+                scale = target_width / float(image.shape[1])
+                image = cv2.resize(
+                    image,
+                    (
+                        target_width,
+                        max(
+                            1,
+                            int(round(image.shape[0] * scale)),
+                        ),
+                    ),
+                    interpolation=cv2.INTER_AREA,
+                )
+            annotated = annotate_panorama_for_vlm(
+                image,
+                panorama["header"].stamp,
+                float(panorama.get("age_s", 0.0)),
+            )
+            jpeg_quality = int(
+                getattr(
+                    self.args,
+                    "panorama_vlm_jpeg_quality",
+                    getattr(self.args, "vlm_jpeg_quality", 85),
+                )
+            )
+            encoded = cv2.imencode(
+                ".jpg",
+                annotated,
+                [
+                    cv2.IMWRITE_JPEG_QUALITY,
+                    max(30, min(98, jpeg_quality)),
+                ],
+            )
+            if not encoded[0]:
+                raise RuntimeError("无法编码当前全景图")
+            query_images = [
+                {
+                    "label": (
+                        "IMAGE 1 CURRENT_PANORAMA timestamp=%s "
+                        "current 360-degree equirectangular panorama; "
+                        "only this image may be used"
+                    )
+                    % format_stamp(panorama["header"].stamp),
+                    "jpeg": encoded[1].tobytes(),
+                }
+            ]
+            decision = query_json(
+                self.args,
+                self.object_search_prompt(object_name),
+                query_images,
+                diagnostics=query_diagnostics,
+                max_tokens=512,
+            )
+            elapsed_ms = (
+                time.monotonic() - started
+            ) * 1000.0
+            self.publish_vlm_reasoning(
+                query_diagnostics,
+                decision,
+                selection_mode="object_search",
+                attempt=1,
+                elapsed_ms=elapsed_ms,
+            )
+            parsed = parse_object_search_response(
+                decision,
+                object_name,
+                image_width=image.shape[1],
+                image_height=image.shape[0],
+            )
+            if parsed is None:
+                self.clear_object_search_display()
+                result = {
+                    "ok": False,
+                    "request_kind": "object_search",
+                    "object_search": {
+                        "query": object_name,
+                        "state": "invalid_response",
+                        "exists": None,
+                        "answer": "无法确认",
+                    },
+                    "walkable": False,
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "error": (
+                        "VLM 返回的结果格式无效或互相矛盾，"
+                        "未标记目标、未发送导航点"
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.get_logger().warning(result["error"])
+                return
+
+            search_summary = {
+                "query": object_name,
+                "state": "complete",
+                "exists": bool(parsed["object_exists"]),
+                "answer": parsed["answer"],
+                "confidence": parsed["confidence"],
+                "reason": parsed["reason"],
+            }
+            if not parsed["object_exists"]:
+                self.clear_object_search_display()
+                result = {
+                    "ok": True,
+                    "request_kind": "object_search",
+                    "object_search": search_summary,
+                    "walkable": False,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "message": (
+                        "不存在：当前全景中没有找到“%s”"
+                        % object_name
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.get_logger().info(
+                    "Object search: %s was not found in the current "
+                    "panorama" % object_name
+                )
+                return
+
+            minimum_confidence = float(
+                getattr(
+                    self.args,
+                    "panorama_target_min_confidence",
+                    0.60,
+                )
+            )
+            if parsed["confidence"] < minimum_confidence:
+                self.clear_object_search_display()
+                search_summary.update(
+                    {
+                        "state": "uncertain",
+                        "exists": None,
+                        "answer": "无法确认",
+                    }
+                )
+                result = {
+                    "ok": True,
+                    "request_kind": "object_search",
+                    "object_search": search_summary,
+                    "walkable": False,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "message": (
+                        "检测置信度不足，无法确认“%s”"
+                        % object_name
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                return
+
+            normalized_decision = {
+                "detected_target": dict(
+                    parsed["detected_target"]
+                )
+            }
+            detected_target = (
+                self.update_detected_target_from_decision(
+                    normalized_decision,
+                    panorama,
+                    accept_near_target=True,
+                )
+            )
+            if detected_target is None:
+                # Keep the VLM's source-image box visible when only the
+                # floor/LiDAR mapping failed.  Navigation still remains
+                # fail-closed and no observation goal is created.
+                self.clear_object_search_map_display()
+                result = {
+                    "ok": False,
+                    "request_kind": "object_search",
+                    "object_search": dict(search_summary),
+                    "walkable": False,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "error": (
+                        "已识别“%s”并在全景中框出，"
+                        "但无法可靠投影到雷达地图；"
+                        "未发布导航目标"
+                        % object_name
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.get_logger().warning(result["error"])
+                return
+
+            if detected_target.get("near_target"):
+                # The target is already within the configured observation
+                # distance.  Keep its panorama box and report success without
+                # creating a radar/global-BEV projection or SCAN goal.
+                self.clear_object_search_map_display()
+                distance_m = float(
+                    detected_target.get(
+                        "estimated_distance_m",
+                        0.0,
+                    )
+                )
+                result = {
+                    "ok": True,
+                    "request_kind": "object_search",
+                    "object_search": dict(search_summary),
+                    "walkable": False,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "found": True,
+                    "current_safe_observation": True,
+                    "target_source": "near_target_already_observed",
+                    "distance_band": "near",
+                    "target_distance_m": round(distance_m, 3),
+                    "distance_source": detected_target.get(
+                        "distance_source"
+                    ),
+                    "detected_target": self.detected_target_payload(
+                        detected_target
+                    ),
+                    "observation_goal": None,
+                    "message": (
+                        "已找到“%s”，距离约 %.2f 米，"
+                        "当前已处于安全可达观测点，无需发送导航目标"
+                        % (object_name, distance_m)
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.get_logger().info(
+                    "Object search found near target %s at %.2fm; "
+                    "panorama box kept, no patrol goal"
+                    % (object_name, distance_m)
+                )
+                return
+
+            with self.lock:
+                odom = self.latest_odom
+            if odom is None:
+                result = {
+                    "ok": False,
+                    "request_kind": "object_search",
+                    "object_search": dict(search_summary),
+                    "walkable": False,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "detected_target": self.detected_target_payload(
+                        detected_target
+                    ),
+                    "error": (
+                        "当前里程计不可用，无法选择安全观察点；"
+                        "未发布导航目标"
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                return
+            position = odom.pose.pose.position
+            robot_pose = (
+                float(position.x),
+                float(position.y),
+                yaw_from_quaternion(
+                    odom.pose.pose.orientation
+                ),
+            )
+            selected, selection_diagnostics, source = (
+                self.select_object_observation_candidate(
+                    detected_target,
+                    robot_pose,
+                )
+            )
+            if selected is None:
+                with self.lock:
+                    self.locked_result = None
+                    self.goal_published = False
+                    self.bev_display_target = None
+                    self.hsgm_display_target = None
+                    self.selected_panorama_target = None
+                    self.last_observation_selection = dict(
+                        selection_diagnostics
+                    )
+                self.publish_object_search_markers({})
+                result = {
+                    "ok": True,
+                    "request_kind": "object_search",
+                    "object_search": dict(search_summary),
+                    "walkable": False,
+                    "action": "none",
+                    "goal_publishing": False,
+                    "approval_required": False,
+                    "target_source": (
+                        "safe_observation_unavailable"
+                    ),
+                    "detected_target": self.detected_target_payload(
+                        detected_target
+                    ),
+                    "observation_goal": None,
+                    "observation_diagnostics": dict(
+                        selection_diagnostics
+                    ),
+                    "message": (
+                        "已找到“%s”，但当前没有安全可达的观察点；"
+                        "未发布导航目标"
+                        % object_name
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 1),
+                }
+                self.status_pub.publish(
+                    String(
+                        data=json.dumps(
+                            result,
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.get_logger().warning(result["message"])
+                return
+
+            observation_world = list(
+                selected.get("observation_world_xy") or []
+            )
+            if len(observation_world) < 2:
+                raise RuntimeError(
+                    "safe observation candidate has no world position"
+                )
+            target_world = list(
+                detected_target.get("world_xyz") or []
+            )
+            target_z = (
+                float(target_world[2])
+                if len(target_world) > 2
+                else 0.0
+            )
+            target_xyz = [
+                round(float(observation_world[0]), 4),
+                round(float(observation_world[1]), 4),
+                round(target_z, 4),
+            ]
+            original_candidate_id = int(
+                selected.get("id", -1)
+            )
+            observation_goal = self.observation_goal_payload(
+                selected,
+                selection_diagnostics,
+                detected_target,
+                original_candidate_id,
+            )
+            observation_distance = math.hypot(
+                float(target_xyz[0]) - float(robot_pose[0]),
+                float(target_xyz[1]) - float(robot_pose[1]),
+            )
+            result = {
+                "ok": True,
+                "request_kind": "object_search",
+                "object_search": dict(search_summary),
+                "walkable": True,
+                "action": "none",
+                "goal_publishing": False,
+                "approval_required": True,
+                "selected_map_source": source,
+                "candidate_id": original_candidate_id,
+                "target_xyz": target_xyz,
+                "robot_origin": [
+                    round(float(robot_pose[0]), 4),
+                    round(float(robot_pose[1]), 4),
+                    round(float(position.z), 4),
+                ],
+                "target_distance_m": round(
+                    observation_distance,
+                    3,
+                ),
+                "detected_target_distance_m": detected_target.get(
+                    "estimated_distance_m"
+                ),
+                "target_source": "safe_observation_waypoint",
+                "detected_target": self.detected_target_payload(
+                    detected_target
+                ),
+                "observation_goal": observation_goal,
+                "observation_diagnostics": dict(
+                    selection_diagnostics
+                ),
+                "confidence": float(parsed["confidence"]),
+                "reason": parsed["reason"],
+                "elapsed_ms": round(elapsed_ms, 1),
+                "message": (
+                    "存在：已框出“%s”，目标距离约 %.2f 米；"
+                    "安全观察点已映射到雷达地图"
+                    % (
+                        object_name,
+                        float(
+                            detected_target.get(
+                                "estimated_distance_m",
+                                0.0,
+                            )
+                            or 0.0
+                        ),
+                    )
+                ),
+            }
+            with self.lock:
+                self.bev_display_target = None
+                self.hsgm_display_target = (
+                    float(target_xyz[0]),
+                    float(target_xyz[1]),
+                )
+                self.selected_panorama_target = None
+                self.last_observation_selection = dict(
+                    observation_goal or {}
+                )
+                self.locked_result = dict(result)
+                self.goal_published = False
+            self.publish_object_search_markers(result)
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        result,
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            wake_event = getattr(
+                self,
+                "panorama_overlay_wake_event",
+                None,
+            )
+            if wake_event is not None:
+                wake_event.set()
+            self.get_logger().info(
+                "Object search mapped %s at %s; safe observation "
+                "candidate #%d at %s is waiting for RViz approval"
+                % (
+                    object_name,
+                    detected_target.get("world_xyz"),
+                    original_candidate_id,
+                    target_xyz,
+                )
+            )
+        except Exception as exc:
+            try:
+                self.clear_object_search_display()
+            except Exception:
+                pass
+            result = {
+                "ok": False,
+                "request_kind": "object_search",
+                "object_search": {
+                    "query": object_name,
+                    "state": "error",
+                    "exists": None,
+                    "answer": "无法检查",
+                },
+                "walkable": False,
+                "goal_publishing": False,
+                "approval_required": False,
+                "error": "物体查找失败: %s" % exc,
+                "elapsed_ms": round(
+                    (time.monotonic() - started) * 1000.0,
+                    1,
+                ),
+            }
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        result,
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            self.get_logger().warning(result["error"])
+        finally:
+            with self.lock:
+                self.busy = False
+
+    def start_object_search(self, object_name):
+        """Validate an RViz object search and start it off the ROS thread."""
+        object_name = " ".join(
+            str(object_name or "").split()
+        )[:64]
+        error = ""
+        if not object_name:
+            error = "请先输入要查找的物体名称"
+        elif getattr(self, "goal_pub", None) is None:
+            error = "当前节点未启用导航输出，不能批准观察目标"
+        elif not bool(getattr(self.args, "drive", True)):
+            error = "当前节点未启用导航输出，不能批准观察目标"
+
+        with self.lock:
+            if not error and self.auto_active:
+                error = "请先停止指令导航，再查找物体"
+            elif not error and self.busy:
+                error = "当前 VLM 查询尚未结束，请稍后再试"
+            elif (
+                not error
+                and (
+                    self.rotation_active
+                    or self.backup_active
+                    or self.pending_rotation is not None
+                    or self.pending_backup is not None
+                )
+            ):
+                error = "请先处理当前的旋转或后退请求"
+            if not error:
+                self.busy = True
+                self.selection_requested = False
+
+        if error:
+            result = {
+                "ok": False,
+                "request_kind": "object_search",
+                "object_search": {
+                    "query": object_name,
+                    "state": "error",
+                    "exists": None,
+                    "answer": "无法检查",
+                },
+                "walkable": False,
+                "goal_publishing": False,
+                "approval_required": False,
+                "error": error,
+            }
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        result,
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            return False
+
+        try:
+            self.clear_object_search_display()
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            "ok": True,
+                            "request_kind": "object_search",
+                            "object_search": {
+                                "query": object_name,
+                                "state": "searching",
+                                "exists": None,
+                                "answer": "正在检查",
+                            },
+                            "walkable": False,
+                            "goal_publishing": False,
+                            "approval_required": False,
+                            "message": (
+                                "正在把当前全景发送给 VLM，检查“%s”"
+                                % object_name
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            threading.Thread(
+                target=self.object_search_worker,
+                args=(object_name,),
+                name="vlm-object-search",
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            with self.lock:
+                self.busy = False
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            "ok": False,
+                            "request_kind": "object_search",
+                            "object_search": {
+                                "query": object_name,
+                                "state": "error",
+                                "exists": None,
+                                "answer": "无法检查",
+                            },
+                            "walkable": False,
+                            "goal_publishing": False,
+                            "approval_required": False,
+                            "error": "启动物体查找失败: %s" % exc,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            )
+            return False
+        self.get_logger().info(
+            "RViz requested one-shot object search: %s"
+            % object_name
+        )
+        return True
 
     def snapshot_live_fusion_sources(self):
         """Capture only currently fresh inputs for one stateless fusion."""
@@ -4348,6 +6955,11 @@ class VlmPixelShadow(Node):
                 dict(item) for item in self.latest_panorama_candidates
             ]
             candidate_revision = self.panorama_candidate_revision
+            target_revision = getattr(
+                self,
+                "detected_target_revision",
+                0,
+            )
             selected = getattr(
                 self,
                 "selected_panorama_target",
@@ -4382,6 +6994,8 @@ class VlmPixelShadow(Node):
                 == self.panorama_overlay_last_frame_stamp_ns
                 and candidate_revision
                 == self.panorama_overlay_last_candidate_revision
+                and target_revision
+                == self.panorama_overlay_last_target_revision
                 and selected_key
                 == getattr(
                     self,
@@ -4471,6 +7085,11 @@ class VlmPixelShadow(Node):
             age_s,
             projected,
             selected_candidate=selected_candidate,
+            target_boxes=self.detected_target_boxes_for_panorama(
+                image.shape[1],
+                image.shape[0],
+                frame_stamp_ns,
+            ),
         )
         self.panorama_candidate_overlay_pub.publish(
             bgr_to_image_message(annotated, header)
@@ -4481,6 +7100,9 @@ class VlmPixelShadow(Node):
             )
             self.panorama_overlay_last_candidate_revision = (
                 candidate_revision
+            )
+            self.panorama_overlay_last_target_revision = (
+                target_revision
             )
             self.panorama_overlay_last_selected_key = selected_key
         return True
@@ -4581,6 +7203,11 @@ class VlmPixelShadow(Node):
             projected_candidates,
             selected_candidate=selected_candidate,
             candidate_label_prefix=candidate_label_prefix,
+            target_boxes=self.detected_target_boxes_for_panorama(
+                image.shape[1],
+                image.shape[0],
+                stamp_ns(snapshot["header"].stamp),
+            ),
         )
         image_number = len(query_images) + 1
         hsgm_fallback_ids = sorted(
@@ -4634,6 +7261,13 @@ class VlmPixelShadow(Node):
             if projected_candidates
             else ""
         ) + fallback_note
+        panorama_jpeg_quality = int(
+            getattr(
+                self.args,
+                "panorama_vlm_jpeg_quality",
+                85,
+            )
+        )
         query_images.append(
             {
                 "label": (
@@ -4651,6 +7285,7 @@ class VlmPixelShadow(Node):
                 "jpeg": self._encode_vlm_image(
                     annotated,
                     target_width,
+                    quality=panorama_jpeg_quality,
                 ),
             }
         )
@@ -5237,6 +7872,11 @@ class VlmPixelShadow(Node):
                     if self.hsgm_display_target is None
                     else list(self.hsgm_display_target)
                 )
+                detected_target = (
+                    None
+                    if getattr(self, "detected_target", None) is None
+                    else dict(self.detected_target)
+                )
                 fused_global_candidates = [
                     dict(item)
                     for item in self.latest_fused_global_candidates
@@ -5281,6 +7921,12 @@ class VlmPixelShadow(Node):
                 max_candidates=self.args.hsgm_max_candidates,
                 semantic_clearance_m=self.args.hsgm_semantic_clearance_m,
             )
+            target_label = (
+                "OBSERVE"
+                if detected_target is not None
+                and target_world is not None
+                else "TARGET"
+            )
             image, meta, _ = render_hsgm_bev(
                 global_image,
                 global_meta,
@@ -5289,6 +7935,8 @@ class VlmPixelShadow(Node):
                 candidates=candidates,
                 target_world=target_world,
                 build_candidates=False,
+                detected_target=detected_target,
+                target_label=target_label,
             )
             if image is None or meta is None:
                 return
@@ -5331,6 +7979,13 @@ class VlmPixelShadow(Node):
                 include_semantics=False,
                 title_text="GEOMETRIC GLOBAL BEV",
                 trajectory=odometry_trajectory,
+                target_world=(
+                    target_world
+                    if detected_target is not None
+                    else None
+                ),
+                detected_target=detected_target,
+                target_label=target_label,
             )
             if geometry_image is None or geometry_meta is None:
                 return
@@ -5436,6 +8091,23 @@ class VlmPixelShadow(Node):
                         self.stable_since = 0.0
                     elif self.stable_since <= 0.0:
                         self.stable_since = now
+            stale_panorama_target = bool(
+                self.is_moving
+                and (
+                    getattr(self, "detected_target", None) is not None
+                    or getattr(
+                        self,
+                        "panorama_detected_box",
+                        None,
+                    )
+                    is not None
+                )
+            )
+        if stale_panorama_target:
+            self.clear_detected_target()
+            self.get_logger().info(
+                "Robot motion started; cleared stale panorama target box"
+            )
         if trajectory_entry is not None:
             self.render_hsgm_view()
 
@@ -5636,6 +8308,7 @@ class VlmPixelShadow(Node):
             )
             self.rotation_resume_at = 0.0
             self.pending_rotation = None
+        self.clear_detected_target()
         self.publish_rotation_command(0.0)
         self.status_pub.publish(
             String(
@@ -5883,6 +8556,7 @@ class VlmPixelShadow(Node):
             self.pending_backup = None
             self.goal_published = False
             self.last_query_at = 0.0
+        self.clear_detected_target()
         markers = MarkerArray()
         clear = Marker()
         clear.action = Marker.DELETEALL
@@ -6875,7 +9549,7 @@ class VlmPixelShadow(Node):
         )
         return result
 
-    def _encode_vlm_image(self, image, width):
+    def _encode_vlm_image(self, image, width, quality=None):
         encoded = image
         if width > 0 and encoded.shape[1] > width:
             scale = width / encoded.shape[1]
@@ -6887,12 +9561,17 @@ class VlmPixelShadow(Node):
                 ),
                 interpolation=cv2.INTER_AREA,
             )
+        jpeg_quality = (
+            int(self.args.vlm_jpeg_quality)
+            if quality is None
+            else int(quality)
+        )
         ok, buffer = cv2.imencode(
             ".jpg",
             encoded,
             [
                 cv2.IMWRITE_JPEG_QUALITY,
-                self.args.vlm_jpeg_quality,
+                jpeg_quality,
             ],
         )
         if not ok:
@@ -7437,6 +10116,10 @@ class VlmPixelShadow(Node):
         goal.pose.orientation.w = 1.0
         self.goal_pub.publish(goal)
         self.goal_published = True
+        # Once an approved SCAN goal is emitted, the current panorama frame
+        # will soon be replaced as the robot moves.  Do not carry the old
+        # bounding box onto the new view.
+        self.clear_detected_target()
         result["goal_publishing"] = True
         result["goal_topic"] = self.args.goal_topic
         with self.lock:
@@ -7477,6 +10160,7 @@ class VlmPixelShadow(Node):
         raw = message.data.strip()
         command = raw.lower()
         instruction = ""
+        object_name = ""
         payload = {}
         if raw.startswith("{"):
             try:
@@ -7485,11 +10169,20 @@ class VlmPixelShadow(Node):
                 instruction = str(
                     payload.get("instruction", "")
                 ).strip()
+                object_name = str(
+                    payload.get(
+                        "object_name",
+                        payload.get("name", ""),
+                    )
+                ).strip()
             except (ValueError, TypeError) as exc:
                 self.get_logger().warning(
                     "Invalid VLM command JSON: %s" % exc
                 )
                 return
+        if command == "find_object":
+            self.start_object_search(object_name)
+            return
         if command == "selection_mode":
             mode = str(
                 payload.get("mode", "")
@@ -7538,6 +10231,7 @@ class VlmPixelShadow(Node):
                 self.bev_display_target = None
                 self.hsgm_display_target = None
             self.clear_selection_state()
+            self.clear_detected_target()
             self.publish_auto_status(force=True)
             self.status_pub.publish(
                 String(
@@ -7576,6 +10270,7 @@ class VlmPixelShadow(Node):
                     )
                 )
                 return
+            self.clear_detected_target()
             with self.lock:
                 decomposition_known = (
                     self.instruction_decomposition_instruction
@@ -7642,6 +10337,7 @@ class VlmPixelShadow(Node):
             return
         if command == "reselect":
             had_candidate = self.clear_selection_state()
+            self.clear_detected_target()
             with self.lock:
                 self.selection_requested = True
                 self.last_query_at = 0.0
@@ -8295,6 +10991,10 @@ class VlmPixelShadow(Node):
             selection_mode != "agent"
             or panorama_snapshot is not None
         ):
+            if panorama_snapshot is None:
+                panorama_snapshot = self.snapshot_vlm_panorama(
+                    header.stamp
+                )
             panorama_rule, panorama_candidates = (
                 self.append_vlm_panorama(
                     query_images,
@@ -8704,6 +11404,35 @@ class VlmPixelShadow(Node):
                 "应结合类别避开相应物体。黄色边界以外、暗红色区域和深色背景"
                 "都不是可通行道路。"
             )
+        panorama_target_rule = ""
+        if panorama_rule:
+            panorama_target_rule = (
+                "\n目标检测输出（仅针对附带的 PANORAMA 图像）：如果用户指令"
+                "要求寻找、前往或靠近某个具体物体，并且该物体清晰出现在"
+                "当前全景中，必须在 JSON 顶层返回 detected_target："
+                '{"label":"目标类别","confidence":0.95,'
+                '"bbox_norm":[left,top,right,bottom]}。'
+                "bbox_norm 使用该张全景图自身的归一化坐标，左上角为(0,0)，"
+                "右下角为(1,1)，left/top/right/bottom 必须紧贴目标的可见"
+                "范围，底部中心尽量落在物体与地面的接触位置；只允许填写"
+                "全景框，不能把前置相机或 BEV 的坐标填进来。目标类别使用"
+                "与用户指令一致、简短的中文名称。若目标被完全遮挡、当前"
+                "不可见，或用户只是在要求普通道路导航，则返回 "
+                "detected_target=null，绝不能猜测。正常选路 JSON 的"
+                " route_source/candidate_id/action 等字段必须全部保留，"
+                "只在顶层追加目标字段，例如在候选点 JSON 中加入 "
+                ',"detected_target":{"label":"饮水机",'
+                '"confidence":0.95,"bbox_norm":[0.62,0.32,0.66,0.65]}。'
+                "图中已有的绿色框是系统"
+                "上一帧跟踪到的目标，只能用来辅助确认，不能复制旧框；请按"
+                "当前全景重新定位。该框只用于把物体映射到雷达地图并选择"
+                "带安全距离的观察点，不是 candidate_id，也不改变从候选"
+                "编号中选路的规则。全局 BEV 若出现红色 OBJECT，表示该"
+                "目标的世界坐标；若同时出现绿色 OBSERVE，表示程序选定的"
+                "安全观察终点，二者之间的连线表示保留的观察距离。"
+                "VLM 仍然只从候选编号返回下一段路线，观察终点由程序根据"
+                "目标方向和安全候选自动校正。\n"
+            ) + self.target_detection_prompt_block()
         prompt = (
             "下面按顺序附上图像：\n%s\n"
             "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
@@ -8711,7 +11440,7 @@ class VlmPixelShadow(Node):
             % ("\n".join(frame_lines), bev_intro)
         ) + panorama_rule + instruction_block + semantic_block + (
             spatial_memory_block
-        ) + history_filter_block + selection_rule + (
+        ) + history_filter_block + selection_rule + panorama_target_rule + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
             "如果没有任何可靠候选点，不要猜测坐标。若主选点图显示道路在"
             "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
@@ -8726,6 +11455,8 @@ class VlmPixelShadow(Node):
             "只有用户任务、唯一可通道路或通道拓扑确实要求时，才选择"
             "后方候选或建议大幅掉头。"
             + output_note
+            + "上面关于‘不要返回像素坐标’只限制导航选点；"
+            "detected_target.bbox_norm 是唯一允许返回的全景检测框。"
             + "严格只输出JSON："
             + candidate_json
             + "无候选点时："
@@ -8755,6 +11486,11 @@ class VlmPixelShadow(Node):
             prompt,
             query_images,
             diagnostics=query_diagnostics,
+            max_tokens=512,
+        )
+        detected_target = self.update_detected_target_from_decision(
+            decision,
+            panorama_snapshot if panorama_rule else None,
         )
         elapsed_ms = (time.monotonic() - started) * 1000.0
         self.publish_vlm_reasoning(
@@ -8898,6 +11634,15 @@ class VlmPixelShadow(Node):
                     correction_prompt,
                     query_images,
                     diagnostics=retry_diagnostics,
+                    max_tokens=512,
+                )
+                detected_target = (
+                    self.update_detected_target_from_decision(
+                        decision,
+                        panorama_snapshot
+                        if panorama_rule
+                        else None,
+                    )
                 )
                 retry_elapsed_ms = (
                     time.monotonic() - retry_started
@@ -9087,6 +11832,34 @@ class VlmPixelShadow(Node):
                     "VLM selected nonexistent %s candidate_id=%s"
                     % (target_mode, candidate_id)
                 )
+            vlm_candidate_id = candidate_id
+            observation_candidate, observation_debug = (
+                self.select_target_observation_candidate(
+                    active_candidates,
+                    detected_target,
+                    robot_pose,
+                )
+            )
+            if (
+                isinstance(detected_target, dict)
+                and detected_target.get("world_xyz") is not None
+                and observation_candidate is None
+            ):
+                return self.observation_unavailable_result(
+                    detected_target,
+                    observation_debug,
+                    elapsed_ms,
+                    vlm_candidate_id,
+                )
+            if observation_candidate is not None:
+                selected_candidate = observation_candidate
+                candidate_id = int(selected_candidate["id"])
+            observation_goal = self.observation_goal_payload(
+                selected_candidate,
+                observation_debug,
+                detected_target or {},
+                vlm_candidate_id,
+            )
             panorama_time = selected_candidate.get(
                 "panorama_frame_stamp_ns"
             )
@@ -9107,12 +11880,16 @@ class VlmPixelShadow(Node):
                 round(float(value), 4) for value in target
             ]
             target_source = (
-                "fused_local_bev_waypoint"
-                if using_fused_selection
+                "safe_observation_waypoint"
+                if observation_goal is not None
                 else (
-                    "agent_panorama_waypoint"
-                    if selection_mode == "agent"
-                    else "panorama_rgb_waypoint"
+                    "fused_local_bev_waypoint"
+                    if using_fused_selection
+                    else (
+                        "agent_panorama_waypoint"
+                        if selection_mode == "agent"
+                        else "panorama_rgb_waypoint"
+                    )
                 )
             )
             selected_state = {
@@ -9141,8 +11918,15 @@ class VlmPixelShadow(Node):
             }
             with self.lock:
                 self.bev_display_target = None
-                self.hsgm_display_target = None
+                self.hsgm_display_target = (
+                    None
+                    if observation_goal is None
+                    else (float(target[0]), float(target[1]))
+                )
                 self.selected_panorama_target = dict(selected_state)
+                self.last_observation_selection = dict(
+                    observation_goal or {}
+                )
             wake_event = getattr(
                 self,
                 "panorama_overlay_wake_event",
@@ -9150,6 +11934,24 @@ class VlmPixelShadow(Node):
             )
             if wake_event is not None:
                 wake_event.set()
+            if observation_goal is not None:
+                self.get_logger().info(
+                    "Target %s at %s: planner destination corrected from "
+                    "VLM candidate #%s to safe observation candidate #%s "
+                    "(target distance %.2fm, standoff %.2fm)"
+                    % (
+                        observation_goal["target_label"],
+                        observation_goal["target_world_xyz"][:2],
+                        observation_goal[
+                            "vlm_selected_candidate_id"
+                        ],
+                        observation_goal["candidate_id"],
+                        observation_goal[
+                            "selected_target_distance_m"
+                        ],
+                        observation_goal["standoff_m"],
+                    )
+                )
             if selection_mode == "agent":
                 self.get_logger().info(
                     "Navigation agent selected route_source=panorama "
@@ -9207,6 +12009,10 @@ class VlmPixelShadow(Node):
                 "robot_origin": debug["robot_origin"],
                 "range_origin": self.args.distance_frame,
                 "target_source": target_source,
+                "detected_target": self.detected_target_payload(
+                    detected_target
+                ),
+                "observation_goal": observation_goal,
                 "target_distance_m": debug["target_distance_m"],
                 "target_slant_range_m": round(
                     target_slant_range,
@@ -9273,6 +12079,34 @@ class VlmPixelShadow(Node):
                         "VLM selected nonexistent HSGM candidate_id=%s"
                         % candidate_id
                     )
+                vlm_candidate_id = candidate_id
+                observation_candidate, observation_debug = (
+                    self.select_target_observation_candidate(
+                        bev_candidates,
+                        detected_target,
+                        robot_pose,
+                    )
+                )
+                if (
+                    isinstance(detected_target, dict)
+                    and detected_target.get("world_xyz") is not None
+                    and observation_candidate is None
+                ):
+                    return self.observation_unavailable_result(
+                        detected_target,
+                        observation_debug,
+                        elapsed_ms,
+                        vlm_candidate_id,
+                    )
+                if observation_candidate is not None:
+                    selected_candidate = observation_candidate
+                    candidate_id = int(selected_candidate["id"])
+                observation_goal = self.observation_goal_payload(
+                    selected_candidate,
+                    observation_debug,
+                    detected_target or {},
+                    vlm_candidate_id,
+                )
                 target = np.array(
                     [
                         float(selected_candidate["world_x"]),
@@ -9349,6 +12183,27 @@ class VlmPixelShadow(Node):
                         float(target[1]),
                     )
                     self.selected_panorama_target = None
+                    self.last_observation_selection = dict(
+                        observation_goal or {}
+                    )
+                if observation_goal is not None:
+                    self.get_logger().info(
+                        "Target %s at %s: planner destination corrected from "
+                        "VLM candidate #%s to safe observation candidate #%s "
+                        "(target distance %.2fm, standoff %.2fm)"
+                        % (
+                            observation_goal["target_label"],
+                            observation_goal["target_world_xyz"][:2],
+                            observation_goal[
+                                "vlm_selected_candidate_id"
+                            ],
+                            observation_goal["candidate_id"],
+                            observation_goal[
+                                "selected_target_distance_m"
+                            ],
+                            observation_goal["standoff_m"],
+                        )
+                    )
                 if selection_mode == "agent":
                     self.get_logger().info(
                         "Navigation agent selected route_source=hsgm "
@@ -9385,7 +12240,15 @@ class VlmPixelShadow(Node):
                         for value in robot_origin
                     ],
                     "range_origin": self.args.distance_frame,
-                    "target_source": "hsgm_waypoint",
+                    "target_source": (
+                        "safe_observation_waypoint"
+                        if observation_goal is not None
+                        else "hsgm_waypoint"
+                    ),
+                    "detected_target": self.detected_target_payload(
+                        detected_target
+                    ),
+                    "observation_goal": observation_goal,
                     "target_distance_m": round(target_distance, 3),
                     "target_slant_range_m": round(target_distance, 3),
                     "bev_forward_m": selected_candidate.get(
@@ -9724,6 +12587,7 @@ class VlmPixelShadow(Node):
         forward_m,
         left_m,
         panorama_header,
+        max_distance_m=None,
     ):
         """Lift an RGB-derived panoramic ground point into the world frame."""
         forward = float(forward_m)
@@ -9786,10 +12650,15 @@ class VlmPixelShadow(Node):
                 "selected panorama point is too close: %.3f m"
                 % horizontal_range
             )
-        if horizontal_range > self.args.max_target_distance:
+        maximum_distance = (
+            float(self.args.max_target_distance)
+            if max_distance_m is None
+            else float(max_distance_m)
+        )
+        if horizontal_range > maximum_distance:
             raise RuntimeError(
                 "selected panorama point is too far: %.3f m > %.3f m"
-                % (horizontal_range, self.args.max_target_distance)
+                % (horizontal_range, maximum_distance)
             )
         return world_target, {
             "panorama_forward_m": round(forward, 3),
@@ -10263,7 +13132,11 @@ class VlmPixelShadow(Node):
             )
             distance = float(result.get("target_distance_m", 0.0))
             confidence = 100.0 * float(result.get("confidence", 0.0))
-            label = "VLM FLOOR TARGET"
+            label = (
+                "VLM SAFE OBSERVATION GOAL"
+                if result.get("observation_goal")
+                else "VLM FLOOR TARGET"
+            )
             detail = "px (%d,%d)  DOG %.2f m  %.0f%%" % (
                 u,
                 v,
@@ -10317,7 +13190,18 @@ class VlmPixelShadow(Node):
         else:
             distance = float(result.get("target_distance_m", 0.0))
             message = "WAYPOINT OUT OF VIEW  %.2f m" % distance
-            if result.get("target_source") == "fused_local_bev_waypoint":
+            if result.get("target_source") == "safe_observation_waypoint":
+                target_label = str(
+                    (result.get("observation_goal") or {}).get(
+                        "target_label",
+                        "TARGET",
+                    )
+                )
+                message = (
+                    "VLM: SAFE OBSERVE %s %.2f m - APPROVE"
+                    % (target_label, distance)
+                )
+            elif result.get("target_source") == "fused_local_bev_waypoint":
                 message = (
                     "VLM: FUSED LOCAL BEV #%s -> PANORAMA "
                     "%.2f m - APPROVE"
@@ -10400,6 +13284,13 @@ class VlmPixelShadow(Node):
         origin = result.get("camera_origin")
         if origin is None:
             origin = result.get("robot_origin", target)
+        observation_goal = result.get("observation_goal")
+        is_observation_goal = isinstance(observation_goal, dict)
+        goal_color = (
+            (0.10, 0.90, 0.20, 0.95)
+            if is_observation_goal
+            else (1.0, 0.05, 0.03, 0.95)
+        )
         stamp = self.get_clock().now().to_msg()
         ray = Marker()
         ray.header.frame_id = self.args.frame_id
@@ -10436,10 +13327,7 @@ class VlmPixelShadow(Node):
         base.scale.x = base.scale.y = 0.24
         base.scale.z = 0.03
         base.color.r, base.color.g, base.color.b, base.color.a = (
-            1.0,
-            0.05,
-            0.03,
-            0.95,
+            goal_color
         )
         markers.markers.append(base)
 
@@ -10457,10 +13345,7 @@ class VlmPixelShadow(Node):
         stem.scale.x = stem.scale.y = 0.06
         stem.scale.z = 0.8
         stem.color.r, stem.color.g, stem.color.b, stem.color.a = (
-            1.0,
-            0.05,
-            0.03,
-            0.95,
+            goal_color
         )
         markers.markers.append(stem)
 
@@ -10477,12 +13362,111 @@ class VlmPixelShadow(Node):
         head.pose.orientation.w = 1.0
         head.scale.x = head.scale.y = head.scale.z = 0.22
         head.color.r, head.color.g, head.color.b, head.color.a = (
-            1.0,
-            0.05,
-            0.03,
-            0.95,
+            goal_color
         )
         markers.markers.append(head)
+
+        if is_observation_goal:
+            detected_world = (
+                observation_goal.get("target_world_xyz") or []
+            )
+            if len(detected_world) >= 2:
+                detected_x = float(detected_world[0])
+                detected_y = float(detected_world[1])
+                detected_z = (
+                    float(detected_world[2])
+                    if len(detected_world) > 2
+                    else float(target[2])
+                )
+                link = Marker()
+                link.header.frame_id = self.args.frame_id
+                link.header.stamp = stamp
+                link.ns = "vlm_observation_link"
+                link.id = 15
+                link.type = Marker.LINE_LIST
+                link.action = Marker.ADD
+                link.pose.orientation.w = 1.0
+                link.scale.x = 0.035
+                link.color.r = 0.10
+                link.color.g = 0.90
+                link.color.b = 0.20
+                link.color.a = 0.95
+                link.points = [
+                    Point(
+                        x=detected_x,
+                        y=detected_y,
+                        z=detected_z + 0.04,
+                    ),
+                    Point(
+                        x=float(target[0]),
+                        y=float(target[1]),
+                        z=float(target[2]) + 0.04,
+                    ),
+                ]
+                markers.markers.append(link)
+
+                detected_base = Marker()
+                detected_base.header.frame_id = self.args.frame_id
+                detected_base.header.stamp = stamp
+                detected_base.ns = "vlm_detected_target"
+                detected_base.id = 20
+                detected_base.type = Marker.CYLINDER
+                detected_base.action = Marker.ADD
+                detected_base.pose.position.x = detected_x
+                detected_base.pose.position.y = detected_y
+                detected_base.pose.position.z = detected_z + 0.015
+                detected_base.pose.orientation.w = 1.0
+                detected_base.scale.x = detected_base.scale.y = 0.20
+                detected_base.scale.z = 0.03
+                detected_base.color.r = 1.0
+                detected_base.color.g = 0.20
+                detected_base.color.b = 0.08
+                detected_base.color.a = 0.95
+                markers.markers.append(detected_base)
+
+                detected_head = Marker()
+                detected_head.header.frame_id = self.args.frame_id
+                detected_head.header.stamp = stamp
+                detected_head.ns = "vlm_detected_target"
+                detected_head.id = 21
+                detected_head.type = Marker.SPHERE
+                detected_head.action = Marker.ADD
+                detected_head.pose.position.x = detected_x
+                detected_head.pose.position.y = detected_y
+                detected_head.pose.position.z = detected_z + 0.55
+                detected_head.pose.orientation.w = 1.0
+                detected_head.scale.x = 0.16
+                detected_head.scale.y = 0.16
+                detected_head.scale.z = 0.16
+                detected_head.color.r = 1.0
+                detected_head.color.g = 0.20
+                detected_head.color.b = 0.08
+                detected_head.color.a = 0.95
+                markers.markers.append(detected_head)
+
+                detected_label = Marker()
+                detected_label.header.frame_id = self.args.frame_id
+                detected_label.header.stamp = stamp
+                detected_label.ns = "vlm_detected_target"
+                detected_label.id = 22
+                detected_label.type = Marker.TEXT_VIEW_FACING
+                detected_label.action = Marker.ADD
+                detected_label.pose.position.x = detected_x
+                detected_label.pose.position.y = detected_y
+                detected_label.pose.position.z = detected_z + 0.82
+                detected_label.pose.orientation.w = 1.0
+                detected_label.scale.z = 0.18
+                detected_label.color.r = 1.0
+                detected_label.color.g = 0.35
+                detected_label.color.b = 0.15
+                detected_label.color.a = 0.98
+                detected_label.text = "TARGET: %s" % str(
+                    observation_goal.get(
+                        "target_label",
+                        "object",
+                    )
+                )
+                markers.markers.append(detected_label)
 
         label = Marker()
         label.header.frame_id = self.args.frame_id
@@ -10502,7 +13486,12 @@ class VlmPixelShadow(Node):
             0.1,
             0.98,
         )
-        if result.get("pixel"):
+        if is_observation_goal:
+            label.text = "SAFE OBSERVE %s  %.2fm" % (
+                observation_goal.get("target_label", "TARGET"),
+                result["target_distance_m"],
+            )
+        elif result.get("pixel"):
             label.text = "VLM (%d,%d) DOG %.2fm" % (
                 result["pixel"][0],
                 result["pixel"][1],
@@ -10780,8 +13769,17 @@ def main():
     parser.add_argument(
         "--panorama-vlm-image-width",
         type=int,
-        default=768,
+        default=1280,
         help="maximum panorama image width sent to the VLM",
+    )
+    parser.add_argument(
+        "--panorama-vlm-jpeg-quality",
+        type=int,
+        default=85,
+        help=(
+            "JPEG quality used only for panorama images sent to the VLM; "
+            "higher quality preserves small objects and text"
+        ),
     )
     parser.add_argument(
         "--panorama-candidate-overlay-topic",
@@ -10799,6 +13797,52 @@ def main():
         help=(
             "shared Astra/Insta360 equirectangular calibration YAML; "
             "falls back to height/horizon projection when unavailable"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-target-min-confidence",
+        type=float,
+        default=0.60,
+        help=(
+            "minimum VLM confidence for mapping a boxed panorama target "
+            "onto the LiDAR/global BEV"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-target-max-range-m",
+        type=float,
+        default=15.0,
+        help=(
+            "maximum floor-ray range accepted when projecting a panorama "
+            "target box onto the LiDAR map"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-target-standoff-m",
+        type=float,
+        default=1.10,
+        help=(
+            "preferred safe observation distance between the selected "
+            "navigation goal and the detected target"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-target-near-distance-m",
+        type=float,
+        default=2.0,
+        help=(
+            "targets at or below this estimated robot distance are "
+            "reported as already found without LiDAR-map projection or a "
+            "SCAN observation goal"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-target-min-clearance-m",
+        type=float,
+        default=0.70,
+        help=(
+            "minimum distance kept between a navigation candidate and "
+            "the detected target footprint"
         ),
     )
     parser.add_argument(
@@ -10948,7 +13992,7 @@ def main():
     parser.add_argument(
         "--panorama-candidate-overlay-interval",
         type=float,
-        default=0.15,
+        default=0.25,
         help="maximum seconds between live overlay cache checks",
     )
     parser.add_argument(
@@ -11187,6 +14231,17 @@ def main():
         or args.bev_image_width <= 0
         or args.panorama_max_age <= 0.0
         or args.panorama_vlm_image_width <= 0
+        or args.panorama_vlm_jpeg_quality < 1
+        or args.panorama_vlm_jpeg_quality > 100
+        or not 0.0 <= args.panorama_target_min_confidence <= 1.0
+        or args.panorama_target_max_range_m <= 0.0
+        or args.panorama_target_standoff_m <= 0.0
+        or args.panorama_target_near_distance_m <= 0.0
+        or args.panorama_target_min_clearance_m <= 0.0
+        or (
+            args.panorama_target_min_clearance_m
+            >= args.panorama_target_standoff_m
+        )
         or args.panorama_candidate_overlay_width <= 0
         or args.panorama_candidate_overlay_interval <= 0.0
         or args.fused_local_bev_size < 64

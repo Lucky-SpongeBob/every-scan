@@ -1,0 +1,565 @@
+diff --git a/include/IKFoM_toolkit/esekfom/esekfom.hpp b/include/IKFoM_toolkit/esekfom/esekfom.hpp
+--- a/include/IKFoM_toolkit/esekfom/esekfom.hpp
++++ b/include/IKFoM_toolkit/esekfom/esekfom.hpp
+@@ -86,6 +86,9 @@ struct dyn_share_datastruct
+ 	Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_v;
+ 	Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_x;
+ 	Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> R;
++	Eigen::Matrix<T, 3, 3> translation_projection =
++		Eigen::Matrix<T, 3, 3>::Identity();
++	bool has_translation_projection = false;
+ };
+ 
+ //used for iterated error state EKF update
+@@ -1616,12 +1619,18 @@ public:
+ 	}
+ 	
+ 	//iterated error state EKF update modified for one specific system.
+-	void update_iterated_dyn_share_modified(double R, double &solve_time) {
++	bool update_iterated_dyn_share_modified(
++		double R, double &solve_time,
++		bool *converged = nullptr) {
+ 		
+ 		dyn_share_datastruct<scalar_type> dyn_share;
+ 		dyn_share.valid = true;
+ 		dyn_share.converge = true;
+ 		int t = 0;
++		if (converged != nullptr)
++		{
++			*converged = false;
++		}
+ 		state x_propagated = x_;
+ 		cov P_propagated = P_;
+ 		int dof_Measurement; 
+@@ -1812,9 +1821,19 @@ public:
+ 			}
+ 
+ 			//K_x = K_ * h_x_;
++			if (dyn_share.has_translation_projection)
++			{
++				K_x.template topRows<3>() =
++					(dyn_share.translation_projection * K_x.template topRows<3>()).eval();
++			}
+ 			Matrix<scalar_type, n, 1> dx_ = K_h + (K_x - Matrix<scalar_type, n, n>::Identity()) * dx_new; 
++			if (dyn_share.has_translation_projection)
++			{
++				dx_.template head<3>() =
++					(dyn_share.translation_projection * dx_.template head<3>()).eval();
++			}
+ 			state x_before = x_;
+ 			x_.boxplus(dx_);
+ 			dyn_share.converge = true;
+ 			for(int i = 0; i < n ; i++)
+ 			{
+@@ -1923,11 +1942,17 @@ public:
+ 				//{
+ 					P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
+ 				//}
++				P_ = (scalar_type(0.5) * (P_ + P_.transpose())).eval();
+ 				solve_time += omp_get_wtime() - solve_start;
+-				return;
++				if (converged != nullptr)
++				{
++					*converged = t > 1;
++				}
++				return true;
+ 			}
+ 			solve_time += omp_get_wtime() - solve_start;
+ 		}
++		return false;
+ 	}
+ 
+ 	void change_x(state &input_state)
+diff --git a/include/voxel_save_buffer.hpp b/include/voxel_save_buffer.hpp
+index 8a9713f..744c0da 100644
+--- a/include/voxel_save_buffer.hpp
++++ b/include/voxel_save_buffer.hpp
+@@ -52,6 +52,7 @@ public:
+     }
+ 
+     std::size_t size() const { return cells_.size(); }
++    void clear() { cells_.clear(); }
+ 
+     template <typename Callback>
+     void forEach(Callback callback) const
+diff --git a/src/IMU_Processing.hpp b/src/IMU_Processing.hpp
+index fb0b049..d8a914b 100644
+--- a/src/IMU_Processing.hpp
++++ b/src/IMU_Processing.hpp
+@@ -106,8 +106,11 @@ void ImuProcess::Reset()
+   mean_acc      = V3D(0, 0, -1.0);
+   mean_gyr      = V3D(0, 0, 0);
+   angvel_last       = Zero3d;
++  b_first_frame_    = true;
+   imu_need_init_    = true;
+   start_timestamp_  = -1;
++  first_lidar_time  = 0.0;
++  last_lidar_end_time_ = 0.0;
+   init_iter_num     = 1;
+   v_imu_.clear();
+   IMUpose.clear();
+diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -33,18 +33,23 @@
+ // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ // POSSIBILITY OF SUCH DAMAGE.
+ #include <omp.h>
++#include <atomic>
++#include <cstdint>
+ #include <memory>
+ #include <mutex>
+ #include <math.h>
++#include <cmath>
+ #include <thread>
+ #include <fstream>
+ #include <csignal>
+ #include <chrono>
+ #include <unistd.h>
++#include <stdexcept>
+ #include <Python.h>
+ #include <so3_math.h>
+ #include <rclcpp/rclcpp.hpp>
+ #include <Eigen/Core>
++#include <Eigen/Eigenvalues>
+ #include "IMU_Processing.hpp"
+ #include <nav_msgs/msg/odometry.hpp>
+ #include <nav_msgs/msg/path.hpp>
+@@ -56,6 +61,8 @@
+ #include <pcl/io/pcd_io.h>
+ #include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <sensor_msgs/msg/imu.hpp>
++#include <std_msgs/msg/bool.hpp>
++#include <std_msgs/msg/u_int64.hpp>
+ #include <std_srvs/srv/trigger.hpp>
+ #include <tf2_ros/transform_broadcaster.h>
+ #include <geometry_msgs/msg/transform_stamped.hpp>
+@@ -75,7 +82,7 @@ double kdtree_incremental_time = 0.0, kdtree_search_time = 0.0, kdtree_delete_ti
+ double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot4[MAXN], s_plot5[MAXN], s_plot6[MAXN], s_plot7[MAXN], s_plot8[MAXN], s_plot9[MAXN], s_plot10[MAXN], s_plot11[MAXN];
+ double match_time = 0, solve_time = 0, solve_const_H_time = 0;
+ int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
+-bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
++bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = false, path_en = true;
+ /**************************/
+ 
+ float res_last[100000] = {0.0};
+@@ -90,6 +97,12 @@ string root_dir = ROOT_DIR;
+ string map_file_path, lid_topic, imu_topic;
+ 
+ double res_mean_last = 0.05, total_residual = 0.0;
++double health_min_match_ratio = 0.05;
++double health_max_mean_residual = 0.20;
++double health_max_translation_condition = 50.0;
++bool   health_require_convergence = true;
++
++int translation_degenerate_directions = 3;
+ double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
+ double gyr_cov = 0.1, acc_cov = 0.1, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
+ double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
+@@ -686,6 +699,8 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
+     laserCloudOri->clear(); 
+     corr_normvect->clear(); 
+     total_residual = 0.0; 
++    ekfom_data.has_translation_projection = false;
++    translation_degenerate_directions = 3;
+ 
+     /** closest surface search and residual computation **/
+     #ifdef MP_EN
+@@ -765,6 +780,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
+     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
+     ekfom_data.h_x = MatrixXd::Zero(effct_feat_num, 12); //23
+     ekfom_data.h.resize(effct_feat_num);
++    M3D translation_information = M3D::Zero();
+ 
+     for (int i = 0; i < effct_feat_num; i++)
+     {
+@@ -779,6 +795,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
+         /*** get the normal vector of closest surface/corner ***/
+         const PointType &norm_p = corr_normvect->points[i];
+         V3D norm_vec(norm_p.x, norm_p.y, norm_p.z);
++        translation_information.noalias() += norm_vec * norm_vec.transpose();
+ 
+         /*** calculate the Measuremnt Jacobian matrix H ***/
+         V3D C(s.rot.conjugate() *norm_vec);
+@@ -796,6 +813,34 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
+         /*** Measuremnt: distance to the closest surface/corner ***/
+         ekfom_data.h(i) = -norm_p.intensity;
+     }
++
++    Eigen::SelfAdjointEigenSolver<M3D> eigen_solver(translation_information);
++    if (eigen_solver.info() == Eigen::Success)
++    {
++        const V3D eigenvalues = eigen_solver.eigenvalues().cwiseMax(0.0);
++        const M3D &axes = eigen_solver.eigenvectors();
++        const double largest = eigenvalues(2);
++        const double max_condition = std::max(health_max_translation_condition, 1.0);
++        const double degeneracy_threshold = largest / max_condition;
++        translation_degenerate_directions =
++            (eigenvalues.array() <= degeneracy_threshold).count();
++
++        const double regularization = 1.0 / max_condition;
++        if (regularization > 0.0 && translation_information.allFinite())
++        {
++            if (largest > 1.0e-12)
++            {
++                const V3D weights =
++                    eigenvalues.array() / (eigenvalues.array() + regularization * largest);
++                ekfom_data.translation_projection = axes * weights.asDiagonal() * axes.transpose();
++            }
++            else
++            {
++                ekfom_data.translation_projection.setZero();
++            }
++            ekfom_data.has_translation_projection = true;
++        }
++    }
+     solve_time += omp_get_wtime() - solve_start_;
+ }
+ 
+@@ -826,6 +871,11 @@ public:
+         this->declare_parameter<double>("mapping.acc_cov", 0.1);
+         this->declare_parameter<double>("mapping.b_gyr_cov", 0.0001);
+         this->declare_parameter<double>("mapping.b_acc_cov", 0.0001);
++        this->declare_parameter<double>("health.min_match_ratio", 0.05);
++        this->declare_parameter<double>("health.max_mean_residual", 0.20);
++        this->declare_parameter<double>(
++            "health.max_translation_condition", 50.0);
++        this->declare_parameter<bool>("health.require_convergence", true);
+         this->declare_parameter<double>("preprocess.blind", 0.01);
+         this->declare_parameter<int>("preprocess.lidar_type", AVIA);
+         this->declare_parameter<int>("preprocess.scan_line", 16);
+@@ -834,7 +884,7 @@ public:
+         this->declare_parameter<int>("point_filter_num", 2);
+         this->declare_parameter<bool>("feature_extract_enable", false);
+         this->declare_parameter<bool>("runtime_pos_log_enable", false);
+-        this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
++        this->declare_parameter<bool>("mapping.extrinsic_est_en", false);
+         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
+         this->declare_parameter<double>("pcd_save.voxel_size", 0.05);
+         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
+@@ -862,6 +912,15 @@ public:
+         this->get_parameter_or<double>("mapping.acc_cov",acc_cov,0.1);
+         this->get_parameter_or<double>("mapping.b_gyr_cov",b_gyr_cov,0.0001);
+         this->get_parameter_or<double>("mapping.b_acc_cov",b_acc_cov,0.0001);
++        this->get_parameter_or<double>(
++            "health.min_match_ratio", health_min_match_ratio, 0.05);
++        this->get_parameter_or<double>(
++            "health.max_mean_residual", health_max_mean_residual, 0.20);
++        this->get_parameter_or<double>(
++            "health.max_translation_condition",
++            health_max_translation_condition, 50.0);
++        this->get_parameter_or<bool>(
++            "health.require_convergence", health_require_convergence, true);
+         this->get_parameter_or<double>("preprocess.blind", p_pre->blind, 0.01);
+         this->get_parameter_or<int>("preprocess.lidar_type", p_pre->lidar_type, AVIA);
+         this->get_parameter_or<int>("preprocess.scan_line", p_pre->N_SCANS, 16);
+@@ -870,7 +929,7 @@ public:
+         this->get_parameter_or<int>("point_filter_num", p_pre->point_filter_num, 2);
+         this->get_parameter_or<bool>("feature_extract_enable", p_pre->feature_enabled, false);
+         this->get_parameter_or<bool>("runtime_pos_log_enable", runtime_pos_log, 0);
+-        this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, true);
++        this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, false);
+         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
+         this->get_parameter_or<double>("pcd_save.voxel_size", pcd_save_voxel_size, 0.05);
+         if (pcd_save_en)
+@@ -878,6 +937,15 @@ public:
+         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
+         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
+ 
++        if (
++            health_min_match_ratio < 0.0 || health_min_match_ratio > 1.0 ||
++            health_max_mean_residual <= 0.0 ||
++            health_max_translation_condition <= 1.0)
++        {
++            throw std::invalid_argument(
++                "FAST-LIO health and degeneracy parameters are invalid");
++        }
++
+         RCLCPP_INFO(this->get_logger(), "p_pre->lidar_type %d", p_pre->lidar_type);
+ 
+         path.header.stamp = this->get_clock()->now();
+@@ -941,6 +1009,17 @@ public:
+         pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", 20);
+         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
+         pubPath_ = this->create_publisher<nav_msgs::msg::Path>("/path", 20);
++        pubHealth_ = this->create_publisher<std_msgs::msg::Bool>(
++            "/fastlio/valid", rclcpp::QoS(1).reliable().transient_local());
++        pubResetEpoch_ = this->create_publisher<std_msgs::msg::UInt64>(
++            "/fastlio/reset_epoch",
++            rclcpp::QoS(1).reliable().transient_local());
++        std_msgs::msg::UInt64 initial_reset;
++        initial_reset.data = 0;
++        pubResetEpoch_->publish(initial_reset);
++        std_msgs::msg::Bool initial_health;
++        initial_health.data = false;
++        pubHealth_->publish(initial_health);
+         tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+ 
+         //------------------------------------------------------------------------------------------------------
+@@ -951,6 +1030,13 @@ public:
+         map_pub_timer_ = rclcpp::create_timer(this, this->get_clock(), map_period_ms, std::bind(&LaserMappingNode::map_publish_callback, this));
+ 
+         map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save", std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2));
++        reset_localization_srv_ = this->create_service<std_srvs::srv::Trigger>(
++            "/fastlio/reset_localization",
++            std::bind(
++                &LaserMappingNode::reset_localization_callback,
++                this,
++                std::placeholders::_1,
++                std::placeholders::_2));
+ 
+         RCLCPP_INFO(this->get_logger(), "Node init finished.");
+     }
+@@ -963,15 +1049,124 @@ public:
+     }
+ 
+ private:
++    static void reset_scan_health_state()
++    {
++        translation_degenerate_directions = 3;
++        effct_feat_num = 0;
++        feats_down_size = 0;
++    }
++
++    void publish_health(bool valid)
++    {
++        if (valid == last_published_health_)
++        {
++            return;
++        }
++        last_published_health_ = valid;
++        std_msgs::msg::Bool message;
++        message.data = valid;
++        pubHealth_->publish(message);
++    }
++
++    void reset_localization_callback(
++        const std_srvs::srv::Trigger::Request::SharedPtr request,
++        std_srvs::srv::Trigger::Response::SharedPtr response)
++    {
++        (void)request;
++        reset_requested_.store(true, std::memory_order_release);
++        response->success = true;
++        response->message =
++            "Local FAST-LIO map reset scheduled; reinitializing from fresh scans.";
++        publish_health(false);
++    }
++
++    void perform_localization_reset()
++    {
++        {
++            std::lock_guard<std::mutex> lock(mtx_buffer);
++            lidar_buffer.clear();
++            imu_buffer.clear();
++            time_buffer.clear();
++        }
++
++        ikdtree.Clear();
++        pcl_wait_pub->clear();
++        featsFromMap->clear();
++        feats_undistort->clear();
++        feats_down_body->clear();
++        feats_down_world->clear();
++        normvec->clear();
++        laserCloudOri->clear();
++        corr_normvect->clear();
++        pointSearchInd_surf.clear();
++        Nearest_Points.clear();
++        path.poses.clear();
++        if (voxel_save_buffer)
++        {
++            voxel_save_buffer->clear();
++        }
++
++        lidar_pushed = false;
++        is_first_lidar = true;
++        last_timestamp_lidar = 0.0;
++        last_timestamp_imu = -1.0;
++        scan_num = 0;
++        lidar_mean_scantime = 0.0;
++        first_lidar_time = 0.0;
++        flg_first_scan = true;
++        flg_EKF_inited = false;
++        Localmap_Initialized = false;
++        position_last = Zero3d;
++        reset_scan_health_state();
++        res_mean_last = 0.0;
++
++        state_ikfom reset_state;
++        reset_state.pos = Zero3d;
++        reset_state.rot = Eye3d;
++        reset_state.offset_R_L_I = Lidar_R_wrt_IMU;
++        reset_state.offset_T_L_I = Lidar_T_wrt_IMU;
++        reset_state.vel = Zero3d;
++        reset_state.bg = Zero3d;
++        reset_state.ba = Zero3d;
++        reset_state.grav = S2(-V3D(0.0, 0.0, G_m_s2));
++        kf.change_x(reset_state);
++        state_point = reset_state;
++        pos_lid = Zero3d;
++        euler_cur = Zero3d;
++        esekfom::esekf<state_ikfom, 12, input_ikfom>::cov reset_covariance =
++            esekfom::esekf<state_ikfom, 12, input_ikfom>::cov::Identity();
++        kf.change_P(reset_covariance);
++        p_imu->Reset();
++
++        const std::uint64_t epoch =
++            reset_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
++        std_msgs::msg::UInt64 reset_message;
++        reset_message.data = epoch;
++        pubResetEpoch_->publish(reset_message);
++        publish_health(false);
++        RCLCPP_WARN(
++            this->get_logger(),
++            "Local FAST-LIO map reset complete; reset epoch %llu, "
++            "waiting for fresh IMU/LiDAR initialization",
++            static_cast<unsigned long long>(epoch));
++    }
++
+     void timer_callback()
+     {
++        if (reset_requested_.exchange(false, std::memory_order_acq_rel))
++        {
++            perform_localization_reset();
++        }
+         if(sync_packages(Measures))
+         {
++            reset_scan_health_state();
++
+             if (flg_first_scan)
+             {
+                 first_lidar_time = Measures.lidar_beg_time;
+                 p_imu->first_lidar_time = first_lidar_time;
+                 flg_first_scan = false;
++                publish_health(false);
+                 return;
+             }
+ 
+@@ -990,6 +1185,7 @@ private:
+ 
+             if (feats_undistort->empty() || (feats_undistort == NULL))
+             {
++                publish_health(false);
+                 RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
+                 return;
+             }
+@@ -1007,6 +1203,7 @@ private:
+             /*** initialize the map kdtree ***/
+             if(ikdtree.Root_Node == nullptr)
+             {
++                publish_health(false);
+                 RCLCPP_INFO(this->get_logger(), "Initialize the map kdtree");
+                 if(feats_down_size > 5)
+                 {
+@@ -1028,7 +1225,10 @@ private:
+             /*** ICP and iterated Kalman filter update ***/
+             if (feats_down_size < 5)
+             {
+-                RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
++                publish_health(false);
++                RCLCPP_WARN_THROTTLE(
++                    this->get_logger(), *this->get_clock(), 1000,
++                    "No point, skip this scan!\n");
+                 return;
+             }
+             
+@@ -1057,7 +1257,78 @@ private:
+             /*** iterated state estimation ***/
+             double t_update_start = omp_get_wtime();
+             double solve_H_time = 0;
+-            kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
++            state_ikfom propagated_state = kf.get_x();
++            esekfom::esekf<state_ikfom, 12, input_ikfom>::cov
++                propagated_covariance = kf.get_P();
++            bool update_converged = false;
++            const bool update_returned =
++                kf.update_iterated_dyn_share_modified(
++                    LASER_POINT_COV, solve_H_time,
++                    &update_converged);
++            const double match_ratio =
++                static_cast<double>(effct_feat_num) /
++                static_cast<double>(std::max(feats_down_size, 1));
++
++            std::string rejection_reason;
++            if (!update_returned)
++            {
++                rejection_reason = "update_failed";
++            }
++            else if (health_require_convergence && !update_converged)
++            {
++                rejection_reason = "not_converged";
++            }
++            else if (!std::isfinite(res_mean_last) ||
++                     res_mean_last > health_max_mean_residual)
++            {
++                rejection_reason = "high_residual";
++            }
++            else if (match_ratio < health_min_match_ratio)
++            {
++                rejection_reason = "insufficient_matches";
++            }
++            else if (translation_degenerate_directions >= 2)
++            {
++                rejection_reason = "translation_degenerate";
++            }
++            else
++            {
++                const state_ikfom &updated_state = kf.get_x();
++                const bool finite_state =
++                    updated_state.pos.allFinite() &&
++                    updated_state.rot.coeffs().allFinite() &&
++                    updated_state.offset_R_L_I.coeffs().allFinite() &&
++                    updated_state.offset_T_L_I.allFinite() &&
++                    updated_state.vel.allFinite() &&
++                    updated_state.bg.allFinite() &&
++                    updated_state.ba.allFinite() &&
++                    updated_state.grav.vec.allFinite();
++                if (!finite_state)
++                {
++                    rejection_reason = "non_finite_state";
++                }
++            }
++
++            if (!rejection_reason.empty())
++            {
++                kf.change_x(propagated_state);
++                kf.change_P(propagated_covariance);
++                publish_health(false);
++                RCLCPP_WARN_THROTTLE(
++                    this->get_logger(), *this->get_clock(), 1000,
++                    "FAST-LIO update rejected (%s); pose/map output paused",
++                    rejection_reason.c_str());
++                return;
++            }
++
++            if (translation_degenerate_directions > 0)
++            {
++                RCLCPP_WARN_THROTTLE(
++                    this->get_logger(), *this->get_clock(), 1000,
++                    "FAST-LIO constrained %d degenerate translation direction(s)",
++                    translation_degenerate_directions);
++            }
++            publish_health(true);
+             state_point = kf.get_x();
+             euler_cur = SO3ToEuler(state_point.rot);
+             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
+@@ -1143,6 +1414,8 @@ private:
+     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap_;
+     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped_;
+     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath_;
++    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pubHealth_;
++    rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr pubResetEpoch_;
+     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
+     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
+     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
+@@ -1151,6 +1424,10 @@ private:
+     rclcpp::TimerBase::SharedPtr timer_;
+     rclcpp::TimerBase::SharedPtr map_pub_timer_;
+     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
++    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_localization_srv_;
++    std::atomic<bool> reset_requested_{false};
++    std::atomic<std::uint64_t> reset_epoch_{0};
++    bool last_published_health_ = false;
+ 
+     bool effect_pub_en = false, map_pub_en = false;
+     int effect_feat_num = 0, frame_num = 0;

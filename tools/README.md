@@ -17,7 +17,8 @@ restarts SCAN when relocalization is already converged.
 # FAST-LIO2 (ROS 2 Foxy)
 
 `install_fastlio_foxy.sh` checks out the pinned FAST-LIO2 revision, applies
-the Foxy, TF-remap, and gravity-alignment patches, and builds `fast_lio`:
+the Foxy, TF-remap, gravity-alignment, health-gate, runtime ikd-Tree clear,
+and 5 Hz cloud-rate patches, and builds `fast_lio`:
 
 ```bash
 ./tools/install_fastlio_foxy.sh ~/fastlio_ws
@@ -25,6 +26,41 @@ the Foxy, TF-remap, and gravity-alignment patches, and builds `fast_lio`:
 
 The Go2 deployment and runtime sequence are documented in the repository root
 `必看.md`.
+
+# Drift protection and SC-PGO
+
+The localization stack used by SCAN-Planner has three cooperating layers:
+
+- `lio_bridge` uses fixed calibrated IMU/base and L1/base extrinsics. It
+  rejects pose jumps, compares LIO velocity with SportModeState chassis speed,
+  and latches a drift fault instead of forwarding a corrupted pose or cloud.
+- `lio_sc_pgo` maintains a Scan Context pose graph and bounded keyframe
+  history. Accepted loop closures become pose-reset epochs so downstream
+  consumers stop before the local map is rebuilt.
+- `fast_lio` rejects degenerate or non-finite updates, constrains weak
+  translation directions, supports a runtime local-map reset, and publishes
+  registered clouds at 5 Hz to match the navigation bandwidth.
+
+Build the pose-graph package on a machine with GTSAM 4.2:
+
+```bash
+./tools/install_gtsam_foxy.sh
+colcon build --packages-select lio_bridge lio_sc_pgo \
+  --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+```
+
+The Go2 resident units run:
+
+```text
+go2-fastlio.service    -> /Odometry and /cloud_registered_body
+go2-lio-pgo.service    -> /LIO/pgo/odom, /LIO/pgo/health and reset epochs
+go2-lio-bridge.service -> /LIO/odom_vehicle, /LIO/odom_imu,
+                          /LIO/clouds_lidar, /LIO/health and drift state
+```
+
+`scan_planner_node` cancels an active trajectory when localization becomes
+unhealthy or a pose-reset epoch is announced. The closed-loop controller
+stops immediately and ignores trajectories older than the cancellation.
 
 # World alignment calibration
 
@@ -43,14 +79,17 @@ python3 tools/calibrate_world_alignment.py
 Run it on a stationary robot with a fresh map. The default `1.5 m` radius and
 lowest `12%` height band isolate the floor around the robot.
 
-# Wi-Fi TCP state bridge
+# Wi-Fi state/control and UDP point-cloud bridge
 
 `scan_wifi_bridge.py` keeps ROS/DDS local to each machine and sends only the
 SCAN visualization graph across the Go2 Wi-Fi link:
 
 - Go2 DDS: `eth0`, including `--server`
 - workstation DDS: `lo`, including `--client` and RViz
-- cross-machine: TCP `9000`
+- state and control: TCP `9000`
+- live LiDAR scan: UDP `9001`
+- occupancy and inflated occupancy maps: compressed TCP `9001`
+- legacy all-heavy fallback: TCP `9001`
 
 On Go2:
 
@@ -74,12 +113,26 @@ destroyed after the last requesting client disconnects. This prevents unused
 topics, including publisher-on-subscription topics such as `/go2/imu_yaw`, from
 consuming Go2 CPU. Every uplink subscription receives raw serialized bytes,
 including Marker topics, and each frame is encoded once on Go2 and shared by
-all client writers. Fast state messages are prioritized over cloud/grid frames
-in both server and workstation queues.
+all client writers. State and control traffic uses TCP port `9000`.
+`/LIO/clouds_lidar` uses UDP port `9001`: it is compressed once, split into
+MTU-safe fragments of at most 1200 bytes, and sent with a frame sequence number
+and fragment index/count. The workstation reassembles only complete frames; if
+a fragment is lost, that one frame is discarded and the next proceeds. UDP
+clients renew their topic subscription every 2 seconds and the server releases
+an inactive subscription after 8 seconds.
 
-The workstation client keeps point-cloud topics in a one-frame heavy queue and
-all other topics in a separate fast queue, so a slow point-cloud publish cannot
-block odometry, TF, Path, or Goal state.
+The rendered SCAN obstacle maps use `/grid_map/occupancy` (2 Hz) and
+`/grid_map/occupancy_inflate` (1 Hz). They are much larger than the live scan,
+so each is compressed once on Go2 and sent over the reliable TCP `9001` heavy
+channel. This preserves the filled obstacle-inflation map without letting a
+single lost UDP fragment blank the whole occupancy layer, and it keeps the
+separate TCP `9000` state/odometry channel free of head-of-line blocking. Use
+`--heavy-transport udp` only for diagnostics that do not need reliable maps,
+`--heavy-transport tcp` to force every heavy topic onto TCP, and `--heavy-port
+0` only for compatibility with a legacy single-port peer. Both ends request
+4 MB kernel socket buffers for UDP bursts; Linux may cap the effective value
+according to `net.core.rmem_max` and `net.core.wmem_max`. TCP channels have a
+12-second receive watchdog for automatic reconnection after an adapter reset.
 The default server accepts clients without an IP filter. Set
 `SCAN_BRIDGE_ALLOW_CLIENT` only when restricting access; list every workstation
 IP separated by commas so each operator can connect to the same server.
@@ -89,7 +142,7 @@ for other connected workstations; each station stops only its local client.
 Each client can limit the uplink topics it receives:
 
 ```bash
-# Default SCAN/RViz profile (15 required topics)
+# Default SCAN/RViz profile (15 required topics, including occupancy maps)
 python3 tools/scan_wifi_bridge.py \
   --client --host 192.168.76.1 --port 9000 --topics rviz
 
@@ -107,9 +160,10 @@ python3 tools/scan_wifi_bridge.py \
   --client --host 192.168.76.1 --port 9000 --topics none
 ```
 
-The filter is negotiated during the clock handshake. `start_scan_stack.sh` and
-`restart_rviz.sh` explicitly use `--topics rviz`; override them with
-`SCAN_BRIDGE_TOPICS`. The relocalization tool uses its own
+The state/control filter is negotiated during the clock handshake; heavy
+topics are selected separately by the renewable UDP subscription.
+`start_scan_stack.sh` and `restart_rviz.sh` explicitly use `--topics rviz`;
+override them with `SCAN_BRIDGE_TOPICS`. The relocalization tool uses its own
 `--topics relocalization` set. The bridge protocol version is bumped whenever
 this handshake changes; all machines must be updated together.
 Global compression is off by default. `/grid_map/occupancy_inflate` is always
@@ -172,8 +226,8 @@ A Semantic-Geometric Global BEV is generated from
 `/bev_map/hsgm_image` with JSON metadata on `/bev_map/hsgm_meta`. The map uses
 light gray for traversable space, black for obstacles, hatched white for
 unknown space, colored numbered diamonds for accumulated semantic objects,
-numbered cyan circles for reachable candidate waypoints, and a blue arrow for
-the robot pose. `person` instances are excluded from this Semantic-Geometric Global BEV
+compact numbered cyan dots for reachable candidate waypoints, and a blue arrow
+for the robot pose. `person` instances are excluded from this Semantic-Geometric Global BEV
 layer, its candidate clearance, and its metadata; other semantic objects remain
 visible. The VLM uses this view as its primary BEV input when available.
 `/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
@@ -442,8 +496,30 @@ code fall back to the older height/horizon model, controlled by
 The relay retries while the A4000 reports `waiting`, so a temporarily offline
 panorama does not block the rest of the navigation stack. Configure it with
 `SCAN_PANORAMA_HOST`, `SCAN_PANORAMA_PORT`, `SCAN_PANORAMA_MAX_WIDTH`,
-`SCAN_VLM_PANORAMA_MAX_AGE`, and `SCAN_VLM_PANORAMA_WIDTH`, or disable the
-stream with `SCAN_PANORAMA_ENABLE=0`.
+`SCAN_VLM_PANORAMA_MAX_AGE`, `SCAN_VLM_PANORAMA_WIDTH` (default `1280`),
+and `SCAN_VLM_PANORAMA_JPEG_QUALITY` (default `85`), or disable the stream
+with `SCAN_PANORAMA_ENABLE=0`. The higher panorama JPEG quality is isolated
+from the front-camera and BEV quality so small objects and text remain
+recognizable without increasing every VLM image unnecessarily.
+When a navigation instruction names a concrete object, the Agent requests a
+normalized panorama bounding box in the same VLM response and keeps that box
+on the live panorama overlay. Target distance is estimated first from current
+LiDAR points projected inside that panorama box, with the VLM's
+`estimated_distance_m` as fallback. Objects at or below
+`SCAN_PANORAMA_TARGET_NEAR_DISTANCE` (default `2.0 m`) are reported as already
+found: the box remains visible, but no radar/global-BEV projection, `OBSERVE`
+goal or SCAN approval is created. This avoids the floor-ray error for nearby
+objects on desks and tables, where the box-bottom ray would otherwise pass
+through the tabletop and intersect distant floor. For farther targets, the box
+bearing is combined with the measured range to place the ground footprint; a
+connected, collision-free route candidate is then selected as the green
+`OBSERVE` goal, preferring a `1.10 m` standoff while enforcing at least
+`0.70 m` target clearance. Tune these with
+`SCAN_PANORAMA_TARGET_STANDOFF` and
+`SCAN_PANORAMA_TARGET_MIN_CLEARANCE`; confidence and projection range are
+controlled by `SCAN_PANORAMA_TARGET_MIN_CONFIDENCE` (default `0.60`) and
+`SCAN_PANORAMA_TARGET_MAX_RANGE` (default `15.0`). The existing RViz approval
+step still precedes publishing the SCAN goal.
 When the campus network cannot open new TCP connections directly to A4000, the
 stack maintains dedicated SSH tunnels. On the workstation, A4000 stitch input
 `19996` maps to `127.0.0.1:9998` and the panorama stream `19997` maps to
@@ -453,6 +529,17 @@ preserves the working sender path. If the stream is unavailable, it probes both
 paths from Go2 and configures the `insta360-camera-net` sender to use the
 direct A4000 address when available, otherwise the `127.0.0.1:19998` reverse
 tunnel.
+
+The panorama output on A4000 may use either the legacy timed TCP stream or the
+current `SUPF` v3 JPEG-over-UDP stream. `panorama_camera_relay.py` uses
+`SCAN_PANORAMA_TRANSPORT=auto` by default: it selects TCP when port `9997`
+accepts a connection and otherwise subscribes to UDP port `9997` with the
+eight-byte `SUPF` request. UDP frames use a 96-byte big-endian header with
+sequence, fragment index/count and total size, followed by at most 1200 bytes
+of JPEG payload. The relay reassembles only complete frames and subscribes
+once per second while receiving. Set `SCAN_PANORAMA_TRANSPORT=tcp` or `udp` to
+pin a protocol.
+
 Both `start_scan_stack.sh` and `restart_rviz.sh` run this selection before
 starting the panorama relay. Reconfiguring preserves the previous container as
 a stopped backup and rolls back if the replacement cannot start. Configure or
@@ -464,8 +551,10 @@ Both the front camera and VLM overlay start by default with the full stack. Set
 `SCAN_CAMERA_ENABLE=0` to disable the camera, or `SCAN_VLM_ENABLE=0` to keep the
 camera but skip VLM candidate generation.
 The Unitree source is 1920x1080; `front_camera_bridge.py` downsamples it to
-1280x720 before JPEG encoding. The default is 5 Hz, about 0.45 MB/s; raise it
-with `SCAN_CAMERA_FPS=15` if needed. Disable the camera with
+1280x720 before JPEG encoding. Capture runs at 8 Hz while the relay publishes
+the required frames at 5 Hz, avoiding double-rate Go2 encoding and CPU load.
+The relay rate is `SCAN_CAMERA_FPS`; the resident Go2 service capture rate is
+set in `go2-front-camera.service`. Disable the camera with
 `SCAN_CAMERA_ENABLE=0`. YOLO, SegFormer, and the depth-color camera overlay are
 disabled by default and can be enabled explicitly with their `SCAN_*_ENABLE`
 environment variables.

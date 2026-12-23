@@ -29,11 +29,19 @@
       b_gyr_cov: 0.0001
       fov_degree: 360.0
       det_range: 100.0
-      extrinsic_est_en: true
+      extrinsic_est_en: false
       extrinsic_T: [-0.011, -0.02329, 0.04412]
       extrinsic_R: [1.0, 0.0, 0.0,
                     0.0, 1.0, 0.0,
                     0.0, 0.0, 1.0]
+
+    health:
+      min_match_ratio: 0.05
+      max_mean_residual: 0.20
+      max_translation_condition: 50.0
+      # FAST-LIO intentionally caps iterations at max_iteration. Residual,
+      # match-ratio, observability, and finite-state gates decide frame health.
+      require_convergence: false
 
     publish:
       path_en: false
@@ -42,8 +50,9 @@
       scan_publish_en: true
       dense_publish_en: false
       scan_bodyframe_pub_en: true
+      # MID-360 runs at 10 Hz; publish every second registered scan.
+      scan_publish_divisor: 2
 
     pcd_save:
       pcd_save_en: true
       voxel_size: 0.05
-      interval: -1

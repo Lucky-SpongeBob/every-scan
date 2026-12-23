@@ -136,6 +136,26 @@ namespace scan_planner
     visualization_ = vis;
   }
 
+  void SCANPlannerManager::resetAfterPoseReset()
+  {
+    if (grid_map_)
+      grid_map_->resetBuffer();
+
+    local_data_.duration_ = 0.0;
+    local_data_.start_pos_.setZero();
+    local_data_.start_time_ = rclcpp::Time(
+        0, 0,
+        node_ ? node_->get_clock()->get_clock_type() : RCL_ROS_TIME);
+    global_data_.local_traj_.clear();
+    global_data_.global_duration_ = 0.0;
+    global_data_.local_start_time_ = -1.0;
+    global_data_.local_end_time_ = -1.0;
+    global_data_.time_increase_ = 0.0;
+    global_data_.last_time_inc_ = 0.0;
+    global_data_.last_progress_time_ = 0.0;
+    continuous_failures_count_ = 0;
+  }
+
   // !SECTION
 
   // SECTION rebond replanning

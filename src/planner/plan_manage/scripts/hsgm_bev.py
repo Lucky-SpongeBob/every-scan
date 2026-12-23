@@ -1,6 +1,7 @@
 """Semantic-geometric global BEV rendering for the VLM."""
 
 import math
+import os
 
 import cv2
 import numpy as np
@@ -14,8 +15,14 @@ HSGM_GRID_BGR = (208, 208, 204)
 HSGM_CANDIDATE_BGR = (255, 225, 30)
 HSGM_ROBOT_BGR = (255, 120, 0)
 HSGM_TARGET_BGR = (0, 220, 255)
+HSGM_DETECTED_TARGET_BGR = (45, 65, 235)
+HSGM_OBSERVATION_BGR = (55, 220, 65)
 HSGM_HISTORY_OLD_BGR = (184, 130, 214)
 HSGM_HISTORY_NEW_BGR = (186, 54, 230)
+HSGM_CANDIDATE_RADIUS = 6
+HSGM_CANDIDATE_OUTLINE_RADIUS = 7
+HSGM_CANDIDATE_OUTLINE_THICKNESS = 2
+HSGM_CANDIDATE_LABEL_SCALE = 0.28
 SEMANTIC_GEOMETRIC_BEV_TITLE = "SEMANTIC-GEOMETRIC GLOBAL BEV"
 HSGM_EXCLUDED_SEMANTIC_LABELS = frozenset({"person"})
 HSGM_SEMANTIC_COLORS_BGR = (
@@ -27,6 +34,11 @@ HSGM_SEMANTIC_COLORS_BGR = (
     (200, 80, 255),
     (180, 220, 40),
     (80, 80, 240),
+)
+HSGM_CJK_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
 )
 
 
@@ -423,6 +435,54 @@ def build_hsgm_candidates(
 
 
 def _draw_text_box(image, text, origin, color, scale=0.38):
+    text = str(text)
+    if not text.isascii():
+        try:
+            from PIL import Image as PillowImage
+            from PIL import ImageDraw, ImageFont
+
+            font = None
+            font_size = max(11, int(round(float(scale) * 34.0)))
+            for path in HSGM_CJK_FONT_CANDIDATES:
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    font = ImageFont.truetype(path, font_size)
+                    break
+                except OSError:
+                    continue
+            if font is None:
+                raise OSError("no CJK font")
+            text_width, text_height = font.getsize(text)
+            x = max(2, min(image.shape[1] - 8, int(round(origin[0]))))
+            y = max(2, min(image.shape[0] - 8, int(round(origin[1]))))
+            panel_width = min(image.shape[1] - x, int(text_width) + 14)
+            panel_height = min(image.shape[0] - y, int(text_height) + 10)
+            panel_rgb = PillowImage.new(
+                "RGB",
+                (panel_width, panel_height),
+                (20, 20, 24),
+            )
+            draw = ImageDraw.Draw(panel_rgb)
+            rgb = tuple(int(value) for value in reversed(color))
+            draw.text((7, 4), text, font=font, fill=rgb)
+            image[y:y + panel_height, x:x + panel_width] = (
+                np.asarray(panel_rgb)[:, :, ::-1]
+            )
+            cv2.rectangle(
+                image,
+                (x, y),
+                (x + panel_width - 1, y + panel_height - 1),
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+            return
+        except Exception:
+            text = text.encode(
+                "ascii",
+                errors="ignore",
+            ).decode("ascii").strip() or "OBJECT"
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
     size, baseline = cv2.getTextSize(text, font, scale, thickness)
@@ -603,6 +663,8 @@ def annotate_hsgm(
     target_world=None,
     include_semantics=True,
     trajectory=None,
+    detected_target=None,
+    target_label="TARGET",
 ):
     annotated = image.copy()
     map_left, map_top, map_size, _ = layout["map_rect"]
@@ -731,27 +793,37 @@ def annotate_hsgm(
             continue
         u = int(round(center[0]))
         v = int(round(center[1]))
-        cv2.circle(annotated, (u, v), 15, (18, 20, 24), -1, cv2.LINE_AA)
         cv2.circle(
             annotated,
             (u, v),
-            15,
+            HSGM_CANDIDATE_OUTLINE_RADIUS,
+            (18, 20, 24),
+            HSGM_CANDIDATE_OUTLINE_THICKNESS,
+            cv2.LINE_AA,
+        )
+        cv2.circle(
+            annotated,
+            (u, v),
+            HSGM_CANDIDATE_RADIUS,
             HSGM_CANDIDATE_BGR,
-            3,
+            -1,
             cv2.LINE_AA,
         )
         text = str(candidate["id"])
         size = cv2.getTextSize(
-            text, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2
+            text,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            HSGM_CANDIDATE_LABEL_SCALE,
+            1,
         )[0]
         cv2.putText(
             annotated,
             text,
             (u - size[0] // 2, v + size[1] // 2),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (250, 250, 250),
-            2,
+            HSGM_CANDIDATE_LABEL_SCALE,
+            (18, 20, 24),
+            1,
             cv2.LINE_AA,
         )
 
@@ -789,37 +861,124 @@ def annotate_hsgm(
         cv2.circle(annotated, center, 7, (250, 250, 250), -1, cv2.LINE_AA)
         cv2.circle(annotated, center, 4, HSGM_ROBOT_BGR, -1, cv2.LINE_AA)
 
+    detected_world = (
+        _semantic_world_xyz(detected_target)
+        if isinstance(detected_target, dict)
+        else None
+    )
+    detected_pixel = (
+        world_to_hsgm_pixel(
+            detected_world[0],
+            detected_world[1],
+            layout,
+        )
+        if detected_world is not None
+        else None
+    )
+    target_pixel = None
     if target_world is not None:
         target_pixel = world_to_hsgm_pixel(
             target_world[0],
             target_world[1],
             layout,
         )
-        if target_pixel is not None:
-            target_u = int(round(target_pixel[0]))
-            target_v = int(round(target_pixel[1]))
+    if detected_pixel is not None and target_pixel is not None:
+        detected_u = int(round(detected_pixel[0]))
+        detected_v = int(round(detected_pixel[1]))
+        target_u = int(round(target_pixel[0]))
+        target_v = int(round(target_pixel[1]))
+        if (
+            map_left <= detected_u < map_left + map_size
+            and map_top <= detected_v < map_top + map_size
+            and map_left <= target_u < map_left + map_size
+            and map_top <= target_v < map_top + map_size
+        ):
+            cv2.line(
+                annotated,
+                (detected_u, detected_v),
+                (target_u, target_v),
+                HSGM_OBSERVATION_BGR,
+                2,
+                cv2.LINE_AA,
+            )
+    if detected_pixel is not None:
+        target_u = int(round(detected_pixel[0]))
+        target_v = int(round(detected_pixel[1]))
+        if (
+            map_left <= target_u < map_left + map_size
+            and map_top <= target_v < map_top + map_size
+        ):
             cv2.drawMarker(
                 annotated,
                 (target_u, target_v),
-                HSGM_TARGET_BGR,
+                HSGM_DETECTED_TARGET_BGR,
                 cv2.MARKER_CROSS,
-                26,
-                3,
+                16,
+                2,
                 cv2.LINE_AA,
             )
             cv2.circle(
                 annotated,
                 (target_u, target_v),
+                7,
+                HSGM_DETECTED_TARGET_BGR,
+                2,
+                cv2.LINE_AA,
+            )
+            label = str(
+                detected_target.get("label", "object")
+            )
+            text = "OBJECT %s" % label
+            _draw_text_box(
+                annotated,
+                text[:28],
+                (target_u + 10, max(map_top + 12, target_v - 10)),
+                HSGM_DETECTED_TARGET_BGR,
+                scale=0.34,
+            )
+    if target_pixel is not None:
+        target_u = int(round(target_pixel[0]))
+        target_v = int(round(target_pixel[1]))
+        if (
+            map_left <= target_u < map_left + map_size
+            and map_top <= target_v < map_top + map_size
+        ):
+            marker_color = (
+                HSGM_OBSERVATION_BGR
+                if target_label == "OBSERVE"
+                else HSGM_TARGET_BGR
+            )
+            cv2.circle(
+                annotated,
+                (target_u, target_v),
+                10,
+                (18, 20, 24),
+                5,
+                cv2.LINE_AA,
+            )
+            cv2.circle(
+                annotated,
+                (target_u, target_v),
+                10,
+                marker_color,
+                3,
+                cv2.LINE_AA,
+            )
+            cv2.drawMarker(
+                annotated,
+                (target_u, target_v),
+                marker_color,
+                cv2.MARKER_CROSS,
                 18,
-                HSGM_TARGET_BGR,
                 2,
                 cv2.LINE_AA,
             )
             _draw_text_box(
                 annotated,
-                "TARGET",
-                (target_u + 15, max(map_top + 14, target_v - 14)),
-                HSGM_TARGET_BGR,
+                str(target_label)[:18],
+                (target_u + 12, max(map_top + 12, target_v - 12)),
+                marker_color,
+                scale=0.36,
             )
 
     legend_top = int(layout["legend_top"])
@@ -851,7 +1010,22 @@ def annotate_hsgm(
     x = legend_x
     for title, color, style in entries:
         if style == "circle":
-            cv2.circle(annotated, (x + 8, legend_y - 4), 6, color, -1, cv2.LINE_AA)
+            cv2.circle(
+                annotated,
+                (x + 8, legend_y - 4),
+                5,
+                (18, 20, 24),
+                -1,
+                cv2.LINE_AA,
+            )
+            cv2.circle(
+                annotated,
+                (x + 8, legend_y - 4),
+                3,
+                color,
+                -1,
+                cv2.LINE_AA,
+            )
         elif style == "line":
             cv2.line(
                 annotated,
@@ -929,6 +1103,8 @@ def render_hsgm_bev(
     include_semantics=True,
     title_text=None,
     trajectory=None,
+    detected_target=None,
+    target_label="TARGET",
 ):
     semantic_objects = (
         filter_hsgm_semantic_objects(semantic_objects)
@@ -977,6 +1153,8 @@ def render_hsgm_bev(
         target_world=target_world,
         include_semantics=include_semantics,
         trajectory=trajectory_points,
+        detected_target=detected_target,
+        target_label=target_label,
     )
     meta = {
         "size": int(layout["canvas_size"]),
@@ -1012,6 +1190,30 @@ def render_hsgm_bev(
             if _semantic_world_xyz(item) is not None
         ],
     }
+    if target_world is not None:
+        meta["target_world_xyz"] = [
+            round(float(value), 4)
+            for value in list(target_world)[:3]
+        ]
+        meta["target_label"] = str(target_label)
+    if isinstance(detected_target, dict):
+        detected_world = _semantic_world_xyz(detected_target)
+        meta["detected_target"] = {
+            "label": str(
+                detected_target.get("label", "object")
+            ),
+            "confidence": float(
+                detected_target.get("confidence", 0.0)
+            ),
+            "world_xyz": (
+                [round(float(value), 4) for value in detected_world]
+                if detected_world is not None
+                else []
+            ),
+            "bbox_norm": list(
+                detected_target.get("bbox_norm") or []
+            ),
+        }
     if trajectory_points is not None:
         meta["trajectory"] = trajectory_points
         meta["trajectory_count"] = len(trajectory_points)

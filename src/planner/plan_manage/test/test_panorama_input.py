@@ -1,6 +1,9 @@
 from pathlib import Path
+from collections import deque
 import io
 import json
+import math
+import socket
 import sys
 import threading
 import time
@@ -28,17 +31,23 @@ from panorama_camera_relay import (  # noqa: E402
     PREFIX,
     TIMING_FIELDS,
     TimedPanoramaClient,
+    TimedPanoramaUdpAssembler,
+    TimedPanoramaUdpClient,
+    UDP_HEADER,
+    UDP_SUBSCRIPTION_PACKET,
     VERSION,
     panorama_endpoints,
     panorama_source_age_s,
 )
 from vlm_pixel_shadow import (  # noqa: E402
+    _load_cjk_label_font,
     VlmPixelShadow,
     apply_transform_to_xyz,
     annotate_hsgm_candidate_prefixes,
     annotate_panorama_for_vlm,
     append_odometry_trajectory,
     append_spatial_goal,
+    choose_safe_observation_candidate,
     filter_agent_candidates_with_spatial_memory,
     filter_fused_candidates_with_global_bev,
     format_spatial_memory_prompt,
@@ -49,6 +58,8 @@ from vlm_pixel_shadow import (  # noqa: E402
     odometry_motion_active,
     parse_agent_candidate_choice,
     parse_instruction_decomposition,
+    parse_object_search_response,
+    parse_panorama_target_detection,
 )
 from vlm_common import query_json  # noqa: E402
 
@@ -183,6 +194,119 @@ def test_panorama_client_decodes_legacy_rgba_frame():
     assert timing["payload_size"] == 7 * 5 * 4
 
 
+def test_panorama_udp_assembler_handles_out_of_order_fragments():
+    payload = bytes(range(251)) * 11
+    fields = (
+        48,
+        24,
+        123,
+        1_700_000_000_123_456_789,
+        1_700_000_000_100_000_000,
+        8,
+        2_000_000,
+        1_000_000,
+    )
+    fragments = [
+        payload[offset:offset + 1200]
+        for offset in range(0, len(payload), 1200)
+    ]
+    datagrams = [
+        UDP_HEADER.pack(
+            b"SUPF",
+            3,
+            CODEC_JPEG,
+            91,
+            index,
+            len(fragments),
+            len(payload),
+            0,
+            *fields,
+        ) + fragment
+        for index, fragment in enumerate(fragments)
+    ]
+    assembler = TimedPanoramaUdpAssembler()
+
+    assert assembler.offer(datagrams[2], now=1.0) is None
+    assert assembler.offer(datagrams[0], now=1.1) is None
+    rebuilt, timing, codec = assembler.offer(
+        datagrams[1],
+        now=1.2,
+    )
+
+    assert rebuilt == payload
+    assert codec == CODEC_JPEG
+    assert timing["width"] == 48
+    assert timing["height"] == 24
+    assert timing["host_ns"] == 1_700_000_000_123_456_789
+    assert timing["payload_size"] == len(payload)
+
+
+def test_panorama_udp_client_subscribes_and_reassembles_frame():
+    payload = b"\xff\xd8" + bytes(range(251)) * 6 + b"\xff\xd9"
+    fields = (
+        48,
+        24,
+        123,
+        1_700_000_000_123_456_789,
+        1_700_000_000_100_000_000,
+        8,
+        2_000_000,
+        1_000_000,
+    )
+    fragments = [
+        payload[offset:offset + 1200]
+        for offset in range(0, len(payload), 1200)
+    ]
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(2.0)
+    server_port = server.getsockname()[1]
+    errors = []
+
+    def serve():
+        try:
+            subscription, peer = server.recvfrom(64)
+            assert subscription == UDP_SUBSCRIPTION_PACKET
+            for index, fragment in enumerate(fragments):
+                server.sendto(
+                    UDP_HEADER.pack(
+                        b"SUPF",
+                        3,
+                        CODEC_JPEG,
+                        92,
+                        index,
+                        len(fragments),
+                        len(payload),
+                        0,
+                        *fields,
+                    ) + fragment,
+                    peer,
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    sender = threading.Thread(target=serve, daemon=True)
+    sender.start()
+    client = TimedPanoramaUdpClient(
+        "127.0.0.1",
+        server_port,
+        0.2,
+    )
+    try:
+        client.connect()
+        encoded, timing = client.read_encoded()
+    finally:
+        client.close()
+        server.close()
+        sender.join(timeout=2.0)
+
+    assert not errors
+    assert encoded == payload
+    assert timing["width"] == 48
+    assert timing["height"] == 24
+    assert timing["codec"] == "jpeg"
+
+
 def test_panorama_annotation_preserves_shape_and_adds_direction_guides():
     image = np.zeros((90, 360, 3), dtype=np.uint8)
     stamp = SimpleNamespace(sec=1_700_000_000, nanosec=0)
@@ -195,6 +319,414 @@ def test_panorama_annotation_preserves_shape_and_adds_direction_guides():
     assert np.count_nonzero(annotated[:, 89]) > 0
     assert np.count_nonzero(annotated[:, 179]) > 0
     assert np.count_nonzero(annotated[:, 269]) > 0
+
+
+def test_panorama_annotation_draws_detected_target_box():
+    image = np.zeros((180, 360, 3), dtype=np.uint8)
+    stamp = SimpleNamespace(sec=1_700_000_000, nanosec=0)
+
+    annotated = annotate_panorama_for_vlm(
+        image,
+        stamp,
+        0.0,
+        target_boxes=[
+            {
+                "label": "饮水机",
+                "confidence": 0.95,
+                "bbox_norm": [0.60, 0.25, 0.70, 0.75],
+            }
+        ],
+    )
+
+    assert not np.array_equal(annotated, image)
+    crop = annotated[45:136, 216:252]
+    assert np.count_nonzero(crop) > 100
+
+
+def test_panorama_label_font_renders_latin_digits_and_chinese():
+    font = _load_cjk_label_font(20)
+
+    assert font.getname()[0] == "Noto Sans CJK SC"
+    # Missing Latin glyphs in a CJK-only fallback all collapse to the same
+    # tofu mask.  Distinct masks prove "TRACK" and "95%" remain readable.
+    latin_masks = {
+        np.asarray(font.getmask(character)).tobytes()
+        for character in "TRACK95%"
+    }
+    assert len(latin_masks) == 8
+    assert np.asarray(font.getmask("蓝色塑料瓶")).size > 0
+
+
+def test_parse_panorama_target_detection_accepts_supported_boxes():
+    parsed = parse_panorama_target_detection(
+        {
+            "detected_target": {
+                "label": " 饮水机 ",
+                "confidence": 1.2,
+                "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+            }
+        }
+    )
+    assert parsed == {
+        "label": "饮水机",
+        "confidence": 1.0,
+        "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+    }
+
+    pixel_box = parse_panorama_target_detection(
+        {
+            "detected_target": {
+                "class": "water dispenser",
+                "score": 0.91,
+                "bbox": [62, 32, 66, 65],
+            }
+        },
+        image_width=100,
+        image_height=100,
+    )
+    assert pixel_box is not None
+    assert pixel_box["label"] == "water dispenser"
+    assert np.allclose(
+        pixel_box["bbox_norm"],
+        [0.62, 0.32, 0.66, 0.65],
+    )
+    assert parse_panorama_target_detection(
+        {
+            "detected_target": {
+                "label": "chair",
+                "confidence": 0.9,
+                "bbox_norm": [0.8, 0.2, 0.2, 0.6],
+            }
+        }
+    ) is None
+
+
+def test_safe_observation_goal_prefers_standoff_on_approach_line():
+    candidates = [
+        {
+            "id": 1,
+            "forward_m": 1.0,
+            "left_m": 0.0,
+            "clearance_m": 0.5,
+        },
+        {
+            "id": 2,
+            "forward_m": 2.9,
+            "left_m": 0.0,
+            "clearance_m": 0.8,
+        },
+        {
+            "id": 3,
+            "forward_m": 3.6,
+            "left_m": 0.0,
+            "clearance_m": 0.8,
+        },
+        {
+            "id": 4,
+            "forward_m": 2.9,
+            "left_m": 1.3,
+            "clearance_m": 0.8,
+        },
+    ]
+
+    selected, diagnostics = choose_safe_observation_candidate(
+        candidates,
+        robot_pose=(0.0, 0.0, 0.0),
+        target_world=(4.0, 0.0, 0.0),
+        standoff_m=1.1,
+        min_target_clearance_m=0.7,
+    )
+
+    assert selected is not None
+    assert selected["id"] == 2
+    assert selected["observation_goal"] is True
+    assert selected["observation_target_distance_m"] == 1.1
+    assert diagnostics["reason"] == "safe_observation_candidate"
+    assert diagnostics["selected_candidate_id"] == 2
+
+
+def test_safe_observation_goal_never_chooses_footprint_collision():
+    selected, diagnostics = choose_safe_observation_candidate(
+        [
+            {
+                "id": 7,
+                "forward_m": 0.7,
+                "left_m": 0.0,
+                "clearance_m": 0.5,
+            }
+        ],
+        robot_pose=(0.0, 0.0, 0.0),
+        target_world=(1.0, 0.0, 0.0),
+        standoff_m=1.1,
+        min_target_clearance_m=0.7,
+    )
+
+    assert selected is None
+    assert diagnostics["reason"] == (
+        "no_candidate_outside_target_clearance"
+    )
+
+
+def test_vlm_target_box_is_mapped_to_lidar_world_and_persisted():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_target_min_confidence=0.60,
+        panorama_target_max_range_m=15.0,
+        panorama_camera_height_m=0.45,
+    )
+    node.detected_target = None
+    node.detected_target_revision = 0
+    node.latest_fused_ground_height_m = -0.45
+    node.panorama_overlay_wake_event = threading.Event()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    node.candidate_panorama_calibration = lambda: object()
+    node.panorama_target_to_world = (
+        lambda forward, left, stamp, max_distance_m=None: (
+            np.asarray([4.0, 0.5, -0.45]),
+            {
+                "robot_origin": [0.0, 0.0, 0.0],
+                "target_distance_m": 3.0,
+                "tf_latest": False,
+            },
+        )
+    )
+    snapshot = {
+        "image": np.zeros((50, 100, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+        "age_s": 0.0,
+    }
+
+    with patch(
+        "vlm_pixel_shadow.panorama_bbox_to_local_ground",
+        return_value=np.asarray([3.0, 0.0, -0.45]),
+    ) as projection:
+        target = node.update_detected_target_from_decision(
+            {
+                "detected_target": {
+                    "label": "饮水机",
+                    "confidence": 0.95,
+                    "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+                }
+            },
+            snapshot,
+        )
+
+    projection.assert_called_once()
+    assert target["label"] == "饮水机"
+    assert target["world_xyz"] == [4.0, 0.5, -0.45]
+    assert target["panorama_frame_stamp_ns"] == 100_000_000_000
+    assert node.detected_target["bbox_norm"] == [
+        0.62,
+        0.32,
+        0.66,
+        0.65,
+    ]
+    assert node.detected_target_revision == 1
+
+    boxes = node.detected_target_boxes_for_panorama(
+        100,
+        50,
+        100_000_000_000,
+    )
+    assert len(boxes) == 1
+    assert boxes[0]["label"] == "饮水机"
+    assert boxes[0]["bbox_norm"] == [0.62, 0.32, 0.66, 0.65]
+
+
+def test_vlm_target_box_survives_failed_lidar_floor_projection():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_target_min_confidence=0.60,
+        panorama_target_max_range_m=15.0,
+        panorama_camera_height_m=0.45,
+    )
+    node.detected_target = None
+    node.panorama_detected_box = None
+    node.detected_target_revision = 0
+    node.latest_odom = None
+    node.latest_fused_ground_height_m = -0.45
+    node.panorama_overlay_wake_event = threading.Event()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    node.candidate_panorama_calibration = lambda: object()
+    snapshot = {
+        "image": np.zeros((50, 100, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+        "age_s": 0.0,
+    }
+
+    with patch(
+        "vlm_pixel_shadow.panorama_bbox_to_local_ground",
+        return_value=None,
+    ):
+        target = node.update_detected_target_from_decision(
+            {
+                "detected_target": {
+                    "label": "蓝色塑料瓶",
+                    "confidence": 0.95,
+                    "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+                }
+            },
+            snapshot,
+        )
+
+    assert target is None
+    assert node.detected_target is None
+    assert node.panorama_detected_box["label"] == "蓝色塑料瓶"
+    assert node.panorama_detected_box["bbox_norm"] == [
+        0.62,
+        0.32,
+        0.66,
+        0.65,
+    ]
+    assert node.detected_target_revision == 1
+    assert node.panorama_overlay_wake_event.is_set()
+
+    # The latest panorama has a newer timestamp, but the original VLM box is
+    # still valid visual evidence and must remain visible in the overlay.
+    boxes = node.detected_target_boxes_for_panorama(
+        100,
+        50,
+        101_000_000_000,
+    )
+    assert len(boxes) == 1
+    assert boxes[0]["label"] == "蓝色塑料瓶"
+    assert boxes[0]["bbox_norm"] == [0.62, 0.32, 0.66, 0.65]
+
+
+def test_near_panorama_target_skips_lidar_map_projection():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_target_min_confidence=0.60,
+        panorama_target_max_range_m=15.0,
+        panorama_target_near_distance_m=2.0,
+        panorama_camera_height_m=0.45,
+    )
+    node.detected_target = None
+    node.panorama_detected_box = None
+    node.detected_target_revision = 0
+    node.panorama_overlay_wake_event = threading.Event()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    node.estimate_panorama_target_distance = lambda *_args: {
+        "distance_m": 0.52,
+        "source": "lidar_panorama_bbox",
+        "point_count": 27,
+        "cluster_point_count": 17,
+    }
+    snapshot = {
+        "image": np.zeros((50, 100, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+        "age_s": 0.0,
+    }
+
+    with patch(
+        "vlm_pixel_shadow.panorama_bbox_to_local_ground",
+        side_effect=AssertionError("near target must not hit floor projection"),
+    ) as floor_projection:
+        target = node.update_detected_target_from_decision(
+            {
+                "detected_target": {
+                    "label": "蓝色塑料瓶",
+                    "confidence": 0.95,
+                    "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+                    "estimated_distance_m": 0.52,
+                }
+            },
+            snapshot,
+            accept_near_target=True,
+        )
+
+    floor_projection.assert_not_called()
+    assert target["near_target"] is True
+    assert target["estimated_distance_m"] == 0.52
+    assert target["distance_source"] == "lidar_panorama_bbox"
+    assert target["world_xyz"] == []
+    assert node.detected_target is None
+    assert node.panorama_detected_box["distance_band"] == "near"
+
+
+def test_publish_result_separates_target_object_and_safe_observation_marker():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(
+        frame_id="world",
+        display_image_width=320,
+    )
+    node.detection_poller = None
+    images = []
+    marker_payloads = []
+    node.status_pub = SimpleNamespace(publish=lambda *_: None)
+    node.image_pub = SimpleNamespace(publish=images.append)
+    node.marker_pub = SimpleNamespace(
+        publish=marker_payloads.append
+    )
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(sec=100, nanosec=0)
+        )
+    )
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None
+    )
+    result = {
+        "ok": True,
+        "walkable": True,
+        "target_xyz": [2.9, 0.0, 0.0],
+        "target_distance_m": 2.9,
+        "confidence": 0.9,
+        "action": "none",
+        "target_source": "safe_observation_waypoint",
+        "detected_target": {
+            "label": "饮水机",
+            "confidence": 0.95,
+            "world_xyz": [4.0, 0.0, 0.0],
+        },
+        "observation_goal": {
+            "target_label": "饮水机",
+            "target_world_xyz": [4.0, 0.0, 0.0],
+            "observation_world_xyz": [2.9, 0.0, 0.0],
+            "standoff_m": 1.1,
+        },
+    }
+
+    node.publish_result(
+        result,
+        np.zeros((120, 320, 3), dtype=np.uint8),
+        Header(stamp=Time(sec=100, nanosec=0)),
+        republish=False,
+    )
+
+    assert len(images) == 1
+    assert len(marker_payloads) == 1
+    markers = marker_payloads[0].markers
+    observation = next(
+        marker
+        for marker in markers
+        if marker.ns == "vlm_pixel_target"
+        and marker.id == 4
+    )
+    detected = next(
+        marker
+        for marker in markers
+        if marker.ns == "vlm_detected_target"
+        and marker.id == 22
+    )
+    assert observation.color.g > observation.color.r
+    assert detected.text == "TARGET: 饮水机"
+    assert any(
+        marker.ns == "vlm_observation_link"
+        for marker in markers
+    )
 
 
 def test_panorama_source_age_rejects_missing_and_stale_timestamps():
@@ -262,6 +794,7 @@ def test_vlm_appends_fresh_panorama_as_third_image():
     node.args = SimpleNamespace(
         panorama_max_age=3.0,
         panorama_vlm_image_width=256,
+        panorama_vlm_jpeg_quality=85,
         vlm_jpeg_quality=70,
     )
     node.latest_panorama_image = np.zeros((60, 120, 3), dtype=np.uint8)
@@ -272,6 +805,10 @@ def test_vlm_appends_fresh_panorama_as_third_image():
         {"label": "IMAGE 1 CURRENT_FRONT", "jpeg": b"front"},
         {"label": "IMAGE 2 BEV", "jpeg": b"bev"},
     ]
+    encoded = []
+    node._encode_vlm_image = lambda image, width, quality=None: (
+        encoded.append((width, quality)) or b"panorama"
+    )
 
     rule, candidates = node.append_vlm_panorama(
         query_images,
@@ -280,10 +817,12 @@ def test_vlm_appends_fresh_panorama_as_third_image():
 
     assert len(query_images) == 3
     assert query_images[2]["label"].startswith("IMAGE 3 PANORAMA")
+    assert query_images[2]["jpeg"] == b"panorama"
     assert "25%=left" in query_images[2]["label"]
     assert "360" in rule
     assert "不能替代 CURRENT_FRONT" in rule
     assert candidates == []
+    assert encoded == [(256, 85)]
 
 
 def test_vlm_marks_walkable_candidates_on_panorama():
@@ -662,6 +1201,249 @@ def test_fused_query_selects_bev_id_and_locks_panorama_highlight():
     assert node.selected_panorama_target["target_xyz"] == [3.0, 1.0, 0.0]
 
 
+def test_fused_query_turns_detected_target_into_safe_observation_goal():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        vlm_image_width=128,
+        vlm_jpeg_quality=80,
+        bev_image_width=64,
+        query_image_path="/tmp/vlm_target_observation_test.jpg",
+        distance_frame="base",
+    )
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    candidates = [
+        {
+            "id": 1,
+            "forward_m": 1.0,
+            "left_m": 0.0,
+            "radius_m": 1.0,
+            "bearing_deg": 0.0,
+            "fused_bev_pixel": [128, 90],
+            "fused_bev_x": 0.5,
+            "fused_bev_y": 0.3,
+            "panorama_pixel": [180, 55],
+            "panorama_x": 0.5,
+            "panorama_y": 0.55,
+            "panorama_frame_stamp_ns": 100_000_000_000,
+            "fusion_source_stamps_ns": {"panorama": 100_000_000_000},
+            "clearance_m": 0.6,
+        },
+        {
+            "id": 2,
+            "forward_m": 2.9,
+            "left_m": 0.0,
+            "radius_m": 2.9,
+            "bearing_deg": 0.0,
+            "fused_bev_pixel": [128, 46],
+            "fused_bev_x": 0.5,
+            "fused_bev_y": 0.18,
+            "panorama_pixel": [180, 55],
+            "panorama_x": 0.5,
+            "panorama_y": 0.55,
+            "panorama_frame_stamp_ns": 100_000_000_000,
+            "fusion_source_stamps_ns": {"panorama": 100_000_000_000},
+            "clearance_m": 0.8,
+        },
+        {
+            "id": 3,
+            "forward_m": 3.6,
+            "left_m": 0.0,
+            "radius_m": 3.6,
+            "bearing_deg": 0.0,
+            "fused_bev_pixel": [128, 30],
+            "fused_bev_x": 0.5,
+            "fused_bev_y": 0.10,
+            "panorama_pixel": [180, 55],
+            "panorama_x": 0.5,
+            "panorama_y": 0.55,
+            "panorama_frame_stamp_ns": 100_000_000_000,
+            "fusion_source_stamps_ns": {"panorama": 100_000_000_000},
+            "clearance_m": 0.8,
+        },
+    ]
+    panorama_snapshot = {
+        "image": np.zeros((48, 96, 3), dtype=np.uint8),
+        "header": header,
+        "age_s": 0.02,
+    }
+    node.snapshot_vlm_bev = lambda: {
+        "image": None,
+        "header": None,
+        "meta": None,
+        "candidates": [],
+        "semantic_objects": [],
+        "local_semantic_objects": [],
+        "using_hsgm": False,
+    }
+    node.snapshot_live_fused_selection = lambda: {
+        "ready": True,
+        "image": np.zeros((64, 64, 3), dtype=np.uint8),
+        "header": header,
+        "candidates": candidates,
+        "source": "test fusion",
+        "missing_sources": [],
+        "panorama_snapshot": panorama_snapshot,
+    }
+    node.selection_mode = "fused"
+    node.navigation_instruction = "找到饮水机"
+    node.mission_start_pose = None
+    node.instruction_tasks = []
+    node.subtask_index = -1
+    node.last_subtask_result = ""
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.bev_display_target = None
+    node.hsgm_display_target = None
+    node.selected_panorama_target = None
+    node.panorama_overlay_wake_event = threading.Event()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    target = {
+        "label": "饮水机",
+        "confidence": 0.95,
+        "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        "world_xyz": [4.0, 0.0, 0.0],
+        "detection_range_m": 4.0,
+        "observations": 1,
+        "panorama_frame_stamp_ns": 100_000_000_000,
+    }
+    node.update_detected_target_from_decision = (
+        lambda decision, snapshot: target
+    )
+
+    def fake_append(images, reference_stamp, candidates=None, **kwargs):
+        images.append(
+            {"label": "IMAGE 3 PANORAMA", "jpeg": b"panorama"}
+        )
+        return "融合候选与全景说明", candidates
+
+    node.append_vlm_panorama = fake_append
+    node.panorama_target_to_world = (
+        lambda forward, left, stamp: (
+            np.asarray([forward, left, 0.0]),
+            {
+                "robot_origin": [0.0, 0.0, 0.0],
+                "target_distance_m": math.hypot(forward, left),
+                "tf_latest": False,
+            },
+        )
+    )
+    decision = {
+        "walkable": True,
+        "candidate_id": 1,
+        "action": "none",
+        "backup_required": False,
+        "mission_complete": False,
+        "confidence": 0.9,
+        "reason": "向饮水机方向前进",
+        "detected_target": {
+            "label": "饮水机",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        },
+    }
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=decision,
+    ), patch.object(cv2, "imwrite", return_value=True):
+        result = node.query(
+            np.zeros((64, 128, 3), dtype=np.uint8),
+            header,
+            SimpleNamespace(),
+        )
+
+    assert result["candidate_id"] == 2
+    assert result["target_source"] == "safe_observation_waypoint"
+    assert result["target_xyz"][:2] == [2.9, 0.0]
+    assert result["detected_target"]["label"] == "饮水机"
+    assert result["detected_target"]["world_xyz"] == [4.0, 0.0, 0.0]
+    assert result["observation_goal"]["standoff_m"] == 1.1
+    assert result["observation_goal"]["vlm_selected_candidate_id"] == 1
+    assert result["observation_goal"]["candidate_id"] == 2
+
+
+def test_detected_target_without_safe_observation_fails_closed():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.bev_display_target = (9.0, 9.0)
+    node.hsgm_display_target = (9.0, 9.0)
+    node.selected_panorama_target = {"candidate_id": 99}
+    node.last_observation_selection = {}
+    node.panorama_overlay_wake_event = threading.Event()
+    warnings = []
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda message: warnings.append(message)
+    )
+    target = {
+        "label": "饮水机",
+        "confidence": 0.95,
+        "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        "world_xyz": [1.2, 0.0, 0.0],
+        "detection_range_m": 1.2,
+    }
+    candidates = [
+        {
+            "id": 1,
+            "forward_m": 0.7,
+            "left_m": 0.0,
+            "clearance_m": 0.7,
+        },
+        {
+            "id": 2,
+            "forward_m": 1.8,
+            "left_m": 0.0,
+            "clearance_m": 0.7,
+        },
+    ]
+    selected, diagnostics = choose_safe_observation_candidate(
+        candidates,
+        (0.0, 0.0, 0.0),
+        target["world_xyz"],
+        standoff_m=1.1,
+        min_target_clearance_m=0.7,
+    )
+
+    assert selected is None
+    result = node.observation_unavailable_result(
+        target,
+        diagnostics,
+        elapsed_ms=321.0,
+        original_candidate_id=1,
+    )
+
+    assert result["ok"] is True
+    assert result["walkable"] is False
+    assert result["action"] == "none"
+    assert result["goal_publishing"] is False
+    assert result["target_source"] == "safe_observation_unavailable"
+    assert result["detected_target"]["label"] == "饮水机"
+    assert result["observation_goal"] is None
+    assert result["vlm_selected_candidate_id"] == 1
+    assert node.bev_display_target is None
+    assert node.hsgm_display_target is None
+    assert node.selected_panorama_target is None
+    assert node.last_observation_selection["reason"] == (
+        "no_candidate_outside_target_clearance"
+    )
+    assert node.panorama_overlay_wake_event.is_set()
+    assert warnings and "未发布导航目标" in warnings[0]
+
+
 def test_agent_choice_parser_normalizes_source_and_prefixed_id():
     assert parse_agent_candidate_choice(
         {"route_source": "HSGM", "candidate_id": "H3"}
@@ -863,6 +1645,8 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
         prompt = query_mock.call_args[0][1]
         assert "不存在预设的来源优先级" in prompt
         assert "route_source" in prompt
+        assert "detected_target" in prompt
+        assert "bbox_norm" in prompt
         assert captured["append_kwargs"]["candidate_label_prefix"] == "P"
         return node, result, query_mock.call_count
 
@@ -2172,6 +2956,17 @@ def test_publish_goal_records_spatial_memory_after_publication():
     node.lock = threading.Lock()
     node.spatial_memory = []
     node.goal_published = False
+    node.detected_target = {
+        "label": "蓝色塑料瓶",
+        "bbox_norm": [0.28, 0.44, 0.30, 0.53],
+    }
+    node.panorama_detected_box = {
+        "label": "蓝色塑料瓶",
+        "bbox_norm": [0.28, 0.44, 0.30, 0.53],
+    }
+    node.detected_target_revision = 3
+    node.last_observation_selection = {}
+    node.hsgm_display_target = None
     node.goal_pub = GoalPublisher()
     node.panorama_overlay_wake_event = threading.Event()
     node.get_clock = lambda: SimpleNamespace(
@@ -2197,4 +2992,555 @@ def test_publish_goal_records_spatial_memory_after_publication():
     assert node.spatial_memory[0]["world_x"] == 6.0
     assert node.spatial_memory[0]["world_y"] == 8.0
     assert node.spatial_memory[0]["candidate_id"] == 9
+    assert node.detected_target is None
+    assert node.panorama_detected_box is None
+    assert node.detected_target_revision == 4
     assert node.panorama_overlay_wake_event.is_set()
+
+
+def test_external_robot_motion_clears_stale_panorama_box():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.odometry_trajectory = []
+    node.motion_samples = deque(
+        [(time.monotonic() - 0.9, 0.0, 0.0, 0.0)],
+        maxlen=120,
+    )
+    node.last_odom_monotonic = time.monotonic()
+    node.motion_ready = False
+    node.is_moving = False
+    node.stable_since = 1.0
+    node.latest_odom = None
+    node.detected_target = {
+        "label": "蓝色塑料瓶",
+        "bbox_norm": [0.28, 0.44, 0.30, 0.53],
+    }
+    node.panorama_detected_box = {
+        "label": "蓝色塑料瓶",
+        "bbox_norm": [0.28, 0.44, 0.30, 0.53],
+    }
+    node.detected_target_revision = 7
+    node.last_observation_selection = {}
+    node.hsgm_display_target = None
+    node.panorama_overlay_wake_event = threading.Event()
+    node.render_hsgm_view = lambda: None
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    message = SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=Time(sec=100, nanosec=0),
+        ),
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(
+                    x=0.20,
+                    y=0.0,
+                    z=0.0,
+                ),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        ),
+    )
+
+    node.odom_callback(message)
+
+    assert node.is_moving is True
+    assert node.detected_target is None
+    assert node.panorama_detected_box is None
+    assert node.detected_target_revision == 8
+    assert node.panorama_overlay_wake_event.is_set()
+
+
+def test_object_search_prompt_requests_metric_distance_estimate():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+
+    prompt = node.object_search_prompt("蓝色塑料瓶")
+
+    assert '"estimated_distance_m":1.20' in prompt
+    assert "不能把框底射线延伸到远处地板" in prompt
+
+
+def test_parse_object_search_response_requires_consistent_detection():
+    negative = parse_object_search_response(
+        {
+            "object_exists": False,
+            "answer": "不存在",
+            "confidence": 0.91,
+            "reason": "画面中不可见",
+            "detected_target": None,
+        },
+        "饮水机",
+    )
+    assert negative["object_exists"] is False
+    assert negative["answer"] == "不存在"
+    assert negative["detected_target"] is None
+
+    positive = parse_object_search_response(
+        {
+            "object_exists": True,
+            "confidence": 0.88,
+            "estimated_distance_m": 1.25,
+            "reason": "右侧可见",
+            "detected_target": {
+                "label": "饮水机",
+                "confidence": 0.96,
+                "bbox_norm": [0.60, 0.25, 0.72, 0.78],
+            },
+        },
+        "饮水机",
+    )
+    assert positive["object_exists"] is True
+    assert positive["answer"] == "存在"
+    assert positive["confidence"] == 0.88
+    assert positive["detected_target"]["estimated_distance_m"] == 1.25
+    assert positive["detected_target"]["bbox_norm"] == [
+        0.60,
+        0.25,
+        0.72,
+        0.78,
+    ]
+
+    # A negative answer may not also invent a usable box.
+    assert parse_object_search_response(
+        {
+            "object_exists": False,
+            "confidence": 0.9,
+            "detected_target": {
+                "label": "饮水机",
+                "confidence": 0.9,
+                "bbox_norm": [0.60, 0.25, 0.72, 0.78],
+            },
+        },
+        "饮水机",
+    ) is None
+    # A requested numbered object cannot silently match another label.
+    assert parse_object_search_response(
+        {
+            "object_exists": True,
+            "confidence": 0.9,
+            "detected_target": {
+                "label": "椅子",
+                "confidence": 0.9,
+                "bbox_norm": [0.60, 0.25, 0.72, 0.78],
+            },
+        },
+        "编号3的椅子",
+    ) is None
+
+
+class _RecordingPublisher:
+    def __init__(self):
+        self.messages = []
+
+    def publish(self, message):
+        self.messages.append(message)
+
+
+def _new_object_search_node():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        drive=True,
+        frame_id="map",
+        goal_topic="/move_base_simple/goal",
+        panorama_vlm_image_width=96,
+        panorama_vlm_jpeg_quality=70,
+        panorama_target_min_confidence=0.60,
+        panorama_target_standoff_m=1.10,
+        panorama_target_min_clearance_m=0.70,
+        vlm_jpeg_quality=70,
+    )
+    node.status_pub = _RecordingPublisher()
+    node.marker_pub = _RecordingPublisher()
+    node.goal_pub = object()
+    node.busy = True
+    node.auto_active = False
+    node.selection_requested = False
+    node.locked_result = None
+    node.goal_published = False
+    node.pending_rotation = None
+    node.pending_backup = None
+    node.rotation_active = False
+    node.backup_active = False
+    node.detected_target = None
+    node.detected_target_revision = 0
+    node.last_observation_selection = {}
+    node.hsgm_display_target = None
+    node.bev_display_target = None
+    node.selected_panorama_target = None
+    node.panorama_overlay_wake_event = threading.Event()
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(sec=200, nanosec=0)
+        )
+    )
+    logs = []
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda message: logs.append(("info", message)),
+        warning=lambda message: logs.append(("warning", message)),
+    )
+    node.logs = logs
+    return node
+
+
+def _panorama_snapshot():
+    return {
+        "image": np.zeros((48, 96, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=200, nanosec=0)),
+        "age_s": 0.03,
+    }
+
+
+def test_object_search_not_found_reports_absent_without_goal():
+    node = _new_object_search_node()
+    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
+    node.publish_vlm_reasoning = lambda *args, **kwargs: None
+    decision = {
+        "object_exists": False,
+        "answer": "不存在",
+        "object_name": "灭火器",
+        "confidence": 0.92,
+        "reason": "当前360度画面中未看到灭火器",
+        "detected_target": None,
+    }
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=decision,
+    ) as query_mock:
+        node.object_search_worker("灭火器")
+
+    status = json.loads(node.status_pub.messages[-1].data)
+    assert query_mock.call_count == 1
+    assert len(query_mock.call_args[0][2]) == 1
+    assert status["request_kind"] == "object_search"
+    assert status["object_search"]["exists"] is False
+    assert status["object_search"]["answer"] == "不存在"
+    assert status["approval_required"] is False
+    assert node.locked_result is None
+    assert node.busy is False
+
+
+def test_object_search_keeps_vlm_box_when_observation_mapping_fails():
+    node = _new_object_search_node()
+    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
+    node.publish_vlm_reasoning = lambda *args, **kwargs: None
+    node.panorama_detected_box = None
+
+    def box_but_fail_mapping(decision, snapshot, **_):
+        node.panorama_detected_box = {
+            "label": "蓝色塑料瓶",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+            "panorama_frame_stamp_ns": 200_000_000_000,
+            "tracked": False,
+        }
+        node.detected_target = None
+        node.detected_target_revision = 1
+        node.panorama_overlay_wake_event.set()
+        return None
+
+    node.update_detected_target_from_decision = box_but_fail_mapping
+    decision = {
+        "object_exists": True,
+        "answer": "存在",
+        "object_name": "蓝色塑料瓶",
+        "confidence": 0.95,
+        "reason": "画面中央偏右可见蓝色塑料瓶",
+        "detected_target": {
+            "label": "蓝色塑料瓶",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        },
+    }
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=decision,
+    ):
+        node.object_search_worker("蓝色塑料瓶")
+
+    result = json.loads(node.status_pub.messages[-1].data)
+    assert result["ok"] is False
+    assert result["walkable"] is False
+    assert "并在全景中框出" in result["error"]
+    assert node.panorama_detected_box["label"] == "蓝色塑料瓶"
+    assert node.detected_target is None
+    assert node.locked_result is None
+    assert node.goal_published is False
+    assert node.busy is False
+
+
+def test_object_search_reports_near_target_without_approval_or_goal():
+    node = _new_object_search_node()
+    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
+    node.publish_vlm_reasoning = lambda *args, **kwargs: None
+    node.panorama_detected_box = None
+
+    def near_target(decision, snapshot, **_):
+        node.panorama_detected_box = {
+            "label": "蓝色塑料瓶",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+            "panorama_frame_stamp_ns": 200_000_000_000,
+            "estimated_distance_m": 0.52,
+            "distance_source": "lidar_panorama_bbox",
+            "distance_band": "near",
+            "near_target": True,
+            "tracked": False,
+            "world_xyz": [],
+        }
+        return dict(node.panorama_detected_box)
+
+    node.update_detected_target_from_decision = near_target
+    decision = {
+        "object_exists": True,
+        "answer": "存在",
+        "object_name": "蓝色塑料瓶",
+        "confidence": 0.95,
+        "estimated_distance_m": 0.52,
+        "reason": "蓝色塑料瓶就在左前方的桌面上",
+        "detected_target": {
+            "label": "蓝色塑料瓶",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+            "estimated_distance_m": 0.52,
+        },
+    }
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=decision,
+    ):
+        node.object_search_worker("蓝色塑料瓶")
+
+    result = json.loads(node.status_pub.messages[-1].data)
+    assert result["ok"] is True
+    assert result["found"] is True
+    assert result["walkable"] is False
+    assert result["approval_required"] is False
+    assert result["goal_publishing"] is False
+    assert result["current_safe_observation"] is True
+    assert result["target_source"] == "near_target_already_observed"
+    assert result["target_distance_m"] == 0.52
+    assert result["observation_goal"] is None
+    assert "当前已处于安全可达观测点" in result["message"]
+    assert node.locked_result is None
+    assert node.panorama_detected_box["label"] == "蓝色塑料瓶"
+    assert node.busy is False
+
+
+def test_object_search_locks_safe_observation_but_waits_for_approval():
+    node = _new_object_search_node()
+    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
+    node.publish_vlm_reasoning = lambda *args, **kwargs: None
+    target = {
+        "label": "饮水机",
+        "confidence": 0.95,
+        "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        "world_xyz": [4.0, 0.0, 0.0],
+        "detection_range_m": 4.0,
+        "observations": 1,
+        "panorama_frame_stamp_ns": 200_000_000_000,
+    }
+    node.update_detected_target_from_decision = (
+        lambda decision, snapshot, **_: target
+    )
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.snapshot_live_fused_selection = lambda: {
+        "ready": True,
+        "candidates": [
+            {
+                "id": 2,
+                "forward_m": 2.9,
+                "left_m": 0.0,
+                "clearance_m": 0.8,
+            }
+        ],
+    }
+    node.snapshot_vlm_bev = lambda: {
+        "candidates": [],
+    }
+    decision = {
+        "object_exists": True,
+        "answer": "存在",
+        "object_name": "饮水机",
+        "confidence": 0.95,
+        "reason": "画面右侧清楚可见饮水机",
+        "detected_target": {
+            "label": "饮水机",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        },
+    }
+    approved_goals = []
+    node.publish_goal = lambda result: approved_goals.append(dict(result))
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=decision,
+    ):
+        node.object_search_worker("饮水机")
+
+    result = json.loads(node.status_pub.messages[-1].data)
+    assert result["walkable"] is True
+    assert result["approval_required"] is True
+    assert result["target_source"] == "safe_observation_waypoint"
+    assert result["target_xyz"][:2] == [2.9, 0.0]
+    assert result["detected_target"]["world_xyz"] == [4.0, 0.0, 0.0]
+    assert result["observation_goal"]["target_world_xyz"][:2] == [
+        4.0,
+        0.0,
+    ]
+    assert node.locked_result["request_kind"] == "object_search"
+    markers = node.marker_pub.messages[-1].markers
+    assert any(
+        marker.text == "OBSERVE 饮水机"
+        for marker in markers
+    )
+    assert any(
+        marker.text == "OBJECT: 饮水机"
+        for marker in markers
+    )
+    assert approved_goals == []
+
+    node.approval_callback(SimpleNamespace(data="approve"))
+
+    assert len(approved_goals) == 1
+    assert approved_goals[0]["target_xyz"][:2] == [2.9, 0.0]
+    assert approved_goals[0]["approved"] is True
+
+
+def test_object_search_without_safe_viewpoint_fails_closed():
+    node = _new_object_search_node()
+    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
+    node.publish_vlm_reasoning = lambda *args, **kwargs: None
+    node.update_detected_target_from_decision = (
+        lambda decision, snapshot, **_: {
+            "label": "饮水机",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+            "world_xyz": [1.2, 0.0, 0.0],
+            "detection_range_m": 1.2,
+            "observations": 1,
+            "panorama_frame_stamp_ns": 200_000_000_000,
+        }
+    )
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.snapshot_live_fused_selection = lambda: {
+        "ready": True,
+        "candidates": [
+            {
+                "id": 1,
+                "forward_m": 0.7,
+                "left_m": 0.0,
+                "clearance_m": 0.7,
+            },
+            {
+                "id": 2,
+                "forward_m": 1.8,
+                "left_m": 0.0,
+                "clearance_m": 0.7,
+            },
+        ],
+    }
+    node.snapshot_vlm_bev = lambda: {"candidates": []}
+    decision = {
+        "object_exists": True,
+        "confidence": 0.95,
+        "reason": "目标就在正前方",
+        "detected_target": {
+            "label": "饮水机",
+            "confidence": 0.95,
+            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
+        },
+    }
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=decision,
+    ):
+        node.object_search_worker("饮水机")
+
+    result = json.loads(node.status_pub.messages[-1].data)
+    assert result["object_search"]["exists"] is True
+    assert result["walkable"] is False
+    assert result["approval_required"] is False
+    assert result["target_source"] == "safe_observation_unavailable"
+    assert node.locked_result is None
+    assert node.goal_published is False
+
+
+def test_find_object_command_starts_background_search_only_when_idle():
+    node = _new_object_search_node()
+    captured = {}
+
+    class FakeThread:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def start(self):
+            captured["started"] = True
+
+    node.busy = False
+    with patch(
+        "vlm_pixel_shadow.threading.Thread",
+        FakeThread,
+    ):
+        node.approval_callback(
+            SimpleNamespace(
+                data=json.dumps(
+                    {
+                        "command": "find_object",
+                        "object_name": "饮水机",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        )
+
+    assert captured["name"] == "vlm-object-search"
+    assert captured["args"] == ("饮水机",)
+    assert captured["started"] is True
+    assert node.busy is True
+    searching = json.loads(node.status_pub.messages[-1].data)
+    assert searching["request_kind"] == "object_search"
+    assert searching["object_search"]["state"] == "searching"
+    assert searching["approval_required"] is False
+
+    # A second click cannot start a concurrent VLM request.
+    assert node.start_object_search("灭火器") is False
+    rejected = json.loads(node.status_pub.messages[-1].data)
+    assert rejected["approval_required"] is False
+    assert "尚未结束" in rejected["error"]

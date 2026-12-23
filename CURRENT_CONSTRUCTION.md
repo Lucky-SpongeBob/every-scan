@@ -1,6 +1,157 @@
 # 当前施工：相机选点、贴墙判定与原地转向
 
-更新日期：2026-12-22
+更新日期：2026-12-23
+
+## 2026-12-23 修复校园网手动登录隧道
+
+- 机械狗重启后，Go2 的 `go2-wlan1.service` 可能早于 USB
+  AIC8800 驱动生成 `wlan0`，导致 `wlan1` 校园网接口没有创建。
+- 工作站已启用 `192.168.76.1` 的 SSH ControlMaster 时，
+  `ensure_go2_campus_login.sh` 的临时 `ssh -N -D` 会复用主连接并立即退出，
+  脚本因此把实际仍有效的 SOCKS5 登录转发误判为启动失败。
+- 手动登录隧道现在显式使用 `ControlMaster=no` 和 `ControlPath=none`，
+  保持为本次登录独立的短生命周期 SSH 进程；登录成功后退出脚本会自动关闭
+  隧道，不会改动工作站系统代理。
+- 工作站桥接就绪判断改用客户端实际输出的
+  `channel timestamps: native Go2 time`，与当前“状态通道 + UDP 点云通道”
+  日志格式一致，避免真实数据已经恢复时仍因旧文案检查而中止启动。
+
+## 2026-12-23 全景物体视觉框与地图投影解耦
+
+- VLM 物体查找得到的全景归一化框现在先独立保存为当前会话的视觉目标；
+  即使框底部射线没有命中可接受的地面范围、共享标定暂不可用或雷达坐标投影
+  失败，RViz 的 `Panorama Candidates` 仍会持续把该框和类别标签画在实时全景
+  上，不再把已经确认的视觉检测结果一并清除。
+- 雷达地图投影仍保持失败关闭：只有地面投影、世界坐标变换和安全观察候选
+  全部成功时，才会出现 `OBJECT`、`OBSERVE` 标记并解锁审批；视觉框存在本身
+  不会发布 SCAN 目标。
+- 世界坐标仍可可靠换算时，框继续随目标世界位姿重投影；否则使用 VLM 返回的
+  当前全景源框作为可视化后备。开始新的查找、切换选点模式或清空目标会清除
+  旧视觉框。
+- 新增回归覆盖“蓝色塑料瓶”全景框在 LiDAR 地面投影失败时仍持续输出，
+  以及物体查找失败但保留视觉框、不生成导航目标的完整流程。
+- 物体框标签原先优先使用 `DroidSansFallbackFull`，该字体只有中文后备字形，
+  导致同一标签中的 `TRACK`、数字和百分号显示为方框；标签字体现优先使用
+  `NotoSansCJK-Bold.ttc` 的简体中文字库面（index 2），统一覆盖中文、英文、
+  数字和符号，并增加混排字形回归检查。
+
+## 2026-12-23 目标距离判定与近距免地图投影
+
+- 现场“蓝色塑料瓶”的雷达投影问题不是相机框解析失败，而是桌面物体的几何
+  歧义：框底射线穿过桌面后继续与地板求交，近处桌面目标可能被算成远处地板
+  点，或在可接受距离内没有地板交点而被判为投影失败。原日志曾把约半米处的
+  瓶子算成 `12.56 m`。
+- 物体查找现在先测真实目标距离：将当前 `/LIO/clouds_lidar` 的 body 点云按
+  共享等距柱状标定投影到全景，在 VLM 框内寻找最近的、有足够点数支持的
+  深度簇；当前蓝色塑料瓶框内中位距离约 `0.5–0.6 m`。点云不可用时才依次使用
+  VLM 返回的 `estimated_distance_m` 和原地面射线兜底，并明确记录来源。
+- 新增 `SCAN_PANORAMA_TARGET_NEAR_DISTANCE`，默认 `2.0 m`。估算距离不超过
+  该阈值时直接返回“已找到”，保留实时全景框并清除地图观察状态，不调用
+  地板投影、不生成 `OBJECT/OBSERVE`、不请求 SCAN 审批、不发布运动目标。
+- 超过阈值的目标才继续生成雷达/全局 BEV 投影：使用目标方位和已测距离构造
+  目标地面投影，不再只依赖框底与地板的交点；随后仍由当前融合局部 BEV 和
+  Semantic-Geometric Global BEV 选择安全观察候选，等待 RViz 批准。
+- 新增 LiDAR 框内距离、桌面/高处目标 range-bearing 投影、近距离跳过地图
+  投影以及近距离物体查找完整返回行为的回归测试。
+- 重启后现场复测“蓝色塑料瓶”得到 `0.586 m`、
+  `distance_source=lidar_panorama_bbox`；返回 `found=true`、
+  `approval_required=false`、`observation_goal=null`，实时全景框仍正常
+  绘制，未发布任何 SCAN 目标。
+- RViz 审批面板原先只根据 `walkable=false` 推断“没有安全可达观察点”，
+  因而会把近距离分支的正确成功结果覆盖成旧提示。面板现在优先识别
+  `current_safe_observation=true` / `near_target_already_observed`，明确
+  显示“已找到，当前已处于安全可达观测点，无需发送导航目标”。
+
+## 2026-12-23 机械狗运动后清除过期全景框
+
+- 批准并发布 SCAN 目标时立即清除当前会话的全景目标框，避免机械狗开始移动、
+  全景画面已经变化后仍显示旧位置的框。
+- 原地旋转和恢复后退在动作真正启动时同样清除；即使机械狗由 RViz
+  `2D Goal Pose`、遥控器或其他节点驱动，里程计检测到真实平移/转向后也会
+  自动清除旧框。静止里程计漂移仍受原有滞回门限制，不会误清目标。
+- 近距离目标没有获批运动时仍保留检测框；只有开始移动或用户发起新查找、
+  切换模式、清空目标时才消失。
+
+## 2026-12-22 修复无线链路造成的里程计超时、点云卡顿与 RViz 不流畅
+
+- 现场定位到旧 AIC USB 无线网卡运行中会触发驱动
+  `rwnx_close` 告警并反复 USB 重枚举；重枚举期间桥接客户端因
+  `recv_exact` 无限等待旧 socket，表现为数秒收不到点云/里程计。更换网卡
+  后新链路协商为 `108–150 Mb/s`、信号约 `-53 dBm`，省电关闭，20 次测速
+  0 丢包。
+- Wi-Fi 桥接把点云与状态拆开：状态、里程计、TF、路径和下行控制走可靠
+  TCP `9000`，实时雷达扫描 `/LIO/clouds_lidar` 走独立 UDP `9001`。
+  原来的占据栅格 `/grid_map/occupancy` 和障碍膨胀栅格
+  `/grid_map/occupancy_inflate` 恢复显示；两者均压缩后走可靠 TCP `9001`
+  重通道，避免 88k 点的膨胀栅格因一个 UDP 分片丢失而整帧消失，同时不占用
+  状态通道。TCP `9001` 仍可作为全部重话题的兼容回退。
+- 点云在 Go2 侧单次 zlib 压缩后按不超过 1200 字节拆片，携带帧序号、
+  分片序号、分片总数和整帧大小；工作站只重组完整帧，缺片时丢弃当前帧，
+  不会阻塞里程计或下一帧。UDP 客户端每 2 秒续订，服务端 8 秒无续订后
+  释放对应 ROS subscription。收发 UDP socket 请求 4 MB 缓冲区以吸收无线
+  突发，实际值受系统 `rmem_max`/`wmem_max` 限制。
+- TCP 状态通道和 TCP 回退通道保留 12 秒空闲看门狗；底层 socket 超时
+  不再无限吞掉，网卡重置或链路断流后会自动重连并清理对应队列。
+- RViz 的 `/LIO/clouds_lidar` 从 `FlatColor` 纯白改为按 `Z` 轴高度着色的
+  `AxisColor` Rainbow 显示，保留当前雷达点云，地面与不同高度障碍物可明显
+  区分；两路重复的旧占据栅格仍保持关闭。
+- `/LIO/clouds_lidar` 保持原始 5 Hz，不再因 `0.25 s` 限流恰好隔帧丢弃；
+  改为 `0.18 s` 阈值，并在 Go2 单次 zlib 压缩后同时分发给客户端。
+- 默认 `SCAN_BRIDGE_TOPICS=rviz` 保留 15 类，重新包含
+  `/grid_map/occupancy` 与 `/grid_map/occupancy_inflate`。实测占用栅格
+  1741 点，原始约 28 KB、压缩约 6.8 KB；膨胀栅格 87799 点，原始约 1.4 MB、
+  压缩约 255 KB。RViz 的 `Occupancy` 和 `Inflated Occupancy` 重新启用，
+  保留填充占用和障碍膨胀效果；当前实时雷达点云继续按高度显示。
+- Go2 前置相机常驻采集由 15 Hz 降到 8 Hz，保持 1280×720 标定分辨率；
+  工作站仍按 5 Hz 发布，YOLO 仍按 2.5 Hz 检测。低状态推送由 30 Hz 降到
+  5 Hz，电池接口仍按 1 Hz 查询。VLM 全景候选叠图周期由 `0.15 s` 调到
+  `0.25 s`，保留实时更新并降低单核占用。
+- 新网卡和双 TCP 通道阶段曾实测 `/LIO/clouds_lidar` 与
+  `/LIO/odom_vehicle` 均为 `5.01 Hz`；继续改为 UDP 点云后，当前工作站实测
+  完整雷达帧约 `4.34 Hz`、里程计 `5.13 Hz`，缺片只丢弃单帧而不会阻塞状态
+  链路。RViz 抓图确认点云已按高度显示多色，前置相机、全景图和点云同时更新。
+- 双雷达链路复核正常：`go2-l1`、`go2-livox` 和 `go2-lio-bridge` 均为
+  active；L1 `/utlidar/cloud_base` 约 `15 Hz`、每帧约 `1219` 点，桥接日志
+  每秒合并约 `1200～1500` 点，输出 `/LIO/clouds_lidar` 融合帧约 `4900` 点。
+- A4000 当前把全景输出从 legacy TCP 切换为 `SUPF` v3 JPEG-over-UDP：
+  96 字节帧头包含序号、分片号、分片总数、整帧大小和时间戳，后续为不超过
+  1200 字节的 JPEG 分片。工作站中继新增自动协议探测，TCP 不监听时自动发送
+  `SUPF` 订阅包并重组 UDP 完整帧，同时保留旧 TCP 兼容。
+- 重启全景中继后连续 4 秒收到 `21` 帧且 `21` 个图片哈希均不同，约
+  `5.44 Hz`；A4000 源时间戳与工作站时钟相差约 `0.07 s`，RViz 的全景、
+  候选点叠图和 VLM 输入已恢复实时变化。
+
+## 2026-12-22 当前全景物体查找与安全观察审批
+
+- RViz 的 VLM 面板新增“寻找物体”输入框和“查找并标记”按钮。按钮通过
+  `/go2/vlm_approval` 发送
+  `{"command":"find_object","object_name":"饮水机"}`；面板有独立结果显示，
+  不再把物体查找混入普通选路指令。
+- 每次点击只在后台抓取一张通过 `panorama_max_age` 检查的当前全景图发送
+  给 VLM，并要求严格返回 `object_exists`、`answer`、`confidence` 和
+  可选 `detected_target.bbox_norm`。模型必须区分编号和相似类别；不存在的
+  结果不得附带检测框。
+- 程序对响应执行一致性检查：`object_exists=false` 若同时伪造可用的检测框
+  会直接判为无效；`object_exists=true` 必须带与查询名称一致的有效全景框，
+  且置信度不得低于 `SCAN_PANORAMA_TARGET_MIN_CONFIDENCE`。置信度不足时显示
+  “无法确认”，不会误报“不存在”或“存在”。
+- 存在的目标继续使用共享全景标定，把框底中心反投影到当前地面并转换到
+  LiDAR 世界坐标。程序只把已经由当前融合局部 BEV 或
+  Semantic-Geometric Global BEV 验证的候选点作为观察终点，默认保持
+  `1.10 m` 观察距离和 `0.70 m` 目标净空；目标本体不会直接作为 SCAN 目标。
+- 找到目标且存在安全观察点时，RViz 同时显示红色 `OBJECT`、绿色
+  `OBSERVE` 及两者连线，全景叠加层绘制目标框。结果锁定后必须由用户点击
+  “批准并前往观察”，复用现有 `approve` 命令才会向 SCAN 发布观察点。
+- 当前全景过期、VLM 响应无效、投影失败、里程计缺失或没有安全可达候选时
+  全部按失败关闭处理：不启用批准按钮、不发布 SCAN 目标。自动指令导航或
+  VLM 查询正在运行时拒绝并发查找。
+- 新增解析、后台查找、无目标、无安全点和“批准前不发布目标”的回归测试。
+  `colcon build --packages-select scan_planner --symlink-install` 通过，
+  当前本地回归为 `151 passed`；工作站 VLM 节点和 RViz 已重启加载新接口。
+- 现场复启时发现 Google `connectivitycheck.gstatic.com` 在校园网链路中
+  超时，但 Go2 的 `wlan1` 实际已经在线。校园网探测默认地址改为中国网络
+  可访问的 `http://connect.rom.miui.com/generate_204`；已验证 Go2 返回
+  `204`，自动认证流程可正常继续，并在启动时同步更新 Go2 常驻认证脚本。
 
 ## 2026-12-22 借鉴 Astra 的局部点云、候选与全景对应
 
@@ -549,7 +700,7 @@ Go2 通过原生 Unitree Sport 接口原地转向；转完立即清除旧目标�
 | `/vlm_pixel_shadow/fused_local_bev` | `sensor_msgs/Image` | 当前帧全景、LiDAR、局部 BEV 三源融合图及编号候选 |
 | `/go2/panorama/vlm_candidate_overlay` | `sensor_msgs/Image` | 当前全景及融合可达候选投影 |
 | `/move_base_simple/goal` | `geometry_msgs/PoseStamped` | 审批后发送给 SCAN 的地图目标 |
-| `/go2/vlm_approval` | `std_msgs/String` | `approve`、`reselect`（启动或重选一次）、`clear_memory` |
+| `/go2/vlm_approval` | `std_msgs/String` | `approve`、`reselect`（启动或重选一次）、`clear_memory`，以及 JSON 形式的 `find_object` 当前全景物体查找 |
 
 ## 回归要求
 
