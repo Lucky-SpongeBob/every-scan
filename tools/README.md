@@ -350,13 +350,24 @@ completion-check request receives the same three core observations:
 The VLM is explicitly told how the three views relate and how to reconcile
 them. Current visible obstacles in the panorama can veto a candidate, the
 geometry map decides global connectivity and unknown space, and the semantic
-map links named objects to global positions. It returns
-`{"route_source":"hsgm"|"panorama","candidate_id":N}` for `H#` or `P#`
-candidates respectively, can mark the mission or subtask complete only when
-the observations support it, or can return a `rotate`/`backup` action. In
-autonomous navigation those actions are executed without another manual
-approval; every selected goal still passes through SCAN-Planner. The current
-front camera remains an additional close-range image.
+map links named objects to global positions. Its preferred route mode is
+`{"route_source":"geometric","geometric_x":X,"geometric_y":Y}`, where the
+coordinates are normalized inside the Geometric Global BEV map border rather
+than the full title-and-legend canvas. This lets the VLM choose a continuous
+point between the sparse `P#`/`H#` candidates. The program accepts the point
+only when it is in the robot-connected confirmed walkable component, has at
+least the configured obstacle and semantic-object clearance, and remains
+within the accepted navigation range. It then runs the same
+`bev_astar.plan_bev_path` global planner used by RViz BEV global navigation;
+the returned simplified waypoints are sent to SCAN in order and advanced
+after the dog reaches and stabilizes at each intermediate point. `H#` and
+`P#` remain available as explicit fallbacks via
+`{"route_source":"hsgm"|"panorama","candidate_id":N}`. The VLM can mark a
+mission or subtask complete only when the observations support it, or return
+a `rotate`/`backup` action. In autonomous navigation those actions execute
+without another manual approval; every selected goal still passes through
+SCAN-Planner. The current front camera remains an additional close-range
+image.
 
 The fusion combines complementary evidence conservatively:
 

@@ -47,6 +47,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     annotate_panorama_for_vlm,
     append_odometry_trajectory,
     append_spatial_goal,
+    build_bev_global_route_queue,
     choose_safe_observation_candidate,
     filter_agent_candidates_with_spatial_memory,
     filter_fused_candidates_with_global_bev,
@@ -57,9 +58,11 @@ from vlm_pixel_shadow import (  # noqa: E402
     merge_panorama_ground_fallback_candidates,
     odometry_motion_active,
     parse_agent_candidate_choice,
+    parse_agent_geometric_point,
     parse_instruction_decomposition,
     parse_object_search_response,
     parse_panorama_target_detection,
+    validate_agent_selection_decision,
 )
 from vlm_common import query_json  # noqa: E402
 
@@ -1460,6 +1463,170 @@ def test_agent_choice_parser_normalizes_source_and_prefixed_id():
     assert parse_agent_candidate_choice(
         {"route_source": "hsgm", "candidate_id": "P3"}
     ) == ("", 3)
+    assert parse_agent_candidate_choice(
+        {
+            "route_source": "GEOMETRIC_GLOBAL_BEV",
+            "geometric_x": 0.5,
+            "geometric_y": 0.5,
+        }
+    ) == ("geometric", None)
+    assert parse_agent_geometric_point(
+        {
+            "route_source": "geometric",
+            "geometric_x": "0.62",
+            "geometric_y": 0.41,
+        }
+    ) == ((0.62, 0.41), "")
+    point, error = parse_agent_geometric_point(
+        {"geometric_x": 1.2, "geometric_y": 0.4}
+    )
+    assert point is None
+    assert error == "geometric_coordinates_out_of_map"
+
+
+def test_agent_geometric_choice_is_validated_before_world_mapping():
+    masks = {
+        "walkable": np.ones((100, 100), dtype=np.uint8) * 255,
+        "obstacle": np.zeros((100, 100), dtype=np.uint8),
+    }
+    layout = {
+        "map_rect": [0, 0, 100, 100],
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": 0.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+        "robot_z": 0.0,
+    }
+    result = validate_agent_selection_decision(
+        {
+            "route_source": "geometric",
+            "geometric_x": 0.60,
+            "geometric_y": 0.50,
+        },
+        [],
+        [],
+        masks,
+        layout,
+        [],
+    )
+
+    assert result["route_source"] == "geometric"
+    assert result["candidate_id"] is None
+    assert result["error"] == ""
+    assert result["candidate"]["world_x"] == 1.0
+    assert result["candidate"]["robot_connected"] is True
+    assert result["candidate"]["global_plan_waypoints"]
+    assert result["candidate"]["global_plan_points"] > 1
+
+    invalid = validate_agent_selection_decision(
+        {
+            "route_source": "geometric",
+            "geometric_x": 0.60,
+            "geometric_y": 0.50,
+        },
+        [],
+        [],
+        masks,
+        layout,
+        [],
+        max_geometric_range_m=0.5,
+    )
+    assert invalid["candidate"] is None
+    assert invalid["error"] == "geometric_point_too_far"
+
+
+def test_bev_global_route_queue_keeps_turns_and_final_goal():
+    queue = build_bev_global_route_queue(
+        [
+            (0.0, 0.0),
+            (0.10, 0.0),
+            (1.00, 0.0),
+            (1.00, 1.00),
+        ],
+        current_xy=(0.0, 0.0),
+        final_xy=(1.0, 1.0),
+    )
+
+    assert queue == [(1.0, 0.0), (1.0, 1.0)]
+
+
+def test_agent_executes_bev_astar_route_waypoints_in_sequence():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        frame_id="world",
+        goal_topic="/move_base_simple/goal",
+    )
+    node.auto_active = True
+    node.auto_action = "none"
+    node.auto_action_started_at = 0.0
+    node.auto_phase = "selecting"
+    node.auto_message = ""
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                )
+            )
+        )
+    )
+    published = []
+    node.goal_pub = SimpleNamespace(
+        publish=lambda message: published.append(message)
+    )
+    node.bev_global_route_queue = deque()
+    node.bev_global_route_total = 0
+    node.bev_global_route_index = 0
+    node.spatial_memory = []
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(sec=100, nanosec=0)
+        )
+    )
+    node.clear_detected_target = lambda: None
+    node.panorama_overlay_wake_event = None
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    node.publish_auto_status = lambda force=False: None
+
+    node.publish_goal(
+        {
+            "target_xyz": [2.0, 1.0, 0.0],
+            "target_source": "geometric_global_click",
+            "route_source": "geometric",
+            "selected_map_source": "geometric_global_bev",
+            "candidate_id": None,
+            "global_plan": {
+                "waypoint_xy": [
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [2.0, 1.0],
+                ]
+            },
+        }
+    )
+
+    assert len(published) == 1
+    assert (
+        published[0].pose.position.x,
+        published[0].pose.position.y,
+    ) == (1.0, 0.0)
+    assert list(node.bev_global_route_queue) == [(2.0, 1.0)]
+
+    assert node.continue_bev_global_route() is True
+    assert len(published) == 2
+    assert (
+        published[1].pose.position.x,
+        published[1].pose.position.y,
+    ) == (2.0, 1.0)
+    assert node.continue_bev_global_route() is False
 
 
 def test_hsgm_agent_copy_labels_candidates_with_h_prefix():
@@ -1474,7 +1641,7 @@ def test_hsgm_agent_copy_labels_candidates_with_h_prefix():
     assert np.count_nonzero(annotated[45:75, 65:95]) > 0
 
 
-def test_agent_query_selects_either_hsgm_or_panorama_candidate():
+def test_agent_query_selects_geometric_point_or_discrete_candidate():
     def run_query(route_source, first_decision=None):
         node = VlmPixelShadow.__new__(VlmPixelShadow)
         node.lock = threading.Lock()
@@ -1557,6 +1724,12 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
             info=lambda *_: None,
             warning=lambda *_: None,
         )
+        global_image = np.full(
+            (64, 64, 3),
+            (24, 24, 26),
+            dtype=np.uint8,
+        )
+        global_image[8:56, 10:54] = (120, 170, 105)
         node.snapshot_vlm_bev = lambda: {
             "image": np.zeros((128, 128, 3), dtype=np.uint8),
             "header": header,
@@ -1571,7 +1744,7 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
             "semantic_objects": [],
             "local_semantic_objects": [],
             "using_hsgm": True,
-            "global_image": np.zeros((64, 64, 3), dtype=np.uint8),
+            "global_image": global_image,
             "global_header": header,
             "global_meta": {
                 "size": 64,
@@ -1626,17 +1799,26 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
                 "tf_latest": False,
             },
         )
-        candidate_id = 2 if route_source == "hsgm" else 5
         decision = {
             "walkable": True,
             "route_source": route_source,
-            "candidate_id": candidate_id,
             "action": "none",
             "backup_required": False,
             "mission_complete": False,
             "confidence": 0.9,
             "reason": "选择最符合指令的安全道路点",
         }
+        if route_source == "geometric":
+            decision.update(
+                {
+                    "geometric_x": 0.54,
+                    "geometric_y": 0.50,
+                }
+            )
+        else:
+            decision["candidate_id"] = (
+                2 if route_source == "hsgm" else 5
+            )
         query_kwargs = (
             {"side_effect": [first_decision, decision]}
             if first_decision is not None
@@ -1671,10 +1853,33 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
             query_mock.call_args[0][2][3]["label"]
         )
         assert "P# 与 H# 是两套独立编号" in prompt
+        assert "route_source=\"geometric\"" in prompt
+        assert "geometric_x" in prompt
         assert "三张图必须联合使用" in prompt
         assert "自主导航会直接执行你选择的旋转动作" in prompt
         assert captured["append_kwargs"]["candidate_label_prefix"] == "P"
         return node, result, query_mock.call_count
+
+    geometric_node, geometric_result, calls = run_query("geometric")
+    assert geometric_result["route_source"] == "geometric"
+    assert geometric_result["candidate_id"] is None
+    assert geometric_result["geometric_clicked"] is True
+    assert calls == 1
+    assert (
+        geometric_result["selected_map_source"]
+        == "geometric_global_bev"
+    )
+    assert (
+        geometric_result["target_source"]
+        == "geometric_global_click"
+    )
+    assert geometric_result["global_plan"]["source"] == (
+        "bev_geometric_astar"
+    )
+    assert geometric_result["global_plan"]["points"] > 1
+    assert geometric_result["target_xyz"][0] > 2.0
+    assert geometric_node.hsgm_display_target is not None
+    assert geometric_node.selected_panorama_target is None
 
     hsgm_node, hsgm_result, calls = run_query("hsgm")
     assert hsgm_result["route_source"] == "hsgm"
@@ -1713,6 +1918,24 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
     assert calls == 2
     assert corrected_result["candidate_id"] == 2
     assert corrected_result["selected_map_source"] == "hsgm"
+
+    _, corrected_geometric, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 1.4,
+            "geometric_y": 0.5,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.4,
+            "reason": "坐标越界",
+        },
+    )
+    assert calls == 2
+    assert corrected_geometric["route_source"] == "geometric"
+    assert corrected_geometric["geometric_clicked"] is True
 
 
 def test_freshness_rejects_old_sources_before_fusion():

@@ -18,6 +18,7 @@ from hsgm_bev import (  # noqa: E402
     hsgm_pixel_to_world,
     render_hsgm_base,
     render_hsgm_bev,
+    validate_hsgm_free_point,
     world_to_hsgm_pixel,
 )
 
@@ -108,6 +109,85 @@ def test_hsgm_world_roundtrip_and_semantic_candidates():
     assert output_meta["candidates"] == candidates
     assert output_meta["semantic_objects"][0]["label"] == "chair"
     assert output_meta["semantic_objects"][0]["forward_m"] is not None
+
+
+def test_hsgm_free_point_accepts_connected_road_and_rejects_unsafe_cells():
+    image, meta = _synthetic_global_bev()
+    _, layout, masks = render_hsgm_base(image, meta)
+
+    selected, reason = validate_hsgm_free_point(
+        masks,
+        layout,
+        0.35,
+        0.40,
+        min_range_m=0.35,
+        max_range_m=5.5,
+        clearance_m=0.28,
+    )
+    assert reason == ""
+    assert selected["geometric_clicked"] is True
+    assert selected["robot_connected"] is True
+    assert selected["radius_m"] > 2.0
+    assert selected["clearance_m"] >= 0.28
+
+    selected, reason = validate_hsgm_free_point(
+        masks,
+        layout,
+        0.50,
+        0.50,
+    )
+    assert selected is None
+    assert reason == "clicked_geometric_obstacle"
+
+    selected, reason = validate_hsgm_free_point(
+        masks,
+        layout,
+        0.20,
+        0.50,
+    )
+    assert selected is None
+    assert reason == "geometric_point_clearance_too_small"
+
+    selected, reason = validate_hsgm_free_point(
+        masks,
+        layout,
+        0.35,
+        0.40,
+        semantic_objects=[
+            {
+                "label": "chair",
+                "world_xyz": [-3.0, 2.0, 0.0],
+            }
+        ],
+    )
+    assert selected is None
+    assert reason == "geometric_point_too_close_to_semantic_object"
+
+
+def test_hsgm_free_point_rejects_disconnected_road_component():
+    image = np.full((200, 200, 3), (24, 24, 26), dtype=np.uint8)
+    image[75:125, 20:65] = (120, 170, 105)
+    image[75:125, 135:180] = (120, 170, 105)
+    meta = {
+        "size": 200,
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 20.0,
+        "robot_x": -5.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+    }
+    _, layout, masks = render_hsgm_base(image, meta)
+
+    selected, reason = validate_hsgm_free_point(
+        masks,
+        layout,
+        0.72,
+        0.50,
+    )
+
+    assert selected is None
+    assert reason == "clicked_point_disconnected_from_robot"
 
 
 def test_hsgm_excludes_person_from_objects_and_candidates():

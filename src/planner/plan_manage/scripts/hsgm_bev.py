@@ -434,6 +434,193 @@ def build_hsgm_candidates(
     return candidates
 
 
+def validate_hsgm_free_point(
+    masks,
+    layout,
+    bev_x,
+    bev_y,
+    *,
+    semantic_objects=None,
+    min_range_m=0.35,
+    max_range_m=5.5,
+    clearance_m=0.28,
+    semantic_clearance_m=0.5,
+    robot_link_radius_m=0.5,
+):
+    """Validate one free-form point normalized inside the BEV map rectangle.
+
+    The point does not need to belong to the sparse ``build_hsgm_candidates``
+    set.  It does, however, have to be confirmed walkable, connected to the
+    robot's global free-space component, clear of mapped obstacles, and within
+    the accepted navigation horizon.  Returning a candidate-shaped dictionary
+    keeps the later world-coordinate path identical to selected H candidates.
+    """
+    if masks is None or not isinstance(layout, dict):
+        return None, "geometric_global_bev_unavailable"
+    try:
+        norm_x = float(bev_x)
+        norm_y = float(bev_y)
+    except (TypeError, ValueError):
+        return None, "invalid_geometric_coordinates"
+    if not (
+        math.isfinite(norm_x)
+        and math.isfinite(norm_y)
+        and 0.0 <= norm_x <= 1.0
+        and 0.0 <= norm_y <= 1.0
+    ):
+        return None, "geometric_coordinates_out_of_map"
+
+    walkable = masks.get("walkable")
+    obstacle = masks.get("obstacle")
+    if (
+        not isinstance(walkable, np.ndarray)
+        or walkable.ndim != 2
+        or walkable.size == 0
+    ):
+        return None, "geometric_walkable_mask_unavailable"
+    height, width = walkable.shape[:2]
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    if int(map_size) <= 1 or width != int(map_size) or height != int(map_size):
+        return None, "geometric_map_dimensions_invalid"
+
+    click_x = max(
+        0,
+        min(
+            width - 1,
+            int(round(norm_x * float(width - 1))),
+        ),
+    )
+    click_y = max(
+        0,
+        min(
+            height - 1,
+            int(round(norm_y * float(height - 1))),
+        ),
+    )
+    if not bool(walkable[click_y, click_x] > 0):
+        if (
+            isinstance(obstacle, np.ndarray)
+            and obstacle.shape[:2] == walkable.shape
+            and bool(obstacle[click_y, click_x] > 0)
+        ):
+            return None, "clicked_geometric_obstacle"
+        return None, "clicked_geometric_unknown"
+
+    count, labels, _, _ = cv2.connectedComponentsWithStats(
+        (walkable > 0).astype(np.uint8),
+        8,
+    )
+    if count <= 1:
+        return None, "no_robot_connected_walkable_region"
+    robot_pixel = world_to_hsgm_pixel(
+        float(layout["robot_x"]),
+        float(layout["robot_y"]),
+        layout,
+    )
+    if robot_pixel is None:
+        return None, "robot_pose_unavailable_in_geometric_bev"
+    robot_x = int(round(float(robot_pixel[0]) - map_left))
+    robot_y = int(round(float(robot_pixel[1]) - map_top))
+    robot_x = max(0, min(width - 1, robot_x))
+    robot_y = max(0, min(height - 1, robot_y))
+    robot_label = int(labels[robot_y, robot_x])
+    if robot_label <= 0:
+        pixels_per_m = float(map_size - 1) / max(
+            float(layout["view_range_m"]),
+            1e-6,
+        )
+        radius_px = max(
+            2,
+            int(math.ceil(float(robot_link_radius_m) * pixels_per_m)),
+        )
+        y0 = max(0, robot_y - radius_px)
+        y1 = min(height, robot_y + radius_px + 1)
+        x0 = max(0, robot_x - radius_px)
+        x1 = min(width, robot_x + radius_px + 1)
+        local_labels = labels[y0:y1, x0:x1]
+        nearest_label = 0
+        nearest_distance = float("inf")
+        local_y, local_x = np.nonzero(local_labels > 0)
+        for local_ly, local_lx in zip(local_y.tolist(), local_x.tolist()):
+            distance_px = math.hypot(
+                (x0 + local_lx) - robot_x,
+                (y0 + local_ly) - robot_y,
+            )
+            if distance_px < nearest_distance:
+                nearest_distance = distance_px
+                nearest_label = int(local_labels[local_ly, local_lx])
+        if nearest_label <= 0 or nearest_distance > float(radius_px):
+            return None, "robot_not_connected_to_geometric_walkable_map"
+        robot_label = nearest_label
+    click_label = int(labels[click_y, click_x])
+    if click_label != robot_label:
+        return None, "clicked_point_disconnected_from_robot"
+
+    reachable = (labels == robot_label).astype(np.uint8) * 255
+    distance = cv2.distanceTransform(reachable, cv2.DIST_L2, 5)
+    pixels_per_m = float(map_size - 1) / max(
+        float(layout["view_range_m"]),
+        1e-6,
+    )
+    point_clearance_m = float(distance[click_y, click_x]) / pixels_per_m
+    if point_clearance_m < float(clearance_m):
+        return None, "geometric_point_clearance_too_small"
+
+    world_x = float(layout["center_x"]) + (
+        norm_x - 0.5
+    ) * float(layout["view_range_m"])
+    world_y = float(layout["center_y"]) + (
+        0.5 - norm_y
+    ) * float(layout["view_range_m"])
+    forward, left, radius_m = _relative_position(
+        (
+            world_x,
+            world_y,
+            float(layout.get("robot_z", 0.0)),
+        ),
+        layout,
+    )
+    if not math.isfinite(radius_m):
+        return None, "geometric_point_range_invalid"
+    if radius_m < float(min_range_m):
+        return None, "geometric_point_too_close"
+    if radius_m > float(max_range_m):
+        return None, "geometric_point_too_far"
+
+    for item in filter_hsgm_semantic_objects(semantic_objects):
+        object_xyz = _semantic_world_xyz(item)
+        if object_xyz is None:
+            continue
+        if (
+            math.hypot(
+                world_x - object_xyz[0],
+                world_y - object_xyz[1],
+            )
+            < float(semantic_clearance_m)
+        ):
+            return None, "geometric_point_too_close_to_semantic_object"
+
+    return (
+        {
+            "candidate_source": "geometric_global_bev_click",
+            "geometric_clicked": True,
+            "canvas_u": int(map_left + click_x),
+            "canvas_v": int(map_top + click_y),
+            "bev_x": round(norm_x, 6),
+            "bev_y": round(norm_y, 6),
+            "world_x": round(world_x, 4),
+            "world_y": round(world_y, 4),
+            "world_z": round(float(layout.get("robot_z", 0.0)), 4),
+            "forward_m": round(forward, 3),
+            "left_m": round(left, 3),
+            "radius_m": round(radius_m, 3),
+            "clearance_m": round(point_clearance_m, 3),
+            "robot_connected": True,
+        },
+        "",
+    )
+
+
 def _draw_text_box(image, text, origin, color, scale=0.38):
     text = str(text)
     if not text.isascii():

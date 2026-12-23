@@ -86,12 +86,9 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addLayout(status_row);
 
   task_cancel_button_ = new QPushButton("结束当前任务", this);
-  task_cancel_button_->setMinimumHeight(38);
   task_cancel_button_->setStyleSheet(
-    "QPushButton { background-color: #b42318; color: white; "
-    "border: 2px solid #f97066; border-radius: 5px; "
-    "font-size: 15px; font-weight: bold; padding: 7px; }"
-    "QPushButton:pressed { background-color: #7a1a12; }");
+    "QPushButton { background-color: #9b2c2c; color: white; "
+    "font-weight: bold; padding: 5px; }");
   task_cancel_button_->setToolTip(
     "立即结束当前任务：取消 VLM 决策、SCAN 目标和 BEV 航点，并让机械狗停车");
   layout->addWidget(task_cancel_button_);
@@ -1028,7 +1025,8 @@ void VlmApprovalPanel::selectionModeChanged(int index)
   } else if (mode == "agent") {
     status_label_->setText(
       "已切换为自主导航：VLM 会自动判断并分解指令，综合几何全局 "
-      "BEV、几何-语义全局 BEV 和实时全景选择候选，也可自主请求旋转。");
+      "BEV、几何-语义全局 BEV 和实时全景，在几何地图可通行路面上"
+      "自由标点并执行 BEV 全局 A* 路径，也可选择候选或自主请求旋转。");
   } else {
     status_label_->setText("导航模式已切换为前视相机。");
   }
