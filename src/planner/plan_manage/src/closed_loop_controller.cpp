@@ -62,15 +62,14 @@ public:
         [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
           if (!msg || !msg->data)
             return;
-          cancelled_at_ = now();
-          receive_traj_ = false;
-          recovery_active_ = false;
-          stop_hold_ticks_ = 10;
-          publishStop();
-          publishExecutionFrozen(false);
-          RCLCPP_WARN(
-              get_logger(),
-              "Execution cancelled because LIO health or pose changed");
+          cancelExecution("LIO health or pose changed");
+        });
+    task_cancel_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/task_cancel", 10,
+        [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+          if (!msg || !msg->data)
+            return;
+          cancelExecution("user ended the current task");
         });
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
@@ -126,6 +125,18 @@ private:
     std_msgs::msg::Bool msg;
     msg.data = true;
     recovery_done_pub_->publish(msg);
+  }
+
+  void cancelExecution(const char * reason)
+  {
+    cancelled_at_ = now();
+    receive_traj_ = false;
+    recovery_active_ = false;
+    paused_ = false;
+    stop_hold_ticks_ = 10;
+    publishStop();
+    publishExecutionFrozen(false);
+    RCLCPP_WARN(get_logger(), "Execution cancelled: %s", reason);
   }
 
   void recoveryCallback(const std_msgs::msg::Float32::ConstSharedPtr msg)
@@ -277,6 +288,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr recovery_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr pause_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr task_cancel_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   bool receive_traj_{false};
   bool have_odom_{false};

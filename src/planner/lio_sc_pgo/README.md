@@ -71,17 +71,18 @@ velocity estimation.
     strong constraints.
 - GTSAM `Pose3` tangent order is `[rotation (3), translation (3)]`. The noise
   vector follows this order explicitly.
-- GTSAM's `IncrementalFixedLagSmoother` keeps at most `max_keyframes` active
-  keyframes (default `500`) and marginalizes older poses with the standard
-  ISAM2 leaf-marginalization operation.
+- The solver uses stable ISAM2 without in-place variable deletion. It retains
+  `max_keyframes` (default `500`) active poses plus a small headroom, then
+  rebuilds a fresh ISAM2 from the current nonlinear odometry and loop factors.
+  This avoids a GTSAM 4.0.2 `IncrementalFixedLagSmoother` failure where a
+  stale Bayes-tree variable can remain after a keyframe is marginalized.
 - A bounded persistent global map stores keyframe clouds and global poses,
-  independently of the fixed-lag graph window. One Scan Context database serves
+  independently of the active solver window. One Scan Context database serves
   recovery and normal loop queries. Normal loop candidates and their submaps
   stay within the active graph window.
-- When GTSAM's factor-slot vector exceeds four windows, all live factors,
-  including linear marginal factors, are copied into a fresh fixed-lag
-  smoother. This preserves the graph while reclaiming the null slots left by
-  marginalization.
+- Each rebuilt graph re-anchors its oldest pose at the optimized estimate and
+  recreates the adjacent odometry and active loop constraints. This preserves
+  the global coordinate frame while bounding CPU and memory use.
 - Smoothing runs in a worker thread. ICP never runs in the odometry callback.
 
 ## Continuous correction and SCAN safety

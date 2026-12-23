@@ -17,7 +17,7 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.utilities import remove_ros_args
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -88,6 +88,12 @@ class ClickedWaypointRecorder(Node):
             String,
             "/clicked_waypoints/control",
             self.on_control,
+            10,
+        )
+        self.create_subscription(
+            Bool,
+            "/planning/task_cancel",
+            self.on_task_cancel,
             10,
         )
         self.create_subscription(PointStamped, topic, self.on_point, 10)
@@ -214,6 +220,10 @@ class ClickedWaypointRecorder(Node):
                 f"Unknown cruise command: {msg.data}"
             )
 
+    def on_task_cancel(self, msg):
+        if msg and msg.data and self.cruise_active:
+            self.stop_cruise(send_hold_goal=False)
+
     def start_cruise(self):
         if not self.points:
             self.get_logger().warning("Cannot start cruise without waypoints")
@@ -232,10 +242,10 @@ class ClickedWaypointRecorder(Node):
         )
         self.send_current_goal()
 
-    def stop_cruise(self):
+    def stop_cruise(self, send_hold_goal=True):
         was_active = self.cruise_active
         self.cruise_active = False
-        if self.odom_xyz is not None and was_active:
+        if send_hold_goal and self.odom_xyz is not None and was_active:
             goal = PoseStamped()
             goal.header.frame_id = "world"
             goal.header.stamp = self.get_clock().now().to_msg()

@@ -12,6 +12,7 @@ TOOLS = Path(__file__).resolve().parents[4] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 from scan_wifi_bridge import (  # noqa: E402
+    DOWNLINK,
     SCAN_RVIZ_TOPICS,
     UDP_HEAVY_TOPIC_NAMES,
     UDP_FRAGMENT_HEADER,
@@ -25,6 +26,14 @@ from scan_wifi_bridge import (  # noqa: E402
     split_heavy_transports,
     udp_frame_fragments,
 )
+
+
+def test_task_cancel_is_forwarded_from_workstation_to_go2():
+    assert any(
+        topic.name == "/planning/task_cancel"
+        and topic.type_name == "std_msgs/msg/Bool"
+        for topic in DOWNLINK
+    )
 
 
 def test_rviz_profile_includes_rendered_occupancy_and_inflation_maps():

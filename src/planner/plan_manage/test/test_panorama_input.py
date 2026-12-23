@@ -1571,10 +1571,23 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
             "semantic_objects": [],
             "local_semantic_objects": [],
             "using_hsgm": True,
+            "global_image": np.zeros((64, 64, 3), dtype=np.uint8),
+            "global_header": header,
+            "global_meta": {
+                "size": 64,
+                "stamp": 100.0,
+                "center_x": 2.0,
+                "center_y": 1.0,
+                "view_range_m": 12.0,
+                "robot_x": 0.5,
+                "robot_y": 0.5,
+                "robot_z": 0.0,
+                "robot_yaw": 0.0,
+            },
         }
         node.snapshot_live_fused_selection = lambda: {
             "ready": True,
-                "panorama_ready": True,
+            "panorama_ready": True,
             "candidates": [panorama_candidate],
             "panorama_snapshot": panorama_snapshot,
             "missing_sources": [],
@@ -1591,7 +1604,7 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
             captured["append_kwargs"] = kwargs
             images.append(
                 {
-                    "label": "IMAGE 3 PANORAMA P candidates",
+                    "label": "IMAGE 4 PANORAMA P candidates",
                     "jpeg": b"panorama",
                 }
             )
@@ -1647,6 +1660,19 @@ def test_agent_query_selects_either_hsgm_or_panorama_candidate():
         assert "route_source" in prompt
         assert "detected_target" in prompt
         assert "bbox_norm" in prompt
+        assert len(query_mock.call_args[0][2]) == 4
+        assert "GEOMETRIC GLOBAL BEV" in (
+            query_mock.call_args[0][2][1]["label"]
+        )
+        assert "SEMANTIC-GEOMETRIC GLOBAL BEV" in (
+            query_mock.call_args[0][2][2]["label"]
+        )
+        assert "PANORAMA" in (
+            query_mock.call_args[0][2][3]["label"]
+        )
+        assert "P# 与 H# 是两套独立编号" in prompt
+        assert "三张图必须联合使用" in prompt
+        assert "自主导航会直接执行你选择的旋转动作" in prompt
         assert captured["append_kwargs"]["candidate_label_prefix"] == "P"
         return node, result, query_mock.call_count
 
@@ -3196,6 +3222,266 @@ def _panorama_snapshot():
         "header": Header(stamp=Time(sec=200, nanosec=0)),
         "age_s": 0.03,
     }
+
+
+def test_mission_start_always_enters_autonomous_mode():
+    node = _new_object_search_node()
+    node.selection_mode = "panorama"
+    node.instruction_decomposition_instruction = ""
+    node.instruction_decomposition_required = None
+    node.instruction_tasks = []
+    calls = []
+    node.start_instruction_decomposition = (
+        lambda instruction, then_start_navigation=False: calls.append(
+            (instruction, then_start_navigation)
+        )
+    )
+
+    node.approval_callback(
+        SimpleNamespace(
+            data=json.dumps(
+                {
+                    "command": "mission_start",
+                    "instruction": "找到白色大门",
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+
+    assert node.selection_mode == "agent"
+    assert calls == [("找到白色大门", True)]
+
+
+def test_autonomous_rotation_is_dispatched_without_manual_approval():
+    node = _new_object_search_node()
+    node.busy = False
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.auto_stop_requested = False
+    node.auto_action = "none"
+    node.auto_action_started_at = 0.0
+    node.auto_message = ""
+    approved = []
+    node.approval_callback = lambda message: (
+        approved.append(message.data),
+        setattr(node, "rotation_active", True),
+    )
+    node.publish_auto_status = lambda force=False: None
+
+    started = node.auto_approve_result(
+        {
+            "ok": True,
+            "action": "rotate",
+            "walkable": False,
+            "rotate_deg": 30.0,
+            "approval_required": True,
+        }
+    )
+
+    assert started is True
+    assert approved == ["approve"]
+    assert node.auto_action == "rotate"
+    assert node.auto_phase == "waiting_motion"
+    assert node.rotation_active is True
+
+
+def test_instruction_decomposition_uses_all_three_core_observations():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        vlm_image_width=64,
+        vlm_jpeg_quality=80,
+        hsgm_vlm_image_width=64,
+        fused_global_map_max_age=3.0,
+    )
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    node.latest_image = np.zeros((32, 64, 3), dtype=np.uint8)
+    node.latest_image_header = header
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=0.5, y=0.5, z=0.0),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.odometry_trajectory = []
+    node.snapshot_vlm_bev = lambda: {
+        "image": np.zeros((64, 64, 3), dtype=np.uint8),
+        "header": header,
+        "meta": {
+            "size": 64,
+            "map_rect": [0, 0, 64, 64],
+            "robot_x": 0.5,
+            "robot_y": 0.5,
+            "robot_z": 0.0,
+        },
+        "candidates": [],
+        "semantic_objects": [],
+        "local_semantic_objects": [],
+        "using_hsgm": True,
+        "global_image": np.zeros((64, 64, 3), dtype=np.uint8),
+        "global_header": header,
+        "global_meta": {
+            "size": 64,
+            "stamp": 100.0,
+            "center_x": 0.5,
+            "center_y": 0.5,
+            "view_range_m": 12.0,
+            "robot_x": 0.5,
+            "robot_y": 0.5,
+            "robot_z": 0.0,
+            "robot_yaw": 0.0,
+        },
+    }
+
+    def fake_append_panorama(
+        images,
+        reference_stamp,
+        candidates=None,
+        **kwargs
+    ):
+        images.append(
+            {
+                "label": "IMAGE 4 PANORAMA",
+                "jpeg": b"panorama",
+            }
+        )
+        return "全景说明", []
+
+    node.append_vlm_panorama = fake_append_panorama
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value={
+            "decompose": False,
+            "reason": "单一目标，不需要拆分",
+            "subtasks": [],
+        },
+    ) as query_mock:
+        result = node.decompose_instruction("找到白色大门")
+
+    assert result["decompose"] is False
+    images = query_mock.call_args[0][2]
+    prompt = query_mock.call_args[0][1]
+    assert len(images) == 4
+    assert "GEOMETRIC GLOBAL BEV" in images[1]["label"]
+    assert "SEMANTIC-GEOMETRIC GLOBAL BEV" in images[2]["label"]
+    assert images[3]["label"] == "IMAGE 4 PANORAMA"
+    assert "几何全局 BEV" in prompt
+    assert "几何-语义全局 BEV" in prompt
+    assert "由 Agent 根据每一轮" in prompt
+
+
+def test_subtask_verification_uses_all_three_core_observations():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        vlm_image_width=64,
+        vlm_jpeg_quality=80,
+        front_wall_stop_distance=0.8,
+        front_min_safe_distance=0.45,
+    )
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    subtask = {
+        "task": "走到走廊尽头",
+        "success": "停稳且前方已到尽头",
+        "completed": False,
+    }
+    node.latest_image = np.zeros((32, 64, 3), dtype=np.uint8)
+    node.latest_image_header = header
+    node.navigation_instruction = "经过走廊并走到尽头"
+    node.subtask_start_pose = (0.0, 0.0, 0.0)
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=0.5, y=0.0, z=0.0),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.instruction_tasks = [subtask]
+    node.front_clearance = lambda: {"distance_m": 0.8}
+    node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
+    node.snapshot_vlm_bev = lambda: {
+        "candidates": [],
+        "semantic_objects": [],
+        "using_hsgm": True,
+    }
+
+    def fake_global(
+        images,
+        snapshot,
+        reference_stamp,
+        **kwargs
+    ):
+        images.extend(
+            [
+                {
+                    "label": "IMAGE 2 GEOMETRIC GLOBAL BEV",
+                    "jpeg": b"geometry",
+                },
+                {
+                    "label": (
+                        "IMAGE 3 SEMANTIC-GEOMETRIC GLOBAL BEV"
+                    ),
+                    "jpeg": b"semantic",
+                },
+            ]
+        )
+        return {
+            "geometry_number": 2,
+            "semantic_number": 3,
+            "panorama_number": 4,
+            "prompt_block": "几何图、几何语义图和全景必须联合判断。",
+        }
+
+    def fake_panorama(
+        images,
+        reference_stamp,
+        candidates=None,
+        **kwargs
+    ):
+        images.append(
+            {
+                "label": "IMAGE 4 PANORAMA",
+                "jpeg": b"panorama",
+            }
+        )
+        return "全景说明", []
+
+    node.append_autonomous_global_bev_observations = fake_global
+    node.append_vlm_panorama = fake_panorama
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value={
+            "completed": True,
+            "bev_structure_matches": True,
+            "target_object_visible": False,
+            "confidence": 0.9,
+            "reason": "已到走廊尽头",
+        },
+    ) as query_mock:
+        result = node.verify_subtask_completion(0, subtask)
+
+    assert result["completed"] is True
+    images = query_mock.call_args[0][2]
+    prompt = query_mock.call_args[0][1]
+    assert len(images) == 4
+    assert "GEOMETRIC GLOBAL BEV" in images[1]["label"]
+    assert "SEMANTIC-GEOMETRIC GLOBAL BEV" in images[2]["label"]
+    assert "几何图、几何语义图和全景必须联合判断" in prompt
+    assert "三者必须相互支持后才能判定完成" in prompt
 
 
 def test_object_search_not_found_reports_absent_without_goal():

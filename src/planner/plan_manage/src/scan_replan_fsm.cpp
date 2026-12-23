@@ -114,6 +114,9 @@ namespace scan_planner
     recovery_done_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
         "planning/recovery_done", 10,
         std::bind(&SCANReplanFSM::recoveryDoneCallback, this, std::placeholders::_1));
+    task_cancel_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "planning/task_cancel", 10,
+        std::bind(&SCANReplanFSM::taskCancelCallback, this, std::placeholders::_1));
 
     bspline_pub_ = node_->create_publisher<scan_planner_msgs::msg::Bspline>("planning/bspline", 10);
     data_disp_pub_ = node_->create_publisher<scan_planner_msgs::msg::DataDisp>("planning/data_display", 100);
@@ -601,6 +604,36 @@ namespace scan_planner
   {
     if (msg && msg->data)
       recovery_done_ = true;
+  }
+
+  void SCANReplanFSM::taskCancelCallback(
+      std_msgs::msg::Bool::ConstSharedPtr msg)
+  {
+    if (!msg || !msg->data)
+      return;
+
+    have_target_ = false;
+    have_new_target_ = false;
+    trigger_ = false;
+    active_waypoints_.clear();
+    current_wp_ = 0;
+    replan_fail_count_ = 0;
+    recovery_attempts_ = 0;
+    recovery_done_ = false;
+    next_replan_attempt_sec_ = 0.0;
+    need_hover_stop_ = false;
+    flag_escape_emergency_ = true;
+    go2_execution_frozen_ = false;
+
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    if (cancel_execution_pub_)
+      cancel_execution_pub_->publish(cancel);
+
+    changeFSMExecState(WAIT_TARGET, "USER_CANCEL");
+    RCLCPP_WARN(
+        node_->get_logger(),
+        "Current SCAN task cancelled by user; waiting for a new target");
   }
 
   void SCANReplanFSM::updateLocalTrajTimeFreeze()

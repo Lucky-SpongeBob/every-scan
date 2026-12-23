@@ -291,8 +291,9 @@ sender uses the latency guard from
 When the panorama is no more than three seconds
 older than the current front-camera frame, the VLM can use it as either
 surrounding context or the active waypoint-selection view. The RViz
-`选点方式` selector supports `前视相机`, `Semantic-Geometric Global BEV`, `全景相机`,
-`融合局部 BEV`, and the default `自主决策（Semantic-Geometric/全景）` Agent mode.
+`导航模式` selector defaults to `自主导航` and also retains manual `前视相机`,
+`Semantic-Geometric Global BEV`, `全景相机`, and `融合局部 BEV` modes for
+diagnostics.
 In panorama mode, the VLM node builds a new, stateless local BEV from the
 current panorama RGB, current dual-LiDAR cloud, and current local BEV image.
 The fused map itself never reuses a previous frame. Its sparse candidate
@@ -331,23 +332,31 @@ occlusion are retained separately from the continuous visible rays, so the
 dog's own body does not erase rear road structure. A patch must still connect
 to the robot's current free-space component before it can produce a candidate.
 
-In Agent mode, every selection round sends the current front camera, the HSGM
-Global BEV with `H#` candidates, and the current panorama with independently
-validated `P#` candidates. The VLM chooses between the two candidate sets
-without a fixed source priority and returns
-`{"route_source":"hsgm"|"panorama","candidate_id":N}`. The node validates that
-the selected ID exists in that exact candidate set before converting it to a
-world goal. Before starting navigation, the VLM first decides whether an
-instruction benefits from decomposition. One-target or single-goal commands
-such as `找到白色的大门` remain intact and enter the direct Agent loop: every
-step uses the complete instruction plus the current HSGM and panorama evidence
-to choose the next move, and VLM can finish the mission directly when the
-target is reached. Instructions with two or more explicit stages are
-decomposed into a small ordered task list, and each subtask is verified after
-the robot stops. Invalid or single-item decompositions fall back to direct
-execution instead of blocking navigation. Clicking `开始指令导航` uses the
-corresponding Agent loop; manual VLM selection still waits for the RViz
-approval button, and every final goal continues through SCAN-Planner.
+In autonomous navigation mode, clicking `开始自主导航` first lets the VLM
+decide whether the instruction needs decomposition. One-target commands such
+as `找到白色的大门` remain intact and enter the direct loop; instructions with
+two or more explicit stages become a small ordered task list whose completion
+is checked after the robot stops. Every decomposition, selection, and
+completion-check request receives the same three core observations:
+
+- the live 360-degree panorama, including `P#` candidates projected from the
+  current geometry;
+- the world-aligned Geometric Global BEV, which contains traversable,
+  obstacle, unknown, robot-pose, and travel-history geometry without semantic
+  class labels; and
+- the Semantic-Geometric Global BEV, which uses the same world geometry plus
+  accumulated `S#` object classes/positions and independent `H#` candidates.
+
+The VLM is explicitly told how the three views relate and how to reconcile
+them. Current visible obstacles in the panorama can veto a candidate, the
+geometry map decides global connectivity and unknown space, and the semantic
+map links named objects to global positions. It returns
+`{"route_source":"hsgm"|"panorama","candidate_id":N}` for `H#` or `P#`
+candidates respectively, can mark the mission or subtask complete only when
+the observations support it, or can return a `rotate`/`backup` action. In
+autonomous navigation those actions are executed without another manual
+approval; every selected goal still passes through SCAN-Planner. The current
+front camera remains an additional close-range image.
 
 The fusion combines complementary evidence conservatively:
 

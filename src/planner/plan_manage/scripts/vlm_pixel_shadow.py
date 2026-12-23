@@ -2972,6 +2972,10 @@ class VlmPixelShadow(Node):
         self.latest_hsgm_header = None
         self.latest_hsgm_meta = None
         self.latest_hsgm_candidates = []
+        self.latest_geometric_global_bev_image = None
+        self.latest_geometric_global_bev_header = None
+        self.latest_geometric_global_bev_meta = None
+        self.latest_geometric_global_bev_candidates = []
         self.global_semantic_objects = []
         self.hsgm_display_target = None
         self.hsgm_render_lock = threading.Lock()
@@ -2987,6 +2991,7 @@ class VlmPixelShadow(Node):
         self.stable_since = 0.0
         self.last_odom_monotonic = 0.0
         self.busy = False
+        self.task_generation = 0
         self.last_query_at = 0.0
         self.selection_requested = False
         self.locked_result = None
@@ -3197,6 +3202,12 @@ class VlmPixelShadow(Node):
                 self.approval_callback,
                 10,
             )
+        self.task_cancel_sub = self.create_subscription(
+            Bool,
+            "/planning/task_cancel",
+            self.task_cancel_callback,
+            10,
+        )
         self.create_timer(0.5, self.maybe_query)
         self.create_timer(0.1, self.rotation_tick)
         self.create_timer(0.05, self.backup_tick)
@@ -3429,6 +3440,21 @@ class VlmPixelShadow(Node):
             global_semantic_objects = [
                 dict(item) for item in self.global_semantic_objects
             ]
+            geometric_image = (
+                None
+                if self.latest_geometric_global_bev_image is None
+                else self.latest_geometric_global_bev_image.copy()
+            )
+            geometric_header = self.latest_geometric_global_bev_header
+            geometric_meta = (
+                None
+                if self.latest_geometric_global_bev_meta is None
+                else dict(self.latest_geometric_global_bev_meta)
+            )
+            geometric_candidates = [
+                dict(item)
+                for item in self.latest_geometric_global_bev_candidates
+            ]
             if (
                 global_image is not None
                 and global_header is not None
@@ -3470,10 +3496,15 @@ class VlmPixelShadow(Node):
                     "local_header": local_header,
                     "local_semantic_objects": local_semantic_objects,
                     "global_image": global_image,
+                    "global_header": global_header,
                     "global_meta": global_meta,
                     "global_semantic_objects": (
                         global_semantic_objects
                     ),
+                    "geometric_image": geometric_image,
+                    "geometric_header": geometric_header,
+                    "geometric_meta": geometric_meta,
+                    "geometric_candidates": geometric_candidates,
                 }
             return {
                 "image": local_image,
@@ -3486,9 +3517,355 @@ class VlmPixelShadow(Node):
                 "local_header": local_header,
                 "local_semantic_objects": local_semantic_objects,
                 "global_image": global_image,
+                "global_header": global_header,
                 "global_meta": global_meta,
                 "global_semantic_objects": global_semantic_objects,
+                "geometric_image": geometric_image,
+                "geometric_header": geometric_header,
+                "geometric_meta": geometric_meta,
+                "geometric_candidates": geometric_candidates,
             }
+
+    def append_autonomous_global_bev_observations(
+        self,
+        query_images,
+        bev_snapshot,
+        reference_stamp,
+        *,
+        hsgm_candidates=None,
+        panorama_candidates=None,
+        robot_pose=None,
+    ):
+        """Attach synchronized geometric and semantic-geometric global BEVs.
+
+        Autonomous navigation uses both global views from the same raw
+        occupancy image and pose.  The geometric view has no semantic class
+        labels and receives the current P candidates that are also projected
+        onto the panorama.  The semantic-geometric view adds accumulated
+        object labels and independently planned H candidates.
+        """
+        if not isinstance(bev_snapshot, dict):
+            raise RuntimeError("global BEV observations are unavailable")
+        semantic_objects = [
+            dict(item)
+            for item in (bev_snapshot.get("semantic_objects") or [])
+            if isinstance(item, dict)
+        ]
+        semantic_candidates = [
+            dict(item)
+            for item in (
+                hsgm_candidates
+                if hsgm_candidates is not None
+                else bev_snapshot.get("candidates") or []
+            )
+            if isinstance(item, dict)
+        ]
+        raw_image = bev_snapshot.get("global_image")
+        raw_meta = bev_snapshot.get("global_meta")
+        raw_header = bev_snapshot.get("global_header")
+        output_size = int(
+            getattr(self.args, "hsgm_output_size", 320)
+        )
+        target_width = int(
+            getattr(self.args, "hsgm_vlm_image_width", 512)
+        )
+        with self.lock:
+            odom = getattr(self, "latest_odom", None)
+            trajectory = [
+                dict(item)
+                for item in getattr(
+                    self,
+                    "odometry_trajectory",
+                    [],
+                )
+            ]
+
+        rendered_from_current = (
+            raw_image is not None
+            and raw_header is not None
+            and isinstance(raw_meta, dict)
+            and all(
+                key in raw_meta
+                for key in (
+                    "center_x",
+                    "center_y",
+                    "view_range_m",
+                )
+            )
+        )
+        if rendered_from_current:
+            render_meta = dict(raw_meta)
+            if robot_pose is not None and len(robot_pose) >= 3:
+                render_meta["robot_x"] = float(robot_pose[0])
+                render_meta["robot_y"] = float(robot_pose[1])
+                render_meta["robot_yaw"] = float(robot_pose[2])
+            if odom is not None:
+                render_meta["robot_z"] = float(
+                    odom.pose.pose.position.z
+                )
+            semantic_image, semantic_meta, _ = render_hsgm_bev(
+                raw_image,
+                render_meta,
+                semantic_objects,
+                output_size=output_size,
+                candidates=semantic_candidates,
+                build_candidates=False,
+                include_semantics=True,
+                trajectory=trajectory,
+            )
+            if (
+                panorama_candidates is None
+                and bev_snapshot.get("geometric_candidates")
+            ):
+                geometric_candidates = [
+                    dict(item)
+                    for item in bev_snapshot[
+                        "geometric_candidates"
+                    ]
+                    if isinstance(item, dict)
+                ]
+            else:
+                geometric_candidates = fused_candidates_to_world(
+                    panorama_candidates or [],
+                    robot_pose,
+                )
+            geometry_image, geometric_meta, _ = render_hsgm_bev(
+                raw_image,
+                render_meta,
+                [],
+                output_size=output_size,
+                candidates=geometric_candidates,
+                build_candidates=False,
+                include_semantics=False,
+                title_text="GEOMETRIC GLOBAL BEV",
+                trajectory=trajectory,
+            )
+            if isinstance(semantic_meta, dict):
+                semantic_candidates = [
+                    dict(item)
+                    for item in (
+                        semantic_meta.get("candidates") or []
+                    )
+                    if isinstance(item, dict)
+                ]
+            if isinstance(geometric_meta, dict):
+                geometric_candidates = [
+                    dict(item)
+                    for item in (
+                        geometric_meta.get("candidates") or []
+                    )
+                    if isinstance(item, dict)
+                ]
+            observation_header = raw_header
+        else:
+            semantic_image = bev_snapshot.get("image")
+            semantic_meta = bev_snapshot.get("meta")
+            observation_header = bev_snapshot.get("header")
+            geometry_image = bev_snapshot.get("geometric_image")
+            geometric_meta = bev_snapshot.get("geometric_meta")
+            if panorama_candidates is None:
+                geometric_candidates = [
+                    dict(item)
+                    for item in (
+                        bev_snapshot.get(
+                            "geometric_candidates",
+                        )
+                        or []
+                    )
+                    if isinstance(item, dict)
+                ]
+            else:
+                geometric_candidates = fused_candidates_to_world(
+                    panorama_candidates,
+                    robot_pose,
+                )
+
+        if (
+            semantic_image is None
+            or geometry_image is None
+            or observation_header is None
+            or not isinstance(semantic_meta, dict)
+            or not isinstance(geometric_meta, dict)
+        ):
+            raise RuntimeError(
+                "autonomous navigation requires fresh Geometric Global "
+                "BEV, Semantic-Geometric Global BEV, and panorama inputs"
+            )
+
+        max_age_s = float(
+            getattr(
+                self.args,
+                "fused_global_map_max_age",
+                3.0,
+            )
+        )
+        age_s = max(
+            0.0,
+            (
+                stamp_ns(reference_stamp)
+                - stamp_ns(observation_header.stamp)
+            )
+            / 1e9,
+        )
+        if age_s > max_age_s:
+            raise RuntimeError(
+                "global BEV observations are stale by %.2f s"
+                % age_s
+            )
+
+        def with_canvas(candidates, meta):
+            result = []
+            for candidate in candidates:
+                item = dict(candidate)
+                if (
+                    item.get("canvas_u") is None
+                    or item.get("canvas_v") is None
+                ):
+                    try:
+                        pixel = world_to_hsgm_pixel(
+                            float(item["world_x"]),
+                            float(item["world_y"]),
+                            meta,
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        pixel = None
+                    if pixel is not None:
+                        item["canvas_u"] = int(round(pixel[0]))
+                        item["canvas_v"] = int(round(pixel[1]))
+                result.append(item)
+            return result
+
+        semantic_candidates = with_canvas(
+            semantic_candidates,
+            semantic_meta,
+        )
+        geometric_candidates = with_canvas(
+            geometric_candidates,
+            geometric_meta,
+        )
+        semantic_vlm = annotate_hsgm_candidate_prefixes(
+            semantic_image,
+            semantic_candidates,
+            prefix="H",
+        )
+        geometry_vlm = annotate_hsgm_candidate_prefixes(
+            geometry_image,
+            geometric_candidates,
+            prefix="P",
+        )
+
+        geometry_number = len(query_images) + 1
+        semantic_number = geometry_number + 1
+        query_images.append(
+            {
+                "label": (
+                    "IMAGE %d GEOMETRIC GLOBAL BEV timestamp=%s "
+                    "age=%.2fs; world-aligned cumulative geometry only; "
+                    "NO semantic class labels; light gray=confirmed "
+                    "traversable, black=obstacle, white hatch=unknown; "
+                    "blue arrow+dot=current robot pose and heading; "
+                    "colored history line=actual travel path; cyan P# "
+                    "circles=current short-range fused candidates projected "
+                    "into this global geometry and sharing the same IDs as "
+                    "PANORAMA"
+                )
+                % (
+                    geometry_number,
+                    format_stamp(observation_header.stamp),
+                    age_s,
+                ),
+                "jpeg": self._encode_vlm_image(
+                    geometry_vlm,
+                    target_width,
+                ),
+            }
+        )
+        query_images.append(
+            {
+                "label": (
+                    "IMAGE %d SEMANTIC-GEOMETRIC GLOBAL BEV timestamp=%s; "
+                    "same world coordinate system and underlying geometry "
+                    "as GEOMETRIC GLOBAL BEV, plus accumulated semantic "
+                    "objects; colored diamonds with S# and class text="
+                    "object class and global position; cyan H# circles="
+                    "independently selectable global candidates; blue "
+                    "arrow+dot=current robot pose and heading"
+                )
+                % (
+                    semantic_number,
+                    format_stamp(observation_header.stamp),
+                ),
+                "jpeg": self._encode_vlm_image(
+                    semantic_vlm,
+                    target_width,
+                ),
+            }
+        )
+        geometry_ids = sorted(
+            int(item["id"])
+            for item in geometric_candidates
+            if item.get("id") is not None
+        )
+        hsgm_ids = sorted(
+            int(item["id"])
+            for item in semantic_candidates
+            if item.get("id") is not None
+        )
+        prompt_block = (
+            "本轮三路核心环境观测：\n"
+            "1) IMAGE %d GEOMETRIC GLOBAL BEV 是几何全局地图："
+            "固定世界坐标、跨帧维护，只回答“哪里是可通行/障碍/未知、"
+            "全局是否连通、机器人实际走过哪里”。它不含物体类别；"
+            "浅灰可通行、黑障碍、白斜纹未知，蓝色箭头是机器人当前位置"
+            "和朝向。青色 P# 是当前近距融合候选投影到全局几何后的位置，"
+            "与全景中的 P# 共用编号。当前 P 编号=%s。\n"
+            "2) IMAGE %d SEMANTIC-GEOMETRIC GLOBAL BEV 是几何-语义"
+            "全局地图：与图%d使用同一世界坐标系和几何底图，并在其上"
+            "保存 S# 物体类别与全局位置；青色 H# 是独立的全局候选，"
+            "当前 H 编号=%s。它用于把指令中的门、椅子、设备等语义目标"
+            "与全局位置联系起来，不能把 S# 标签当成道路点。\n"
+            "3) IMAGE %d PANORAMA 是当前时刻360度全景：中心是正前方，"
+            "25%%是左侧，75%%是右侧，左右边缘在后方相接。它表达当前"
+            "真实外观和近处/侧后方盲区；P# 是当前融合候选映射到这张"
+            "全景上的位置。全景与全局图冲突时，当前全景中明确可见且"
+            "可由安全几何验证的遮挡应作为否决证据；历史全局图负责"
+            "提供更宽范围的连通性与物体位置，不应被短时漏检直接擦除。\n"
+            "三张图必须联合使用：先用全景确认当前真实方向和可见物体，"
+            "再用几何全局图确认道路连通、障碍和可走空间，最后用"
+            "几何-语义全局图核对目标类别、历史位置和全局路线。"
+            "P# 与 H# 是两套独立编号：选 P# 返回 "
+            'route_source="panorama"，选 H# 返回 '
+            'route_source="hsgm"。若三图证据不足、目标在当前盲区或'
+            "当前无安全候选，可以由你主动返回 rotate，让机械狗原地旋转"
+            "后重新观测；自主导航会直接执行你选择的旋转动作。\n"
+            % (
+                geometry_number,
+                (
+                    ", ".join("P%d" % value for value in geometry_ids)
+                    or "无"
+                ),
+                semantic_number,
+                geometry_number,
+                (
+                    ", ".join("H%d" % value for value in hsgm_ids)
+                    or "无"
+                ),
+                semantic_number + 1,
+            )
+        )
+        return {
+            "geometry_number": geometry_number,
+            "semantic_number": semantic_number,
+            "panorama_number": semantic_number + 1,
+            "header": observation_header,
+            "semantic_image": semantic_image,
+            "geometric_image": geometry_image,
+            "semantic_meta": semantic_meta,
+            "geometric_meta": geometric_meta,
+            "semantic_candidates": semantic_candidates,
+            "geometric_candidates": geometric_candidates,
+            "prompt_block": prompt_block,
+        }
 
     def snapshot_vlm_panorama(self, reference_stamp):
         with self.lock:
@@ -4777,8 +5154,18 @@ class VlmPixelShadow(Node):
         markers.markers.append(observe_text)
         publisher.publish(markers)
 
-    def object_search_worker(self, object_name):
+    def object_search_worker(self, object_name, generation=None):
         """Check one fresh panorama and lock a safe observation for approval."""
+        if generation is None:
+            with self.lock:
+                generation = getattr(self, "task_generation", 0)
+        def cancelled():
+            with self.lock:
+                return (
+                    hasattr(self, "task_generation")
+                    and generation != self.task_generation
+                )
+
         started = time.monotonic()
         query_diagnostics = {}
         try:
@@ -4874,6 +5261,8 @@ class VlmPixelShadow(Node):
                 diagnostics=query_diagnostics,
                 max_tokens=512,
             )
+            if cancelled():
+                return
             elapsed_ms = (
                 time.monotonic() - started
             ) * 1000.0
@@ -5340,7 +5729,11 @@ class VlmPixelShadow(Node):
             self.get_logger().warning(result["error"])
         finally:
             with self.lock:
-                self.busy = False
+                if (
+                    not hasattr(self, "task_generation")
+                    or generation == self.task_generation
+                ):
+                    self.busy = False
 
     def start_object_search(self, object_name):
         """Validate an RViz object search and start it off the ROS thread."""
@@ -5357,7 +5750,7 @@ class VlmPixelShadow(Node):
 
         with self.lock:
             if not error and self.auto_active:
-                error = "请先停止指令导航，再查找物体"
+                error = "请先停止自主导航，再查找物体"
             elif not error and self.busy:
                 error = "当前 VLM 查询尚未结束，请稍后再试"
             elif (
@@ -5371,6 +5764,7 @@ class VlmPixelShadow(Node):
             ):
                 error = "请先处理当前的旋转或后退请求"
             if not error:
+                generation = getattr(self, "task_generation", 0)
                 self.busy = True
                 self.selection_requested = False
 
@@ -5427,7 +5821,11 @@ class VlmPixelShadow(Node):
             )
             threading.Thread(
                 target=self.object_search_worker,
-                args=(object_name,),
+                args=(
+                    (object_name, generation)
+                    if hasattr(self, "task_generation")
+                    else (object_name,)
+                ),
                 name="vlm-object-search",
                 daemon=True,
             ).start()
@@ -8002,6 +8400,33 @@ class VlmPixelShadow(Node):
                 "session_only": True,
                 "source": "approved_navigation_goals",
             }
+            geometry_candidates = []
+            for item in geometry_meta.get("candidates") or []:
+                candidate = dict(item)
+                try:
+                    pixel = world_to_hsgm_pixel(
+                        float(candidate["world_x"]),
+                        float(candidate["world_y"]),
+                        geometry_meta,
+                    )
+                except (KeyError, TypeError, ValueError):
+                    pixel = None
+                if pixel is not None:
+                    candidate["canvas_u"] = int(round(pixel[0]))
+                    candidate["canvas_v"] = int(round(pixel[1]))
+                geometry_candidates.append(candidate)
+            geometry_meta["candidates"] = geometry_candidates
+            with self.lock:
+                self.latest_geometric_global_bev_image = (
+                    geometry_image.copy()
+                )
+                self.latest_geometric_global_bev_header = image_header
+                self.latest_geometric_global_bev_meta = dict(
+                    geometry_meta
+                )
+                self.latest_geometric_global_bev_candidates = [
+                    dict(item) for item in geometry_candidates
+                ]
             self.hsgm_geometry_image_pub.publish(
                 bgr_to_image_message(
                     geometry_image,
@@ -8877,12 +9302,12 @@ class VlmPixelShadow(Node):
                 self.auto_action = "none"
                 self.auto_cycle = 0
                 self.auto_message = (
-                    "指令导航已启动：子任务 1/%d，等待机械狗停稳"
+                    "自主导航已启动：子任务 1/%d，等待机械狗停稳"
                     % len(subtasks)
                     if subtasks
                     else (
                         "无需拆分子任务，"
-                        "将直接按完整指令导航，等待机械狗停稳"
+                        "将直接按完整指令自主导航，等待机械狗停稳"
                         if instruction
                         else "自动执行已启动，等待机械狗停稳"
                     )
@@ -8924,6 +9349,91 @@ class VlmPixelShadow(Node):
             self.publish_auto_status(force=True)
         self.get_logger().info(
             "Auto stop requested at %.2f s" % now
+        )
+
+    def task_cancel_callback(self, message):
+        if message and message.data:
+            self.cancel_all_tasks()
+
+    def cancel_all_tasks(self, reason="用户结束当前任务"):
+        """Invalidate every current VLM task and issue an immediate stop."""
+        with self.lock:
+            self.task_generation = int(
+                getattr(self, "task_generation", 0)
+            ) + 1
+            self.busy = False
+            self.selection_requested = False
+            self.locked_result = None
+            self.pending_rotation = None
+            self.pending_backup = None
+            self.goal_published = False
+            self.rotation_active = False
+            self.rotation_target_yaw = None
+            self.backup_active = False
+            self.rotation_resume_at = 0.0
+            self.auto_active = False
+            self.auto_phase = "idle"
+            self.auto_stop_requested = False
+            self.auto_action_started_at = 0.0
+            self.auto_action = "none"
+            self.auto_message = "当前任务已结束"
+            self.navigation_instruction = ""
+            self.mission_completed = False
+            self.mission_start_pose = None
+            self.instruction_tasks = []
+            self.instruction_tasks_instruction = ""
+            self.instruction_decomposition_required = None
+            self.instruction_decomposition_reason = ""
+            self.instruction_decomposition_instruction = ""
+            self.decomposition_busy = False
+            self.subtask_index = -1
+            self.subtask_start_pose = None
+            self.subtask_verification_busy = False
+            self.last_subtask_result = ""
+            self.last_subtask_front_clearance = None
+            self.auto_last_publish = 0.0
+            generation = self.task_generation
+
+        # Existing recovery actions publish directly to /cmd_vel.  Clear both
+        # execution paths, release the closed-loop controller pause, and send
+        # repeated zero commands through the normal safety bridge.
+        self.clear_selection_state()
+        self.clear_detected_target()
+        self.clear_object_search_map_display()
+        for _ in range(3):
+            self.publish_rotation_command(0.0)
+            self.publish_backup_command(0.0)
+        self.publish_execution_pause(False)
+
+        self.publish_auto_status(force=True)
+        self.publish_instruction_tasks(
+            {
+                "ok": True,
+                "cancelled": True,
+                "busy": False,
+                "instruction": "",
+                "subtasks": [],
+            }
+        )
+        self.status_pub.publish(
+            String(
+                data=json.dumps(
+                    {
+                        "ok": True,
+                        "walkable": False,
+                        "goal_publishing": False,
+                        "approval_required": False,
+                        "task_cancelled": True,
+                        "message": reason,
+                        "task_generation": generation,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        )
+        self.get_logger().info(
+            "All VLM tasks cancelled: %s (generation %d)"
+            % (reason, generation)
         )
 
     def start_auto_selection(self):
@@ -9162,6 +9672,7 @@ class VlmPixelShadow(Node):
             )
             index = self.subtask_index
             count = len(self.instruction_tasks)
+            generation = self.task_generation
             self.subtask_verification_busy = True
             self.busy = True
             self.auto_phase = "verifying_subtask"
@@ -9176,12 +9687,12 @@ class VlmPixelShadow(Node):
         )
         threading.Thread(
             target=self.subtask_verification_worker,
-            args=(index, subtask),
+            args=(index, subtask, generation),
             name="vlm-subtask-verification",
             daemon=True,
         ).start()
 
-    def subtask_verification_worker(self, index, subtask):
+    def subtask_verification_worker(self, index, subtask, generation):
         verification = None
         error = None
         try:
@@ -9202,6 +9713,8 @@ class VlmPixelShadow(Node):
 
         action = "continue"
         with self.lock:
+            if generation != self.task_generation:
+                return
             front_clearance = verification.get("front_clearance")
             self.last_subtask_front_clearance = (
                 float(front_clearance["distance_m"])
@@ -9294,22 +9807,24 @@ class VlmPixelShadow(Node):
             instruction = self.navigation_instruction
             subtask_start_pose = self.subtask_start_pose
             latest_odom = self.latest_odom
-        bev_image = bev_snapshot["image"]
-        bev_header = bev_snapshot["header"]
         semantic_objects = bev_snapshot["semantic_objects"]
-        using_hsgm = bev_snapshot["using_hsgm"]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
-        if bev_image is None or bev_header is None:
-            raise RuntimeError("BEV image is unavailable")
 
         distance = 0.0
         yaw_deg = 0.0
-        if subtask_start_pose is not None and latest_odom is not None:
+        robot_pose = None
+        if latest_odom is not None:
             position = latest_odom.pose.pose.position
             current_yaw = yaw_from_quaternion(
                 latest_odom.pose.pose.orientation
             )
+            robot_pose = (
+                float(position.x),
+                float(position.y),
+                float(current_yaw),
+            )
+        if subtask_start_pose is not None and latest_odom is not None:
             distance = math.hypot(
                 float(position.x) - subtask_start_pose[0],
                 float(position.y) - subtask_start_pose[1],
@@ -9355,52 +9870,6 @@ class VlmPixelShadow(Node):
             header.stamp,
             0.0,
         )
-        annotated_bev = (
-            bev_image
-            if using_hsgm
-            else draw_semantic_objects_on_bev(
-                bev_image,
-                semantic_objects,
-            )
-        )
-        if using_hsgm:
-            bev_label = (
-                "IMAGE 2 SEMANTIC-GEOMETRIC GLOBAL BEV "
-                "timestamp=%s age=%.2fs; "
-                "world-aligned top-down map; light gray=walkable; "
-                "black=obstacle; white hatch=unknown; colored "
-                "diamond labels S#=semantic object class and position; "
-                "cyan numbered circles=candidate waypoints; blue "
-                "arrow=robot position and heading"
-            )
-            bev_rule = (
-                "判定分工：涉及路口、拐角、走廊尽头、分叉时，必须依据 "
-                "Semantic-Geometric Global BEV 的浅灰色可通行区域、"
-                "黑色障碍和地图连通"
-                "结构判断；涉及饮水机、门、桌椅、人员等具体物体时，"
-                "结合 CURRENT_FRONT 和 BEV 中的彩色 S 编号语义实例；"
-                "S 编号的位置表示物体全局位置，蓝色箭头表示机器人位置"
-                "和朝向。白色斜纹是未知区域，不能当作可通行道路。"
-            )
-            semantic_block = self.hsgm_semantic_prompt_block(
-                semantic_objects
-            )
-        else:
-            bev_label = (
-                "IMAGE 2 BEV timestamp=%s age=%.2fs "
-                "robot-centered top-down; teal=walkable road; "
-                "yellow=road boundary; dark red=obstacle; "
-                "magenta=robot position and heading; colored "
-                "numbered labels=high-confidence semantic instances"
-            )
-            bev_rule = (
-                "判定分工：涉及路口、拐角、走廊尽头、分叉或道路转向时，"
-                "必须主要依据 BEV 的青绿色道路结构和黄色边界几何形状判断；"
-                "涉及饮水机、门、桌椅、人员等具体物体时，主要依据 "
-                "CURRENT_FRONT；BEV 中彩色编号语义实例可作为类别和相对"
-                "位置的辅助证据，但只有物体已接近到合适位置才能判定完成。"
-            )
-            semantic_block = self.semantic_prompt_block(semantic_objects)
         query_images = [
             {
                 "label": (
@@ -9411,40 +9880,45 @@ class VlmPixelShadow(Node):
                 "jpeg": self._encode_vlm_image(
                     front, self.args.vlm_image_width
                 ),
-            },
-            {
-                "label": (
-                    bev_label
-                )
-                % (
-                    format_stamp(bev_header.stamp),
-                    max(
-                        0.0,
-                        (
-                            stamp_ns(header.stamp)
-                            - stamp_ns(bev_header.stamp)
-                        )
-                        / 1e9,
-                    ),
-                ),
-                "jpeg": self._encode_vlm_image(
-                    annotated_bev,
-                    self.args.hsgm_vlm_image_width
-                    if using_hsgm
-                    else self.args.bev_image_width,
-                ),
-            },
+            }
         ]
+        global_observations = (
+            self.append_autonomous_global_bev_observations(
+                query_images,
+                bev_snapshot,
+                header.stamp,
+                hsgm_candidates=bev_snapshot.get("candidates") or [],
+                panorama_candidates=[],
+                robot_pose=robot_pose,
+            )
+        )
         panorama_rule, _ = self.append_vlm_panorama(
             query_images,
             header.stamp,
         )
-        bev_rule += panorama_rule
+        panorama_rule = (
+            "当前实时全景是 IMAGE %d，用于核验当前实际可见目标、"
+            "方向与近景遮挡；几何图和语义图用于判断全局道路、位置"
+            "与历史语义，三者必须相互支持后才能判定完成。\n"
+            % global_observations["panorama_number"]
+        )
+        bev_rule = (
+            "判定分工：路口、拐角、走廊尽头、分叉和可停靠空间必须"
+            "依据几何全局 BEV；饮水机、门、桌椅、人员等类别及全局"
+            "位置必须对照几何-语义全局 BEV 的 S# 标签；当前外观、"
+            "朝向和最近距离必须由实时全景与前置近景确认。全局图显示"
+            "历史语义和结构，但若与当前全景中明确可见的遮挡冲突，"
+            "不得忽略当前实际障碍。"
+            + panorama_rule
+        )
+        semantic_block = self.hsgm_semantic_prompt_block(
+            semantic_objects
+        )
         count = len(self.instruction_tasks)
         prompt = (
             "下面按顺序附上图像：CURRENT_FRONT 是机械狗当前前置相机画面，"
-            "BEV 是机械狗周围道路结构俯视图；若还附有 PANORAMA，"
-            "则是机器人周围的 360 度全景上下文。\n"
+            "随后依次是几何全局 BEV、几何-语义全局 BEV 和实时 360 度"
+            "全景。\n%s\n"
             "用户完整导航指令：%s\n"
             "当前子任务 %d/%d：%s\n"
             "本子任务完成条件：%s\n"
@@ -9472,7 +9946,7 @@ class VlmPixelShadow(Node):
             '"confidence":0.8,'
             '"reason":"20字内中文原因"}'
             % (
-                bev_rule,
+                global_observations["prompt_block"],
                 instruction[:240],
                 index + 1,
                 count,
@@ -9487,6 +9961,7 @@ class VlmPixelShadow(Node):
                 "true" if front_too_close else "false",
                 self.args.front_min_safe_distance,
                 self.args.front_wall_stop_distance,
+                bev_rule,
             )
         ) + semantic_block
         decision = query_json(
@@ -9603,9 +10078,10 @@ class VlmPixelShadow(Node):
             if self.decomposition_busy or self.busy:
                 error = "VLM 正在处理其他请求"
             elif self.auto_active:
-                error = "请先停止指令导航再分解任务"
+                error = "请先停止自主导航再分析指令"
             else:
                 error = None
+                generation = self.task_generation
                 self.decomposition_busy = True
                 self.busy = True
                 self.instruction_tasks = []
@@ -9640,7 +10116,7 @@ class VlmPixelShadow(Node):
         )
         threading.Thread(
             target=self.instruction_decomposition_worker,
-            args=(instruction, then_start_navigation),
+            args=(instruction, then_start_navigation, generation),
             name="vlm-instruction-decomposition",
             daemon=True,
         ).start()
@@ -9649,9 +10125,13 @@ class VlmPixelShadow(Node):
         self,
         instruction,
         then_start_navigation,
+        generation,
     ):
         try:
             decomposition = self.decompose_instruction(instruction)
+            with self.lock:
+                if generation != self.task_generation:
+                    return
             decomposed = bool(decomposition.get("decompose"))
             tasks = (
                 list(decomposition.get("subtasks") or [])
@@ -9693,6 +10173,10 @@ class VlmPixelShadow(Node):
                     subtasks=tasks,
                 )
         except Exception as exc:
+            with self.lock:
+                cancelled = generation != self.task_generation
+            if cancelled:
+                return
             self.publish_instruction_tasks(
                 {
                     "ok": False,
@@ -9707,8 +10191,9 @@ class VlmPixelShadow(Node):
             )
         finally:
             with self.lock:
-                self.decomposition_busy = False
-                self.busy = False
+                if generation == self.task_generation:
+                    self.decomposition_busy = False
+                    self.busy = False
 
     def decompose_instruction(self, instruction):
         bev_snapshot = self.snapshot_vlm_bev()
@@ -9719,14 +10204,18 @@ class VlmPixelShadow(Node):
                 else self.latest_image.copy()
             )
             header = self.latest_image_header
-        bev_image = bev_snapshot["image"]
-        bev_header = bev_snapshot["header"]
+            odom = self.latest_odom
         semantic_objects = bev_snapshot["semantic_objects"]
-        using_hsgm = bev_snapshot["using_hsgm"]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
-        if bev_image is None or bev_header is None:
-            raise RuntimeError("BEV image is unavailable")
+        robot_pose = None
+        if odom is not None:
+            position = odom.pose.pose.position
+            robot_pose = (
+                float(position.x),
+                float(position.y),
+                yaw_from_quaternion(odom.pose.pose.orientation),
+            )
 
         front = annotate_temporal_image(
             cv2.resize(
@@ -9752,48 +10241,6 @@ class VlmPixelShadow(Node):
             header.stamp,
             0.0,
         )
-        annotated_bev = (
-            bev_image
-            if using_hsgm
-            else draw_semantic_objects_on_bev(
-                bev_image,
-                semantic_objects,
-            )
-        )
-        if using_hsgm:
-            bev_label = (
-                "IMAGE 2 SEMANTIC-GEOMETRIC GLOBAL BEV "
-                "timestamp=%s age=%.2fs; "
-                "world-aligned top-down; light gray=walkable; "
-                "black=obstacle; white hatch=unknown; colored S# "
-                "diamonds=semantic objects; cyan numbered circles="
-                "candidate waypoints; blue arrow=robot pose"
-            )
-            bev_scene_text = (
-                "BEV 是 Semantic-Geometric Global BEV：浅灰为"
-                "可通行区域，黑色为障碍，"
-                "白色斜纹为未知区域，彩色 S 编号菱形表示物体类别和位置，"
-                "蓝色箭头表示机器人位置和朝向。"
-            )
-            semantic_block = self.hsgm_semantic_prompt_block(
-                semantic_objects
-            )
-        else:
-            bev_label = (
-                "IMAGE 2 BEV timestamp=%s age=%.2fs "
-                "robot-centered top-down; teal=walkable road; "
-                "yellow=road boundary; dark red=obstacle; "
-                "magenta=robot position and heading; colored "
-                "numbered labels=high-confidence semantic instances"
-            )
-            bev_scene_text = (
-                "BEV 是机械狗周围道路结构俯视图；BEV 中青绿色是可通行"
-                "道路，亮黄色是道路边界，暗红色是障碍物，洋红色圆点和"
-                "箭头表示机械狗当前位置和朝向。"
-            )
-            semantic_block = self.semantic_prompt_block(
-                semantic_objects
-            )
         query_images = [
             {
                 "label": (
@@ -9804,38 +10251,46 @@ class VlmPixelShadow(Node):
                 "jpeg": self._encode_vlm_image(
                     front, self.args.vlm_image_width
                 ),
-            },
-            {
-                "label": (
-                    bev_label
-                )
-                % (
-                    format_stamp(bev_header.stamp),
-                    max(
-                        0.0,
-                        (
-                            stamp_ns(header.stamp)
-                            - stamp_ns(bev_header.stamp)
-                        )
-                        / 1e9,
-                    ),
-                ),
-                "jpeg": self._encode_vlm_image(
-                    annotated_bev,
-                    self.args.hsgm_vlm_image_width
-                    if using_hsgm
-                    else self.args.bev_image_width,
-                ),
-            },
+            }
         ]
+        global_observations = (
+            self.append_autonomous_global_bev_observations(
+                query_images,
+                bev_snapshot,
+                header.stamp,
+                hsgm_candidates=[],
+                panorama_candidates=[],
+                robot_pose=robot_pose,
+            )
+        )
         panorama_rule, _ = self.append_vlm_panorama(
             query_images,
             header.stamp,
         )
-        bev_scene_text += panorama_rule
+        panorama_rule = (
+            "\n当前实时全景是 IMAGE %d，与 IMAGE %d 是同一世界时刻下"
+            "的真实 360 度视觉观测；它用于核对目标外观、当前朝向和"
+            "近距离遮挡。\n"
+            % (
+                global_observations["panorama_number"],
+                global_observations["geometry_number"],
+            )
+        )
+        map_roles = (
+            "自主导航输入定义：全景相机是当前时刻的 360 度真实视觉；"
+            "几何全局 BEV 是跨帧维护的世界坐标可通行、障碍、未知与"
+            "历史轨迹；几何-语义全局 BEV 在相同几何上叠加跨帧物体"
+            "类别和位置。几何图用于判断道路和全局连通，语义图用于"
+            "对应门、设备、椅子等目标，全景图用于确认当前可见事实。"
+            "三者不是重复画面，规划时必须相互核验。"
+        )
+        semantic_block = self.hsgm_semantic_prompt_block(
+            semantic_objects
+        )
         prompt = (
             "下面按顺序附上图像：CURRENT_FRONT 是机械狗当前前置相机画面，"
-            "%s\n"
+            "随后依次提供几何全局 BEV、几何-语义全局 BEV 和当前全景。\n"
+            "%s\n%s\n%s\n"
             "用户的长指令是：%s\n"
             "请先判断这条指令是否真的需要分解成多个阶段；本阶段不要"
             "选择运动目标，也不要执行导航。\n"
@@ -9855,7 +10310,12 @@ class VlmPixelShadow(Node):
             '{"decompose":true,"reason":"包含多个可验证阶段",'
             '"subtasks":[{"id":1,"task":"子任务描述",'
             '"success":"完成条件"}]}'
-            % (bev_scene_text, instruction[:240])
+            % (
+                map_roles,
+                global_observations["prompt_block"],
+                panorama_rule,
+                instruction[:240],
+            )
         ) + semantic_block
         started = time.monotonic()
         decision = query_json(
@@ -9906,6 +10366,19 @@ class VlmPixelShadow(Node):
                     and self.latest_hsgm_image is None
                 )
                 or (
+                    selection_mode == "agent"
+                    and (
+                        self.latest_hsgm_image is None
+                        or self.latest_global_bev_image is None
+                        or self.latest_global_bev_meta is None
+                        or (
+                            self.latest_panorama_compressed is None
+                            and self.latest_panorama_image is None
+                        )
+                        or self.latest_odom is None
+                    )
+                )
+                or (
                     selection_mode == "panorama"
                     and self.latest_bev_image is None
                     and self.latest_global_bev_image is None
@@ -9928,19 +10401,35 @@ class VlmPixelShadow(Node):
             image = self.latest_image.copy()
             header = self.latest_image_header
             camera_info = self.latest_camera_info
+            generation = self.task_generation
             self.busy = True
             self.last_query_at = now
             self.selection_requested = False
         threading.Thread(
             target=self.query_worker,
-            args=(image, header, camera_info),
+            args=(image, header, camera_info, generation),
             name="vlm-pixel-query",
             daemon=True,
         ).start()
 
-    def query_worker(self, image, header, camera_info):
+    def query_worker(
+        self,
+        image,
+        header,
+        camera_info,
+        generation,
+    ):
         try:
-            result = self.query(image, header, camera_info)
+            result = self.query(
+                image,
+                header,
+                camera_info,
+                task_generation=generation,
+            )
+            with self.lock:
+                cancelled = generation != self.task_generation
+            if cancelled:
+                return
             with self.lock:
                 guided_mission = bool(self.navigation_instruction)
                 auto_selecting = (
@@ -9950,13 +10439,13 @@ class VlmPixelShadow(Node):
             if guided_mission and result.get("mission_complete"):
                 if auto_selecting:
                     self.finish_auto(
-                        "自然语言指令导航完成",
+                        "自主导航任务完成",
                         completed=True,
                     )
                 else:
                     with self.lock:
                         self.mission_completed = True
-                        self.auto_message = "自然语言指令导航完成"
+                        self.auto_message = "自主导航任务完成"
                     self.publish_auto_status(force=True)
                 self.get_logger().info(
                     "Natural-language navigation instruction completed: %s"
@@ -10081,6 +10570,10 @@ class VlmPixelShadow(Node):
                 result, image, header, republish=auto_approved
             )
         except Exception as exc:
+            with self.lock:
+                cancelled = generation != self.task_generation
+            if cancelled:
+                return
             result = {
                 "ok": False,
                 "error": str(exc),
@@ -10103,7 +10596,8 @@ class VlmPixelShadow(Node):
                 )
         finally:
             with self.lock:
-                self.busy = False
+                if generation == self.task_generation:
+                    self.busy = False
 
     def publish_goal(self, result):
         target = result["target_xyz"]
@@ -10200,7 +10694,7 @@ class VlmPixelShadow(Node):
                             {
                                 "ok": False,
                                 "error": (
-                                    "选点方式只能是 front、bev、panorama、"
+                                    "导航模式只能是 front、bev、panorama、"
                                     "fused 或 agent"
                                 ),
                                 "approval_required": False,
@@ -10218,7 +10712,7 @@ class VlmPixelShadow(Node):
                         data=json.dumps(
                             {
                                 "ok": False,
-                                "error": "请先停止指令导航再切换选点方式",
+                                "error": "请先停止自主导航再切换导航模式",
                                 "approval_required": False,
                             },
                             ensure_ascii=False,
@@ -10272,6 +10766,11 @@ class VlmPixelShadow(Node):
                 return
             self.clear_detected_target()
             with self.lock:
+                # A natural-language instruction always enters the
+                # autonomous loop and uses all three core observations.
+                # This also makes the behavior independent of whichever
+                # manual selection mode was active beforehand.
+                self.selection_mode = "agent"
                 decomposition_known = (
                     self.instruction_decomposition_instruction
                     == instruction
@@ -10299,6 +10798,9 @@ class VlmPixelShadow(Node):
             return
         if command == "mission_stop":
             self.request_auto_stop()
+            return
+        if command == "task_stop":
+            self.cancel_all_tasks()
             return
         if command == "auto_start":
             self.start_auto_mode(instruction="")
@@ -10474,7 +10976,30 @@ class VlmPixelShadow(Node):
             String(data=json.dumps(approved_result, ensure_ascii=False))
         )
 
-    def query(self, image, header, camera_info):
+    def query(
+        self,
+        image,
+        header,
+        camera_info,
+        task_generation=None,
+    ):
+        def cancelled():
+            if task_generation is None:
+                return False
+            with self.lock:
+                return task_generation != self.task_generation
+
+        def cancelled_result():
+            return {
+                "ok": True,
+                "walkable": False,
+                "action": "none",
+                "goal_publishing": False,
+                "approval_required": False,
+                "task_cancelled": True,
+                "reason": "当前任务已结束",
+            }
+
         current_ns = stamp_ns(header.stamp)
         query_images = []
         frame_lines = []
@@ -10573,6 +11098,7 @@ class VlmPixelShadow(Node):
             )
         fused_selection = None
         agent_panorama_selection = None
+        agent_global_observations = None
         if selection_mode == "fused":
             # Start each selection with a clean canvas.  The new target is
             # highlighted only after the VLM returns a valid candidate.
@@ -10649,6 +11175,35 @@ class VlmPixelShadow(Node):
                     dict(item)
                     for item in panorama_agent_candidates
                 ]
+            if (
+                not isinstance(agent_panorama_selection, dict)
+                or agent_panorama_selection.get(
+                    "panorama_snapshot"
+                )
+                is None
+            ):
+                raise RuntimeError(
+                    "autonomous navigation requires a fresh 360-degree "
+                    "panorama observation"
+                )
+            agent_global_observations = (
+                self.append_autonomous_global_bev_observations(
+                    query_images,
+                    bev_snapshot,
+                    header.stamp,
+                    hsgm_candidates=hsgm_candidates,
+                    panorama_candidates=panorama_agent_candidates,
+                    robot_pose=robot_pose,
+                )
+            )
+            frame_lines.extend(
+                [
+                    "GEOMETRIC GLOBAL BEV image %d"
+                    % agent_global_observations["geometry_number"],
+                    "SEMANTIC-GEOMETRIC GLOBAL BEV image %d"
+                    % agent_global_observations["semantic_number"],
+                ]
+            )
             with self.lock:
                 self.last_candidate_history_filter = dict(
                     history_filter_summary
@@ -10786,6 +11341,28 @@ class VlmPixelShadow(Node):
             frame_lines.append(
                 "FUSED LOCAL BEV: %s (%.2fs before current)"
                 % (format_stamp(bev_header.stamp), bev_age)
+            )
+        elif selection_mode == "agent":
+            bev_candidates = [
+                dict(item)
+                for item in agent_global_observations[
+                    "semantic_candidates"
+                ]
+            ]
+            bev_image = agent_global_observations["semantic_image"]
+            bev_header = agent_global_observations["header"]
+            bev_meta = agent_global_observations["semantic_meta"]
+            self.get_logger().info(
+                "Autonomous observations: P candidates=%d, "
+                "H candidates=%d"
+                % (
+                    len(
+                        agent_global_observations[
+                            "geometric_candidates"
+                        ]
+                    ),
+                    len(bev_candidates),
+                )
             )
         elif bev_image is not None and bev_header is not None:
             bev_age = max(
@@ -11015,6 +11592,20 @@ class VlmPixelShadow(Node):
                     ),
                 )
             )
+            if selection_mode == "agent":
+                panorama_rule = (
+                    "\n当前实时全景是 IMAGE %d。它是三路核心观测中的"
+                    "当前视觉证据：用于核对方向、可见目标和近距离障碍；"
+                    "青色 P# 与 IMAGE %d 几何全局地图上的 P# 使用同一套"
+                    "候选编号，并与 IMAGE %d 的 H# 相互独立。\n"
+                    % (
+                        agent_global_observations[
+                            "panorama_number"
+                        ],
+                        agent_global_observations["geometry_number"],
+                        agent_global_observations["semantic_number"],
+                    )
+                )
         if (
             selection_mode in ("panorama", "fused")
             and not panorama_rule
@@ -11025,7 +11616,15 @@ class VlmPixelShadow(Node):
             )
         if panorama_rule:
             frame_lines.append("PANORAMA image")
-        if len(query_images) not in (2, 3):
+        if (
+            selection_mode == "agent"
+            and len(query_images) != 4
+        ):
+            raise RuntimeError(
+                "autonomous navigation requires CURRENT_FRONT plus "
+                "geometric, semantic-geometric and panorama observations"
+            )
+        if selection_mode != "agent" and len(query_images) not in (2, 3):
             raise RuntimeError(
                 "VLM requires CURRENT_FRONT and BEV, with an optional "
                 "PANORAMA image"
@@ -11083,13 +11682,15 @@ class VlmPixelShadow(Node):
             instruction_block = (
                 "用户自然语言导航指令：%s\n"
                 "自指令开始已移动 %.2f 米，净旋转 %+.1f 度。\n"
-                "这条指令没有拆分为固定子任务，由你结合本轮的当前前置"
-                "画面、全景和 HSGM 地图，自行判断下一步该朝哪里走。每轮"
+                "这条指令没有拆分为固定子任务，由你结合本轮实时全景、"
+                "几何全局 BEV、几何-语义全局 BEV 和前置近景画面，"
+                "自行判断下一步该朝哪里走。每轮"
                 "只选择一个朝完整指令目标推进的短程中间点，持续朝正确"
                 "区域、方向或物体前进，不要偏离指令，也不要自行增加用户"
-                "没有要求的目的地。只有当 CURRENT_FRONT、全景或 HSGM 明确"
-                "表明已经到达目标且距离足以安全停靠，或指令要求立即停止"
-                "时，才返回 mission_complete=true、action=stop。仅仅暂时"
+                "没有要求的目的地。只有当全景中的当前外观、几何地图中的"
+                "可通行与停靠空间、几何-语义地图中的目标类别和全局位置"
+                "共同支持已经到达目标且距离足以安全停靠，或指令要求立即"
+                "停止时，才返回 mission_complete=true、action=stop。仅仅暂时"
                 "看不到目标或候选点不算完成，此时应旋转、后退或选择其他"
                 "安全候选继续接近。\n"
                 % (
@@ -11103,6 +11704,12 @@ class VlmPixelShadow(Node):
                 "当前没有用户自然语言导航指令，请选择安全的可通行方向；"
                 "mission_complete 必须返回 false。\n"
             )
+        autonomous_observation_block = (
+            agent_global_observations["prompt_block"]
+            if selection_mode == "agent"
+            and agent_global_observations is not None
+            else ""
+        )
         if selection_mode == "agent":
             hsgm_ids = (
                 [int(item["id"]) for item in bev_candidates]
@@ -11147,38 +11754,41 @@ class VlmPixelShadow(Node):
                     "route_source=panorama。"
                 )
             selection_rule = (
-                "你是机械狗的自主导航 Agent。用户自然语言指令是最高层的"
-                "任务目标；请根据当前前置相机、"
-                "Semantic-Geometric Global BEV 和当前全景"
-                "画面自主决定下一步要走的候选点。系统同时提供两个独立"
-                "候选集合，不存在预设的来源优先级，由你根据任务语义和"
-                "场景自己选择：1) IMAGE 2 SEMANTIC-GEOMETRIC GLOBAL "
-                "BEV 中青色 H# 是全局"
-                "地图上的安全候选，适合需要全局道路拓扑、远端房间、分支"
-                "方向和跨帧语义物体位置的任务；"
-                "该地图中 S# 和类别文字是"
-                "物体语义。2) IMAGE 3 当前帧全景中的青色 P# 是把当前"
-                "全景、局部雷达和局部 BEV 融合候选投影到 360 度全景的"
-                "点，适合根据当前视野、机器人周围真实通道和近景遮挡"
-                "判断方向；若图像标签注明 SEMANTIC-GEOMETRIC "
-                "GLOBAL FALLBACK，则该 "
-                "P# 来自 Semantic-Geometric Global BEV 方向候选补齐，"
-                "并已通过当前局部障碍"
-                "否决；若注明 PANORAMA-GROUND EMERGENCY，则它只是全景"
-                "地面视觉兜底，必须优先确认画面中道路连续无遮挡。"
-                "两套编号互不相通，必须同时返回 route_source "
-                "和 candidate_id：选 Semantic-Geometric 候选时 "
-                "route_source 为 "
-                '"hsgm"；选全景时 route_source 为 "panorama"。'
-                "candidate_id 只能填写 H 或 P 后面的整数，不能填写 H3、"
-                "P3、像素坐标或世界坐标。选择时先判断用户指令和当前"
-                "子任务要求，再比较两套候选：如果指令包含椅子、门、"
-                "设备等目标物体，结合 HSGM 的类别和全局位置与当前"
-                "全景的真实场景，选择能稳定朝目标推进且位于道路中间"
-                "的安全点。不要为了使用某个来源而偏离用户指令，也不要"
-                "因为另一个来源更近就走进与指令相反的方向。只能选择"
-                "实际存在的候选；如果没有合法候选，不要编造，应返回"
-                "旋转、后退或在确实到达目标时停止。%s%s"
+                "你是机械狗的自主导航 Agent。用户自然语言指令是最高层"
+                "任务目标；系统每轮同时提供实时全景、几何全局 BEV、"
+                "几何-语义全局 BEV 和前置近景补充，由你按需要联合使用，"
+                "不存在预设的来源优先级。\n"
+                "自主决策流程：第一步，把用户指令理解为最终目标，并结合"
+                "当前子任务及其完成条件确定本轮要验证什么；第二步，用"
+                "几何-语义全局 BEV 的 S# 类别和全局位置判断目标可能在哪，"
+                "用几何全局 BEV 核对那里及沿线是否可通行、是否存在障碍"
+                "或未知区域，再用当前全景核对真实外观、方向、近景遮挡"
+                "和机器人侧后方情况；第三步，先判断完整目标或当前子任务"
+                "是否已经完成，证据不足时不得判定完成；第四步，未完成时"
+                "从真实存在的候选中选择最能安全推进目标的点。\n"
+                "两张全局图使用同一世界坐标和几何底图：几何图只表达"
+                "可通行、障碍、未知、连通性和历史轨迹，不包含物体类别；"
+                "几何-语义图在相同几何上增加跨帧 S# 物体标签，并提供"
+                "独立的 H# 全局候选。当前全景中的 P# 与几何全局图上的"
+                "P# 是同一批近距融合候选，编号一一对应；H# 是另一套"
+                "独立编号。两个候选集合分别是：H#，适合指令要求利用"
+                "全局道路拓扑、远端房间、分叉方向或跨帧语义位置的路线；"
+                "P#，适合利用当前 360 度真实视野、机器人周围通道和近景"
+                "遮挡的局部路线。若标签注明 SEMANTIC-GEOMETRIC GLOBAL "
+                "FALLBACK，该 H 候选来自全局方向补齐；若注明 "
+                "PANORAMA-GROUND EMERGENCY，该 P 候选只是全景地面兜底，"
+                "必须确认道路连续无遮挡。\n"
+                "必须同时返回 route_source 和 candidate_id：选择 H# 时"
+                "route_source 为 \"hsgm\"；选择 P# 时 route_source 为 "
+                "\"panorama\"。candidate_id 只填写 H 或 P 后面的整数，"
+                "不得填写像素坐标、世界坐标、S# 标签或未编号位置。"
+                "选择前检查：候选是否朝用户目标推进、是否位于可通行道路"
+                "中部、是否避开墙和桌椅腿、是否与最近已走目标重复。"
+                "若当前视野无法支持安全选择，你可以直接返回 rotate，"
+                "自主导航系统将自动原地旋转后重新调用三路观测；需要腾出"
+                "空间时可返回 backup。只有三路观测和当前位置共同明确"
+                "证明目标已经到达且可安全停靠时，才返回 mission_complete。"
+                "%s%s"
                 % (
                     hsgm_availability,
                     panorama_availability,
@@ -11191,8 +11801,10 @@ class VlmPixelShadow(Node):
                 '"confidence":0.8,"reason":"20字内中文原因"}'
             )
             output_note = (
-                "有候选点时只返回实际存在的 route_source 和对应的"
-                "数字 candidate_id；不要返回像素、BEV 坐标或世界坐标。"
+                "有候选点时只返回实际存在的 route_source 和对应的数字 "
+                "candidate_id；不要返回像素、BEV 坐标或世界坐标。"
+                "你的动作不会等待人工批准：选点、rotate 和 backup 都会"
+                "在自主导航中连续执行。"
             )
         elif selection_mode == "fused":
             selection_rule = (
@@ -11337,30 +11949,35 @@ class VlmPixelShadow(Node):
             [cv2.IMWRITE_JPEG_QUALITY, 90],
         )
         if selection_mode == "agent":
-            if using_hsgm:
-                bev_intro = (
-                    "图2 SEMANTIC-GEOMETRIC GLOBAL BEV 是固定世界"
-                    "方向的全局俯视图；"
-                    "青色 H# 是可由 Agent 选择的全局安全候选，浅灰为"
-                    "可通行、黑色为障碍、白色斜纹为未知，彩色菱形和"
-                    "S# 文字是全局语义物体位置与类别。"
+            geometry_number = agent_global_observations[
+                "geometry_number"
+            ]
+            semantic_number = agent_global_observations[
+                "semantic_number"
+            ]
+            panorama_number = agent_global_observations[
+                "panorama_number"
+            ]
+            bev_intro = (
+                "图%d GEOMETRIC GLOBAL BEV 是几何全局地图，"
+                "图%d SEMANTIC-GEOMETRIC GLOBAL BEV 是同一世界几何上"
+                "叠加历史语义的全局地图，图%d PANORAMA 是当前360度"
+                "全景。三者共同描述环境，但时间和信息职责不同。"
+                % (
+                    geometry_number,
+                    semantic_number,
+                    panorama_number,
                 )
-                bev_scene_explanation = (
-                    "Semantic-Geometric 图含义：H# 后的数字才是 "
-                    "candidate_id；"
-                    "route_source=hsgm 时只能选择 IMAGE 2 中实际存在的"
-                    " H 编号。黄色 TARGET 表示当前已选中的全局目标。"
-                )
-            else:
-                bev_intro = (
-                    "图2 是当前局部 BEV 辅助画面；本帧 "
-                    "Semantic-Geometric 全局候选"
-                    "不可用，图中没有可返回的 H 候选。"
-                )
-                bev_scene_explanation = (
-                    "本帧不得返回 route_source=hsgm；如果 IMAGE 3 有"
-                    " P 候选，应从全景候选中选择。"
-                )
+            )
+            bev_scene_explanation = (
+                "\n输入对应关系：全景回答“现在实际看到什么”，几何全局图"
+                "回答“全局哪里能走、哪里确认有障碍、机器人走过哪里”，"
+                "几何-语义图回答“这些可通行区域旁有哪些已知类别物体以及"
+                "它们位于全局何处”。P# 只在几何全局图和全景之间一一对应，"
+                "H# 只属于几何-语义图的独立全局候选。先完成或未完成的"
+                "判断，再决定选哪套候选；证据冲突时优先保护当前可见障碍"
+                "和全局不可通行区域，视角不足时主动旋转。"
+            )
         elif selection_mode == "fused":
             bev_intro = (
                 "图2 FUSED LOCAL BEV 是由同一时刻当前全景 RGB、当前"
@@ -11438,12 +12055,15 @@ class VlmPixelShadow(Node):
             "图1 CURRENT_FRONT 是机械狗前置鱼眼相机当前画面；"
             "%s\n"
             % ("\n".join(frame_lines), bev_intro)
-        ) + panorama_rule + instruction_block + semantic_block + (
+        ) + autonomous_observation_block + panorama_rule + (
+            instruction_block
+        ) + semantic_block + (
             spatial_memory_block
         ) + history_filter_block + selection_rule + panorama_target_rule + (
             "如果存在候选点，action 返回 none，backup_required 返回 false。"
-            "如果没有任何可靠候选点，不要猜测坐标。若主选点图显示道路在"
-            "其他方向延伸，应建议原地旋转：action=rotate，backup_required "
+            "如果没有任何可靠候选点，不要猜测坐标。若三路观测显示道路在"
+            "其他方向延伸或当前视角不足以判断，应直接请求原地旋转："
+            "action=rotate，backup_required "
             "返回 false，direction 只能为 left 或 right，rotate_deg 填写"
             "旋转角度的正数幅值（0到90度），优先一次转向主选点图中与当前"
             "位置连通的道路方向。若正前方被墙、门框、家具等近距离封死，"
@@ -11481,6 +12101,8 @@ class VlmPixelShadow(Node):
         )
         started = time.monotonic()
         query_diagnostics = {}
+        if cancelled():
+            return cancelled_result()
         decision = query_json(
             self.args,
             prompt,
@@ -11488,6 +12110,8 @@ class VlmPixelShadow(Node):
             diagnostics=query_diagnostics,
             max_tokens=512,
         )
+        if cancelled():
+            return cancelled_result()
         detected_target = self.update_detected_target_from_decision(
             decision,
             panorama_snapshot if panorama_rule else None,
@@ -11600,7 +12224,8 @@ class VlmPixelShadow(Node):
                 )
                 if selection_mode == "agent":
                     image_number = (
-                        "IMAGE 2 的 HSGM H# 或 IMAGE 3 的 P#"
+                        "几何-语义全局图的 H#，或几何全局图/全景中"
+                        "对应的 P#"
                     )
                     selection_clause = (
                         "必须返回 route_source=hsgm 或 panorama，"
@@ -11629,6 +12254,8 @@ class VlmPixelShadow(Node):
                 )
                 retry_started = time.monotonic()
                 retry_diagnostics = {}
+                if cancelled():
+                    return cancelled_result()
                 decision = query_json(
                     self.args,
                     correction_prompt,
@@ -11636,6 +12263,8 @@ class VlmPixelShadow(Node):
                     diagnostics=retry_diagnostics,
                     max_tokens=512,
                 )
+                if cancelled():
+                    return cancelled_result()
                 detected_target = (
                     self.update_detected_target_from_decision(
                         decision,

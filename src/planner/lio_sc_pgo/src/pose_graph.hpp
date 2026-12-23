@@ -2,11 +2,11 @@
 #include "registration.hpp"
 #include <cstddef>
 #include <deque>
+#include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/PriorFactor.h>
-#include <gtsam_unstable/nonlinear/IncrementalFixedLagSmoother.h>
 #include <memory>
 #include <optional>
 #include <set>
@@ -73,7 +73,6 @@ public:
   std::vector<std::pair<gtsam::Pose3, gtsam::Pose3>> loopSegments() const;
 
 private:
-  using TimestampMap = gtsam::FixedLagSmoother::KeyTimestampMap;
   struct Keyframe {
     std::size_t index{0};
     gtsam::Pose3 raw_pose;
@@ -86,6 +85,8 @@ private:
   struct LoopRecord {
     std::size_t from{0};
     std::size_t to{0};
+    gtsam::Pose3 relative_pose;
+    Eigen::Matrix<double, 6, 6> covariance{Eigen::Matrix<double, 6, 6>::Identity()};
   };
   struct PendingLoop {
     std::size_t from{0};
@@ -93,12 +94,12 @@ private:
     gtsam::Pose3 relative_pose;
     Eigen::Matrix<double, 6, 6> covariance{Eigen::Matrix<double, 6, 6>::Identity()};
   };
-  std::unique_ptr<gtsam::IncrementalFixedLagSmoother> createSmoother() const;
+  std::unique_ptr<gtsam::ISAM2> createSolver() const;
   static gtsam::SharedNoiseModel poseNoiseModel(double rotation_variance, double translation_variance);
   gtsam::SharedNoiseModel odometryNoiseModel(const gtsam::Pose3 &relative) const;
   gtsam::SharedNoiseModel loopNoiseModel(const Eigen::Matrix<double, 6, 6> &covariance) const;
   std::size_t activeFactorCount() const;
-  void compactSmoother();
+  void rebuildSolver();
   bool keyframeOffset(std::size_t keyframe_index, std::size_t &offset) const;
   void pruneOldestKeyframes(std::size_t requested_count);
   void pruneOldestGlobalKeyframes(std::size_t requested_count);
@@ -107,10 +108,9 @@ private:
                       SubmapView &view) const;
   PoseGraphConfig config_;
   std::unique_ptr<SCManager> scan_context_;
-  std::unique_ptr<gtsam::IncrementalFixedLagSmoother> smoother_;
+  std::unique_ptr<gtsam::ISAM2> solver_;
   gtsam::NonlinearFactorGraph pending_factors_;
   gtsam::Values pending_initial_;
-  TimestampMap pending_timestamps_;
   std::vector<PendingLoop> pending_loops_;
   gtsam::Values current_estimate_;
   std::deque<Keyframe> keyframes_;
@@ -119,6 +119,8 @@ private:
   std::set<std::pair<std::size_t, std::size_t>> accepted_loop_pairs_;
   std::vector<LoopRecord> loop_records_;
   std::size_t next_keyframe_index_{0};
+  std::size_t solver_first_keyframe_{0};
+  bool solver_initialized_{false};
   std::optional<gtsam::Pose3> correction_;
 };
 } // namespace lio_sc_pgo

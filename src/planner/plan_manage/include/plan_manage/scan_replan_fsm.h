@@ -117,6 +117,7 @@ namespace scan_planner
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr go2_execution_frozen_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr recovery_done_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr task_cancel_sub_;
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr recovery_backup_pub_;
@@ -160,6 +161,7 @@ namespace scan_planner
     void tryCompleteLioPoseReset();
     void go2ExecutionFrozenCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
     void recoveryDoneCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
+    void taskCancelCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
 
     bool checkCollision();
 

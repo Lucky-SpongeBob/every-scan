@@ -23,6 +23,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rviz_common/panel.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/string.hpp>
 
@@ -51,6 +52,7 @@ private Q_SLOTS:
   void findObject();
   void startAutoExecution();
   void stopAutoExecution();
+  void cancelAllTasks();
   void refreshStatus();
 
 private:
@@ -90,6 +92,7 @@ private:
   QLabel * motion_label_{nullptr};
   QLabel * auto_label_{nullptr};
   QProgressBar * battery_bar_{nullptr};
+  QPushButton * task_cancel_button_{nullptr};
   QLabel * status_label_{nullptr};
   QPushButton * approve_button_{nullptr};
   QPushButton * reselect_button_{nullptr};
@@ -115,6 +118,7 @@ private:
   QPushButton * auto_stop_button_{nullptr};
   QTimer * status_timer_{nullptr};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr command_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr task_cancel_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr
     bev_click_goal_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr

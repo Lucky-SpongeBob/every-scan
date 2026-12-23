@@ -143,6 +143,7 @@ DOWNLINK = [
     Topic("/clicked_point", "geometry_msgs/msg/PointStamped", PointStamped),
     Topic("/cmd_vel", "geometry_msgs/msg/Twist", Twist),
     Topic("/planning/go2_execution_pause", "std_msgs/msg/Bool", Bool),
+    Topic("/planning/task_cancel", "std_msgs/msg/Bool", Bool),
     Topic(
         "/initialpose",
         "geometry_msgs/msg/PoseWithCovarianceStamped",

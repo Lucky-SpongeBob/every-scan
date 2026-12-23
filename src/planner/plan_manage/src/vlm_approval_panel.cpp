@@ -45,7 +45,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->setContentsMargins(4, 4, 4, 4);
   layout->setSpacing(4);
 
-  auto * title = new QLabel("VLM 自然语言导航", this);
+  auto * title = new QLabel("VLM 自主导航", this);
   QFont title_font = title->font();
   title_font.setBold(true);
   title->setFont(title_font);
@@ -85,21 +85,31 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   status_row->addWidget(battery_bar_);
   layout->addLayout(status_row);
 
+  task_cancel_button_ = new QPushButton("结束当前任务", this);
+  task_cancel_button_->setMinimumHeight(38);
+  task_cancel_button_->setStyleSheet(
+    "QPushButton { background-color: #b42318; color: white; "
+    "border: 2px solid #f97066; border-radius: 5px; "
+    "font-size: 15px; font-weight: bold; padding: 7px; }"
+    "QPushButton:pressed { background-color: #7a1a12; }");
+  task_cancel_button_->setToolTip(
+    "立即结束当前任务：取消 VLM 决策、SCAN 目标和 BEV 航点，并让机械狗停车");
+  layout->addWidget(task_cancel_button_);
+
   auto * instruction_row = new QHBoxLayout();
-  auto * mode_label = new QLabel("选点方式：", this);
+  auto * mode_label = new QLabel("导航模式：", this);
   selection_mode_combo_ = new QComboBox(this);
+  selection_mode_combo_->addItem("自主导航", "agent");
   selection_mode_combo_->addItem("前视相机", "front");
   selection_mode_combo_->addItem(
     "Semantic-Geometric Global BEV", "bev");
   selection_mode_combo_->addItem("全景相机", "panorama");
   selection_mode_combo_->addItem("融合局部 BEV", "fused");
-  selection_mode_combo_->addItem(
-    "自主决策（Semantic-Geometric/全景）", "agent");
-  selection_mode_combo_->setCurrentIndex(4);
+  selection_mode_combo_->setCurrentIndex(0);
   selection_mode_combo_->setMaximumWidth(188);
   instruction_input_ = new QLineEdit(this);
   instruction_input_->setPlaceholderText(
-    "例如：沿走廊向前，到有编号椅子的房间门口停下");
+    "例如：找到白色大门，或沿走廊到编号椅子的房间门口");
   instruction_input_->setMaxLength(200);
   instruction_row->addWidget(mode_label);
   instruction_row->addWidget(selection_mode_combo_);
@@ -111,15 +121,15 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addWidget(instruction_status_label_);
 
   auto * instruction_button_layout = new QHBoxLayout();
-  instruction_start_button_ = new QPushButton("开始指令导航", this);
+  instruction_start_button_ = new QPushButton("开始自主导航", this);
   instruction_start_button_->setStyleSheet(
     "QPushButton { background-color: #1f7a5a; color: white; "
     "font-weight: bold; padding: 5px; }");
-  instruction_decompose_button_ = new QPushButton("分解指令", this);
+  instruction_decompose_button_ = new QPushButton("仅预览分解", this);
   instruction_decompose_button_->setStyleSheet(
     "QPushButton { background-color: #3b6b8a; color: white; "
     "font-weight: bold; padding: 5px; }");
-  instruction_stop_button_ = new QPushButton("停止指令导航", this);
+  instruction_stop_button_ = new QPushButton("停止自主导航", this);
   instruction_stop_button_->setStyleSheet(
     "QPushButton { background-color: #9b2c2c; color: white; "
     "font-weight: bold; padding: 5px; }");
@@ -292,6 +302,8 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::startAutoExecution);
   connect(auto_stop_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::stopAutoExecution);
+  connect(task_cancel_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::cancelAllTasks);
 
   status_timer_ = new QTimer(this);
   status_timer_->setInterval(150);
@@ -305,6 +317,7 @@ void VlmApprovalPanel::onInitialize()
   auto ros_node = getDisplayContext()->getRosNodeAbstraction().lock();
   if (!ros_node) {
     status_label_->setText("错误：RViz ROS 节点不可用。");
+    task_cancel_button_->setEnabled(false);
     approve_button_->setEnabled(false);
     reselect_button_->setEnabled(false);
     backup_button_->setEnabled(false);
@@ -326,6 +339,8 @@ void VlmApprovalPanel::onInitialize()
   auto node = ros_node->get_raw_node();
   command_pub_ = node->create_publisher<std_msgs::msg::String>(
     "/go2/vlm_approval", 10);
+  task_cancel_pub_ = node->create_publisher<std_msgs::msg::Bool>(
+    "/planning/task_cancel", 10);
   bev_click_goal_pub_ = node->create_publisher<
     geometry_msgs::msg::PoseStamped>(
     "/move_base_simple/goal", 10);
@@ -418,6 +433,7 @@ void VlmApprovalPanel::onInitialize()
       batteryCallback(message);
     });
   backup_button_->setEnabled(true);
+  task_cancel_button_->setEnabled(true);
   rotate_left_button_->setEnabled(true);
   rotate_right_button_->setEnabled(true);
   instruction_input_->setEnabled(true);
@@ -1003,18 +1019,18 @@ void VlmApprovalPanel::selectionModeChanged(int index)
   publishCommand(Json::writeString(builder, payload));
   if (mode == "bev") {
     status_label_->setText(
-      "选点方式已切换为 Semantic-Geometric Global BEV。");
+      "导航模式已切换为 Semantic-Geometric Global BEV。");
   } else if (mode == "panorama") {
-    status_label_->setText("选点方式已切换为全景相机。");
+    status_label_->setText("导航模式已切换为全景相机。");
   } else if (mode == "fused") {
     status_label_->setText(
-      "选点方式已切换为融合局部 BEV；VLM 选中的编号会同步投影到全景相机。");
+      "导航模式已切换为融合局部 BEV；VLM 选中的编号会同步投影到全景相机。");
   } else if (mode == "agent") {
     status_label_->setText(
-      "已切换为自主导航 Agent：每轮由 VLM 自行选择 "
-      "Semantic-Geometric Global BEV 候选或全景候选。");
+      "已切换为自主导航：VLM 会自动判断并分解指令，综合几何全局 "
+      "BEV、几何-语义全局 BEV 和实时全景选择候选，也可自主请求旋转。");
   } else {
-    status_label_->setText("选点方式已切换为前视相机。");
+    status_label_->setText("导航模式已切换为前视相机。");
   }
 }
 
@@ -1431,12 +1447,13 @@ void VlmApprovalPanel::startInstructionNavigation()
   instruction_status_label_->setText(
     QString("当前指令：") + instruction);
   status_label_->setText(
-    "已提交指令导航，VLM 将先判断是否需要分解，再结合当前画面逐步规划。");
+    "已提交自主导航，VLM 将自动判断并分解指令，再综合实时全景、"
+    "几何全局 BEV 和几何-语义全局 BEV 逐步规划。");
   instruction_input_->setEnabled(false);
   instruction_start_button_->setEnabled(false);
   instruction_stop_button_->setEnabled(true);
   setTaskStatusLabel(
-    "任务状态：指令导航 · 已提交启动请求",
+    "任务状态：自主导航 · 已提交启动请求",
     "active");
 }
 
@@ -1448,7 +1465,7 @@ void VlmApprovalPanel::stopInstructionNavigation()
   builder["indentation"] = "";
   publishCommand(Json::writeString(builder, payload));
   status_label_->setText(
-    "已请求停止指令导航，当前动作完成后停止。");
+    "已请求停止自主导航，当前动作完成后停止。");
   instruction_stop_button_->setEnabled(false);
 }
 
@@ -1467,6 +1484,70 @@ void VlmApprovalPanel::stopAutoExecution()
   setTaskStatusLabel(
     "任务状态：结束中 · 当前动作完成后停止",
     "stopping");
+}
+
+void VlmApprovalPanel::cancelAllTasks()
+{
+  if (task_cancel_pub_) {
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    task_cancel_pub_->publish(cancel);
+  }
+
+  {
+    std::lock_guard<std::mutex> guard(bev_plan_mutex_);
+    latest_bev_plan_status_.clear();
+    last_rendered_bev_plan_status_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_path_mutex_);
+    latest_bev_path_points_.clear();
+    latest_bev_waypoints_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_click_mutex_);
+    has_pending_bev_click_ = false;
+    bev_planning_active_ = false;
+    bev_path_ready_ = false;
+    bev_plan_points_ = 0;
+    bev_plan_length_m_ = 0.0;
+    bev_plan_waypoints_ = 0;
+  }
+  {
+    std::lock_guard<std::mutex> guard(bev_nav_mutex_);
+    bev_navigation_active_ = false;
+    bev_navigation_completed_ = false;
+    bev_waypoint_active_ = false;
+    bev_nav_waypoints_.clear();
+    bev_nav_waypoint_index_ = 0;
+    bev_waypoint_within_since_ = std::chrono::steady_clock::time_point{};
+    bev_nav_within_goal_since_ = std::chrono::steady_clock::time_point{};
+  }
+  if (bev_plan_control_pub_) {
+    std_msgs::msg::String clear;
+    clear.data = "clear";
+    bev_plan_control_pub_->publish(clear);
+  }
+  clearBevGoalMarker();
+
+  approve_button_->setEnabled(false);
+  instruction_input_->setEnabled(true);
+  selection_mode_combo_->setEnabled(true);
+  instruction_start_button_->setEnabled(true);
+  instruction_stop_button_->setEnabled(false);
+  object_search_button_->setEnabled(true);
+  bev_click_clear_button_->setEnabled(false);
+  auto_start_button_->setEnabled(true);
+  auto_stop_button_->setEnabled(false);
+
+  instruction_display_.clear();
+  instruction_status_label_->setText("当前指令：无（已结束）");
+  subtask_progress_label_->setText("当前子任务：无");
+  object_search_result_label_->setText("当前查找任务已结束。");
+  setTaskStatusLabel("任务状态：已结束", "off");
+  status_label_->setText(
+    "已结束当前任务：VLM 决策、SCAN 目标和 BEV 航点均已取消，"
+    "机械狗正在立即停车。");
 }
 
 void VlmApprovalPanel::refreshAutoStatus()
@@ -1560,7 +1641,7 @@ void VlmApprovalPanel::refreshAutoStatus()
   } else if (message_text.startsWith("自动执行")) {
     message_text = message_text.mid(4);
   }
-  if (message_text.startsWith("指令导航")) {
+  if (message_text.startsWith("自主导航")) {
     message_text = message_text.mid(4);
   }
   message_text = message_text.trimmed();
@@ -1582,12 +1663,12 @@ void VlmApprovalPanel::refreshAutoStatus()
       ? QString("运行中")
       : message_text;
     if (!current_subtask.empty()) {
-      task_text = QString("任务状态：指令导航 · 子任务 %1/%2 · %3")
+      task_text = QString("任务状态：自主导航 · 子任务 %1/%2 · %3")
         .arg(subtask_index + 1)
         .arg(subtask_count)
         .arg(task_message);
     } else if (!instruction.empty()) {
-      task_text = QString("任务状态：指令导航 · ") + task_message;
+      task_text = QString("任务状态：自主导航 · ") + task_message;
     } else {
       task_text = QString("任务状态：自动执行 · ") + task_message;
     }
@@ -2129,6 +2210,8 @@ void VlmApprovalPanel::refreshStatus()
       }
       display << "]";
     }
+  } else if (root.get("task_cancelled", false).asBool()) {
+    display << "当前任务已结束，机械狗已停止；可以输入新任务。";
   } else if (root.get("selection_waiting", false).asBool()) {
     display << "等待点击“VLM 选点 / 重选”按钮。";
   } else if (root.get("reselecting", false).asBool()) {

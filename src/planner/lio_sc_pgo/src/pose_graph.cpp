@@ -2,20 +2,19 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 #include <limits>
 #include <pcl/common/transforms.h>
 #include <stdexcept>
 namespace lio_sc_pgo {
 namespace {
-constexpr std::size_t kFactorSlotCompactionMultiplier = 4;
+constexpr std::size_t kSolverWindowHeadroomDivisor = 4;
 }
 PoseGraph::PoseGraph(PoseGraphConfig config)
     : config_(std::move(config)),
       scan_context_(std::make_unique<SCManager>(config_.scan_context_lidar_height, config_.scan_context_max_radius,
                                                 config_.scan_context_distance_threshold,
                                                 config_.scan_context_exclude_recent)),
-      smoother_(createSmoother()) {}
+      solver_(createSolver()) {}
 gtsam::SharedNoiseModel PoseGraph::poseNoiseModel(double rotation_variance, double translation_variance) {
   // GTSAM Pose3 tangent order is [rotation, translation].
   gtsam::Vector noise = gtsam::Vector::Constant(6, translation_variance);
@@ -42,12 +41,11 @@ gtsam::SharedNoiseModel PoseGraph::loopNoiseModel(const Eigen::Matrix<double, 6,
   return gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Cauchy::Create(config_.loop_cauchy_scale),
                                            gtsam::noiseModel::Gaussian::Covariance(covariance_regularized));
 }
-std::unique_ptr<gtsam::IncrementalFixedLagSmoother> PoseGraph::createSmoother() const {
+std::unique_ptr<gtsam::ISAM2> PoseGraph::createSolver() const {
   gtsam::ISAM2Params parameters;
   parameters.relinearizeThreshold = 0.01;
   parameters.relinearizeSkip = 1;
-  return std::make_unique<gtsam::IncrementalFixedLagSmoother>(static_cast<double>(config_.max_active_keyframes - 1),
-                                                              parameters);
+  return std::make_unique<gtsam::ISAM2>(parameters);
 }
 bool PoseGraph::addKeyframe(const gtsam::Pose3 &raw_pose, const PointCloudPtr &cloud, const gtsam::Pose3 *map_pose) {
   if (!cloud || cloud->empty()) { return false; }
@@ -66,7 +64,6 @@ bool PoseGraph::addKeyframe(const gtsam::Pose3 &raw_pose, const PointCloudPtr &c
                                                             odometryNoiseModel(relative)));
   }
   pending_initial_.insert(index, initial_pose);
-  pending_timestamps_[static_cast<gtsam::Key>(index)] = static_cast<double>(index);
   optimized_poses_.push_back(initial_pose);
   keyframes_.push_back(Keyframe{index, raw_pose});
   global_keyframes_.push_back(GlobalKeyframe{index, initial_pose, cloud});
@@ -84,50 +81,76 @@ void PoseGraph::resetActive() {
   optimized_poses_.clear();
   pending_factors_ = gtsam::NonlinearFactorGraph();
   pending_initial_.clear();
-  pending_timestamps_.clear();
   pending_loops_.clear();
   current_estimate_.clear();
   accepted_loop_pairs_.clear();
   loop_records_.clear();
-  smoother_ = createSmoother();
+  solver_ = createSolver();
+  solver_first_keyframe_ = 0;
+  solver_initialized_ = false;
 }
 bool PoseGraph::hasPendingUpdate() const {
-  return !pending_factors_.empty() || !pending_initial_.empty() || !pending_timestamps_.empty() ||
-         !pending_loops_.empty();
+  return !pending_factors_.empty() || !pending_initial_.empty() || !pending_loops_.empty();
 }
 std::size_t PoseGraph::activeFactorCount() const {
-  if (!smoother_) { return 0; }
-  const auto &factors = smoother_->getFactors();
+  if (!solver_) { return 0; }
+  const auto &factors = solver_->getFactorsUnsafe();
   return static_cast<std::size_t>(std::count_if(factors.begin(), factors.end(),
                                                 [](const auto &factor) { return bool(factor); }));
 }
-void PoseGraph::compactSmoother() {
-  if (!smoother_ || keyframes_.empty()) { return; }
-  gtsam::NonlinearFactorGraph compact_graph;
-  compact_graph.reserve(activeFactorCount());
-  const auto &factors = smoother_->getFactors();
-  std::copy_if(factors.begin(), factors.end(), std::back_inserter(compact_graph),
-               [](const auto &factor) { return bool(factor); });
-  TimestampMap timestamps;
-  for (const auto &keyframe : keyframes_) {
-    timestamps[static_cast<gtsam::Key>(keyframe.index)] = static_cast<double>(keyframe.index);
+void PoseGraph::rebuildSolver() {
+  if (!solver_ || keyframes_.empty()) { return; }
+
+  gtsam::NonlinearFactorGraph graph;
+  gtsam::Values initial;
+  graph.reserve(keyframes_.size() * 2 + loop_records_.size());
+  for (std::size_t index = 0; index < keyframes_.size(); ++index) {
+    const gtsam::Key key = static_cast<gtsam::Key>(keyframes_[index].index);
+    initial.insert(key, current_estimate_.exists(key) ? current_estimate_.at<gtsam::Pose3>(key)
+                                                       : optimized_poses_[index]);
   }
-  auto compacted = createSmoother();
-  compacted->update(compact_graph, smoother_->getLinearizationPoint(), timestamps);
-  smoother_ = std::move(compacted);
+
+  // A fresh graph needs one explicit global anchor. Placing it at the already
+  // optimized oldest pose preserves the map frame when the window advances.
+  const gtsam::Key anchor_key = static_cast<gtsam::Key>(keyframes_.front().index);
+  graph.add(gtsam::PriorFactor<gtsam::Pose3>(anchor_key, initial.at<gtsam::Pose3>(anchor_key),
+                                            poseNoiseModel(config_.prior_variance, config_.prior_variance)));
+  for (std::size_t index = 1; index < keyframes_.size(); ++index) {
+    const gtsam::Key from = static_cast<gtsam::Key>(keyframes_[index - 1].index);
+    const gtsam::Key to = static_cast<gtsam::Key>(keyframes_[index].index);
+    const gtsam::Pose3 relative = keyframes_[index - 1].raw_pose.between(keyframes_[index].raw_pose);
+    graph.add(gtsam::BetweenFactor<gtsam::Pose3>(from, to, relative, odometryNoiseModel(relative)));
+  }
+  for (const auto &loop : loop_records_) {
+    const gtsam::Key from = static_cast<gtsam::Key>(loop.from);
+    const gtsam::Key to = static_cast<gtsam::Key>(loop.to);
+    if (initial.exists(from) && initial.exists(to)) {
+      graph.add(gtsam::BetweenFactor<gtsam::Pose3>(from, to, loop.relative_pose,
+                                                   loopNoiseModel(loop.covariance)));
+    }
+  }
+
+  auto replacement = createSolver();
+  replacement->update(graph, initial);
+  current_estimate_ = replacement->calculateEstimate();
+  solver_ = std::move(replacement);
+  solver_first_keyframe_ = keyframes_.front().index;
+  solver_initialized_ = true;
 }
 gtsam::Pose3 PoseGraph::optimize() {
-  const bool has_odometry_update =
-      !pending_factors_.empty() || !pending_initial_.empty() || !pending_timestamps_.empty();
+  const bool has_odometry_update = !pending_factors_.empty() || !pending_initial_.empty();
   if (pending_initial_.size() > config_.max_active_keyframes) {
-    throw std::runtime_error("pending keyframes exceeded the fixed-lag window");
+    throw std::runtime_error("pending keyframes exceeded the active window");
   }
   if (has_odometry_update) {
-    smoother_->update(pending_factors_, pending_initial_, pending_timestamps_);
+    solver_->update(pending_factors_, pending_initial_);
     pending_factors_.resize(0);
     pending_initial_.clear();
-    pending_timestamps_.clear();
-    current_estimate_ = smoother_->calculateEstimate();
+    current_estimate_ = solver_->calculateEstimate();
+    if (!solver_initialized_) {
+      solver_first_keyframe_ = keyframes_.front().index;
+      solver_initialized_ = true;
+    }
   }
   std::size_t missing_prefix = 0;
   while (missing_prefix < keyframes_.size() &&
@@ -135,10 +158,10 @@ gtsam::Pose3 PoseGraph::optimize() {
     ++missing_prefix;
   }
   if (missing_prefix > 0) { pruneOldestKeyframes(missing_prefix); }
-  if (keyframes_.empty()) { throw std::runtime_error("smoother estimate lost all active keyframes"); }
+  if (keyframes_.empty()) { throw std::runtime_error("solver estimate lost all active keyframes"); }
   for (const auto &keyframe : keyframes_) {
     if (!current_estimate_.exists(static_cast<gtsam::Key>(keyframe.index))) {
-      throw std::runtime_error("smoother estimate is missing an active keyframe");
+      throw std::runtime_error("solver estimate is missing an active keyframe");
     }
   }
   gtsam::NonlinearFactorGraph loop_factors;
@@ -148,18 +171,22 @@ gtsam::Pose3 PoseGraph::optimize() {
     const gtsam::Key from = static_cast<gtsam::Key>(loop.from);
     const gtsam::Key to = static_cast<gtsam::Key>(loop.to);
     if (!current_estimate_.exists(from) || !current_estimate_.exists(to)) { continue; }
-    loop_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(from, to, loop.relative_pose, loopNoiseModel(loop.covariance)));
-    applied_loops.push_back(LoopRecord{loop.from, loop.to});
+    loop_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+        from, to, loop.relative_pose, loopNoiseModel(loop.covariance)));
+    applied_loops.push_back(LoopRecord{loop.from, loop.to, loop.relative_pose, loop.covariance});
   }
   pending_loops_.clear();
   if (!loop_factors.empty()) {
-    smoother_->update(loop_factors);
-    current_estimate_ = smoother_->calculateEstimate();
+    solver_->update(loop_factors);
+    current_estimate_ = solver_->calculateEstimate();
     loop_records_.insert(loop_records_.end(), applied_loops.begin(), applied_loops.end());
   }
-  if (smoother_->getFactors().size() > config_.max_active_keyframes * kFactorSlotCompactionMultiplier) {
-    compactSmoother();
-    current_estimate_ = smoother_->calculateEstimate();
+
+  const std::size_t headroom =
+      std::max<std::size_t>(1, config_.max_active_keyframes / kSolverWindowHeadroomDivisor);
+  if (solver_initialized_ && !keyframes_.empty() &&
+      keyframes_.back().index - solver_first_keyframe_ + 1 > config_.max_active_keyframes + headroom) {
+    rebuildSolver();
   }
   for (std::size_t i = 0; i < keyframes_.size(); ++i) {
     optimized_poses_[i] = current_estimate_.at<gtsam::Pose3>(static_cast<gtsam::Key>(keyframes_[i].index));
@@ -282,7 +309,9 @@ std::size_t PoseGraph::globalCount() const { return global_keyframes_.size(); }
 std::size_t PoseGraph::keyframeTotal() const { return next_keyframe_index_; }
 std::size_t PoseGraph::estimateSize() const { return current_estimate_.size(); }
 std::size_t PoseGraph::factorCount() const { return activeFactorCount(); }
-std::size_t PoseGraph::factorSlots() const { return smoother_ ? smoother_->getFactors().size() : 0; }
+std::size_t PoseGraph::factorSlots() const {
+  return solver_ ? solver_->getFactorsUnsafe().size() : 0;
+}
 std::size_t PoseGraph::loopCount() const { return loop_records_.size(); }
 std::size_t PoseGraph::newestKeyframeIndex() const { return keyframes_.back().index; }
 gtsam::Pose3 PoseGraph::newestRawPose() const { return keyframes_.back().raw_pose; }

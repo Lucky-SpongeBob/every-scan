@@ -9,17 +9,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(ament_cmake REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(GTSAM REQUIRED)
-find_package(GTSAM_UNSTABLE QUIET)
-find_library(GTSAM_UNSTABLE_LIBRARY
-  NAMES gtsam_unstable
-  HINTS "${GTSAM_INCLUDE_DIR}/../lib" /usr/local/lib)
-if(NOT GTSAM_UNSTABLE_LIBRARY AND TARGET gtsam_unstable)
-  set(GTSAM_UNSTABLE_LIBRARY gtsam_unstable)
-endif()
-if(NOT GTSAM_UNSTABLE_LIBRARY)
-  message(FATAL_ERROR
-    "GTSAM was found, but its gtsam_unstable library is missing")
-endif()
 find_package(geometry_msgs REQUIRED)
 find_package(message_filters REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -52,7 +41,6 @@ target_include_directories(lio_sc_pgo_node PRIVATE
 target_link_libraries(lio_sc_pgo_node
   sc_pgo_core
   gtsam
-  ${GTSAM_UNSTABLE_LIBRARY}
   ${PCL_LIBRARIES})
 if(UNIX)
   # GTSAM depends on libmetis-gtsam from the same non-system prefix. DT_RPATH
@@ -82,6 +70,24 @@ if(BUILD_TESTING)
     target_link_options(test_recovery PRIVATE "-Wl,--disable-new-dtags")
   endif()
   add_test(NAME recovery COMMAND test_recovery)
+
+  add_executable(test_pose_graph_compaction
+    test/pose_graph_compaction_test.cpp
+    src/pose_graph.cpp
+    src/registration.cpp)
+  target_include_directories(test_pose_graph_compaction PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PCL_INCLUDE_DIRS}
+    ${GTSAM_INCLUDE_DIR})
+  target_link_libraries(test_pose_graph_compaction
+    sc_pgo_core
+    gtsam
+    ${PCL_LIBRARIES})
+  if(UNIX)
+    target_link_options(test_pose_graph_compaction PRIVATE "-Wl,--disable-new-dtags")
+  endif()
+  add_test(NAME pose_graph_compaction COMMAND test_pose_graph_compaction)
 endif()
 
 install(TARGETS lio_sc_pgo_node
