@@ -136,7 +136,11 @@ panorama_camera_defaults() {
   PANORAMA_PORT=${SCAN_PANORAMA_PORT:-9997}
   PANORAMA_TOPIC=${SCAN_PANORAMA_TOPIC:-/go2/panorama/image_raw}
   PANORAMA_COMPRESSED_TOPIC=$PANORAMA_TOPIC/compressed
+  PANORAMA_TRANSPORT=${SCAN_PANORAMA_TRANSPORT:-auto}
   PANORAMA_MAX_WIDTH=${SCAN_PANORAMA_MAX_WIDTH:-1920}
+  PANORAMA_MAX_SOURCE_AGE=${SCAN_PANORAMA_MAX_SOURCE_AGE:-1.0}
+  PANORAMA_STREAM_TIMEOUT=${SCAN_PANORAMA_STREAM_TIMEOUT:-1.0}
+  PANORAMA_RECONNECT_DELAY=${SCAN_PANORAMA_RECONNECT_DELAY:-0.25}
   PANORAMA_FALLBACK_HOST=${SCAN_PANORAMA_FALLBACK_HOST:-127.0.0.1}
   PANORAMA_FALLBACK_PORT=${SCAN_PANORAMA_FALLBACK_PORT:-${SCAN_PANORAMA_STREAM_TUNNEL_PORT:-19997}}
   case "$PANORAMA_ENABLE" in
@@ -169,7 +173,7 @@ panorama_camera_start() {
   if ! panorama_camera_relay_running; then
     printf '启动工作站全景相机中继...\n'
     setsid -f bash -c \
-      "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/panorama_camera_relay.py") --host $(printf '%q' "$PANORAMA_HOST") --port $(printf '%q' "$PANORAMA_PORT") --fallback-host $(printf '%q' "$PANORAMA_FALLBACK_HOST") --fallback-port $(printf '%q' "$PANORAMA_FALLBACK_PORT") --raw-topic $(printf '%q' "$PANORAMA_TOPIC") --compressed-topic $(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") --max-width $(printf '%q' "$PANORAMA_MAX_WIDTH") --compressed-passthrough" \
+      "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/panorama_camera_relay.py") --host $(printf '%q' "$PANORAMA_HOST") --port $(printf '%q' "$PANORAMA_PORT") --transport $(printf '%q' "$PANORAMA_TRANSPORT") --fallback-host $(printf '%q' "$PANORAMA_FALLBACK_HOST") --fallback-port $(printf '%q' "$PANORAMA_FALLBACK_PORT") --raw-topic $(printf '%q' "$PANORAMA_TOPIC") --compressed-topic $(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") --max-width $(printf '%q' "$PANORAMA_MAX_WIDTH") --max-source-age $(printf '%q' "$PANORAMA_MAX_SOURCE_AGE") --timeout $(printf '%q' "$PANORAMA_STREAM_TIMEOUT") --reconnect-delay $(printf '%q' "$PANORAMA_RECONNECT_DELAY") --compressed-passthrough" \
       >"$log_dir/panorama.log" 2>&1 </dev/null
   fi
   if ! panorama_camera_decoder_running; then

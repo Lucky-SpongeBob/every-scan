@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include <QHBoxLayout>
+#include <QGroupBox>
 #include <QStringList>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -41,8 +42,8 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
 : rviz_common::Panel(parent)
 {
   auto * layout = new QVBoxLayout(this);
-  layout->setContentsMargins(4, 4, 4, 4);
-  layout->setSpacing(4);
+  layout->setContentsMargins(8, 8, 8, 8);
+  layout->setSpacing(8);
 
   auto * title = new QLabel("VLM 自主导航", this);
   QFont title_font = title->font();
@@ -84,14 +85,10 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   status_row->addWidget(battery_bar_);
   layout->addLayout(status_row);
 
-  task_cancel_button_ = new QPushButton("结束当前任务", this);
-  task_cancel_button_->setStyleSheet(
-    "QPushButton { background-color: #9b2c2c; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  task_cancel_button_->setToolTip(
-    "立即结束当前任务：取消 VLM 决策、SCAN 目标和 BEV 航点，并让机械狗停车");
-  layout->addWidget(task_cancel_button_);
-
+  auto * navigation_group = new QGroupBox("自主导航", this);
+  auto * navigation_layout = new QVBoxLayout(navigation_group);
+  navigation_layout->setContentsMargins(8, 8, 8, 8);
+  navigation_layout->setSpacing(6);
   auto * instruction_row = new QHBoxLayout();
   auto * mode_label = new QLabel("导航模式：自主导航", this);
   instruction_input_ = new QLineEdit(this);
@@ -100,7 +97,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   instruction_input_->setMaxLength(200);
   instruction_row->addWidget(mode_label);
   instruction_row->addWidget(instruction_input_, 1);
-  layout->addLayout(instruction_row);
+  navigation_layout->addLayout(instruction_row);
 
   action_selection_strategy_button_ = new QPushButton(
     "选点方式：几何地图点", this);
@@ -110,38 +107,35 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   action_selection_strategy_button_->setToolTip(
     "点击切换自主导航的下一步选点方式：几何地图自由点或离散候选点。"
     "切换后从下一轮 VLM 决策开始生效。");
-  layout->addWidget(action_selection_strategy_button_);
+  navigation_layout->addWidget(action_selection_strategy_button_);
 
   instruction_status_label_ = new QLabel("当前指令：无", this);
   instruction_status_label_->setWordWrap(true);
-  layout->addWidget(instruction_status_label_);
+  navigation_layout->addWidget(instruction_status_label_);
 
   auto * instruction_button_layout = new QHBoxLayout();
   instruction_start_button_ = new QPushButton("开始自主导航", this);
   instruction_start_button_->setStyleSheet(
     "QPushButton { background-color: #1f7a5a; color: white; "
     "font-weight: bold; padding: 5px; }");
-  instruction_decompose_button_ = new QPushButton("仅预览分解", this);
-  instruction_decompose_button_->setStyleSheet(
-    "QPushButton { background-color: #3b6b8a; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  instruction_stop_button_ = new QPushButton("停止自主导航", this);
-  instruction_stop_button_->setStyleSheet(
+  instruction_start_button_->setToolTip(
+    "提交自然语言指令；VLM 会先自动判断是否需要分解，然后开始导航");
+  task_cancel_button_ = new QPushButton("结束当前任务", this);
+  task_cancel_button_->setStyleSheet(
     "QPushButton { background-color: #9b2c2c; color: white; "
     "font-weight: bold; padding: 5px; }");
-  instruction_stop_button_->setEnabled(false);
+  task_cancel_button_->setToolTip(
+    "立即结束当前任务：取消 VLM 决策、SCAN 目标和 BEV 航点，并让机械狗停车");
   instruction_button_layout->addWidget(instruction_start_button_);
-  instruction_button_layout->addWidget(instruction_decompose_button_);
-  instruction_button_layout->addWidget(instruction_stop_button_);
-  layout->addLayout(instruction_button_layout);
+  instruction_button_layout->addWidget(task_cancel_button_);
+  navigation_layout->addLayout(instruction_button_layout);
+  layout->addWidget(navigation_group);
 
-  auto * object_search_title = new QLabel(
-    "寻找物体（先检查全景，未找到时选择探索点）", this);
-  QFont object_search_font = object_search_title->font();
-  object_search_font.setBold(true);
-  object_search_title->setFont(object_search_font);
-  layout->addWidget(object_search_title);
-
+  auto * object_search_group = new QGroupBox("寻找物体", this);
+  auto * object_search_layout = new QVBoxLayout(
+    object_search_group);
+  object_search_layout->setContentsMargins(8, 8, 8, 8);
+  object_search_layout->setSpacing(6);
   auto * object_search_row = new QHBoxLayout();
   object_search_input_ = new QLineEdit(this);
   object_search_input_->setPlaceholderText(
@@ -153,7 +147,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     "font-weight: bold; padding: 5px; }");
   object_search_row->addWidget(object_search_input_, 1);
   object_search_row->addWidget(object_search_button_);
-  layout->addLayout(object_search_row);
+  object_search_layout->addLayout(object_search_row);
 
   object_search_result_label_ = new QLabel(
     "输入物体名称后点击“开始寻找”。", this);
@@ -161,25 +155,31 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   object_search_result_label_->setStyleSheet(
     "QLabel { background-color: #343a40; color: white; "
     "padding: 4px; }");
-  layout->addWidget(object_search_result_label_);
+  object_search_layout->addWidget(object_search_result_label_);
+  layout->addWidget(object_search_group);
 
+  auto * bev_click_group = new QGroupBox("BEV 点选", this);
+  auto * bev_click_layout = new QVBoxLayout(bev_click_group);
+  bev_click_layout->setContentsMargins(8, 8, 8, 8);
+  bev_click_layout->setSpacing(6);
   bev_click_label_ = new QLabel(
     "Semantic-Geometric/Geometric Global BEV 点击目标：无", this);
   bev_click_label_->setWordWrap(true);
-  layout->addWidget(bev_click_label_);
+  bev_click_layout->addWidget(bev_click_label_);
   bev_waypoint_split_checkbox_ = new QCheckBox(
     "按前沿航点拆分执行", this);
   bev_waypoint_split_checkbox_->setChecked(true);
   bev_waypoint_split_checkbox_->setToolTip(
     "开启：按 A* 拐点和 BEV frontier 点逐段发送；"
     "关闭：只发送最终目标。");
-  layout->addWidget(bev_waypoint_split_checkbox_);
+  bev_click_layout->addWidget(bev_waypoint_split_checkbox_);
   bev_click_clear_button_ = new QPushButton("取消 BEV 目标", this);
   bev_click_clear_button_->setStyleSheet(
     "QPushButton { background-color: #555b63; color: white; "
     "font-weight: bold; padding: 5px; }");
   bev_click_clear_button_->setEnabled(false);
-  layout->addWidget(bev_click_clear_button_);
+  bev_click_layout->addWidget(bev_click_clear_button_);
+  layout->addWidget(bev_click_group);
 
   subtask_output_ = new QTextEdit(this);
   subtask_output_->setReadOnly(true);
@@ -257,14 +257,10 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::rotateRight30);
   connect(instruction_start_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::startInstructionNavigation);
-  connect(instruction_decompose_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::decomposeInstruction);
   connect(action_selection_strategy_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::selectionStrategyToggled);
   connect(bev_click_clear_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::clearBevClick);
-  connect(instruction_stop_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::stopInstructionNavigation);
   connect(object_search_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::findObject);
   connect(task_cancel_button_, &QPushButton::clicked,
@@ -290,8 +286,6 @@ void VlmApprovalPanel::onInitialize()
     instruction_input_->setEnabled(false);
     action_selection_strategy_button_->setEnabled(false);
     instruction_start_button_->setEnabled(false);
-    instruction_decompose_button_->setEnabled(false);
-    instruction_stop_button_->setEnabled(false);
     object_search_input_->setEnabled(false);
     object_search_button_->setEnabled(false);
     bev_click_clear_button_->setEnabled(false);
@@ -401,8 +395,6 @@ void VlmApprovalPanel::onInitialize()
   instruction_input_->setEnabled(true);
   action_selection_strategy_button_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
-  instruction_decompose_button_->setEnabled(true);
-  instruction_stop_button_->setEnabled(false);
   object_search_input_->setEnabled(true);
   object_search_button_->setEnabled(true);
   bev_click_clear_button_->setEnabled(false);
@@ -899,30 +891,6 @@ void VlmApprovalPanel::rotateRight30()
   status_label_->setText("已请求右转 30°。");
 }
 
-void VlmApprovalPanel::decomposeInstruction()
-{
-  const QString instruction = instruction_input_->text().trimmed();
-  if (instruction.isEmpty()) {
-    status_label_->setText("请先输入需要分析的自然语言导航指令。");
-    return;
-  }
-
-  Json::Value payload;
-  payload["command"] = "mission_decompose";
-  payload["instruction"] = instruction.toStdString();
-  Json::StreamWriterBuilder builder;
-  builder["indentation"] = "";
-  publishCommand(Json::writeString(builder, payload));
-
-  instruction_display_ = instruction.toStdString();
-  instruction_status_label_->setText(
-    QString("当前指令：") + instruction);
-  subtask_output_->setPlainText("正在判断指令是否需要分解，请稍候…");
-  status_label_->setText(
-    "正在判断指令是否需要分解；本阶段不会启动机械狗。");
-  instruction_decompose_button_->setEnabled(false);
-}
-
 void VlmApprovalPanel::findObject()
 {
   const QString object_name = object_search_input_->text().trimmed();
@@ -1399,25 +1367,12 @@ void VlmApprovalPanel::startInstructionNavigation()
     QString("当前指令：") + instruction);
   status_label_->setText(
     "已提交自主导航，VLM 将自动判断并分解指令，再综合实时全景、"
-    "几何全局 BEV 和几何-语义全局 BEV 逐步规划。");
+    "前置相机和几何全局 BEV 逐步规划。");
   instruction_input_->setEnabled(false);
   instruction_start_button_->setEnabled(false);
-  instruction_stop_button_->setEnabled(true);
   setTaskStatusLabel(
     "任务状态：自主导航 · 已提交启动请求",
     "active");
-}
-
-void VlmApprovalPanel::stopInstructionNavigation()
-{
-  Json::Value payload;
-  payload["command"] = "mission_stop";
-  Json::StreamWriterBuilder builder;
-  builder["indentation"] = "";
-  publishCommand(Json::writeString(builder, payload));
-  status_label_->setText(
-    "已请求停止自主导航，当前动作完成后停止。");
-  instruction_stop_button_->setEnabled(false);
 }
 
 void VlmApprovalPanel::cancelAllTasks()
@@ -1467,7 +1422,6 @@ void VlmApprovalPanel::cancelAllTasks()
   approve_button_->setEnabled(false);
   instruction_input_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
-  instruction_stop_button_->setEnabled(false);
   object_search_button_->setEnabled(true);
   bev_click_clear_button_->setEnabled(false);
 
@@ -1500,7 +1454,6 @@ void VlmApprovalPanel::refreshAutoStatus()
         + QString::fromStdString(instruction_display_));
     instruction_input_->setEnabled(true);
     instruction_start_button_->setEnabled(true);
-    instruction_stop_button_->setEnabled(false);
     subtask_progress_label_->setText("当前子任务：无");
     return;
   }
@@ -1518,8 +1471,6 @@ void VlmApprovalPanel::refreshAutoStatus()
   }
 
   const bool active = root.get("auto_active", false).asBool();
-  const bool stop_requested =
-    root.get("auto_stop_requested", false).asBool();
   const std::string instruction =
     root.get("navigation_instruction", "").asString();
   if (!instruction.empty()) {
@@ -1583,11 +1534,6 @@ void VlmApprovalPanel::refreshAutoStatus()
     task_text = message.empty()
       ? QString("任务状态：空闲")
       : QString("任务状态：") + message_text;
-  } else if (stop_requested) {
-    style_class = "stopping";
-    task_text = QString("任务状态：结束中 · ")
-      + (message_text.isEmpty() ? QString("等待当前动作完成")
-        : message_text);
   } else {
     style_class = "active";
     const QString task_message = message_text.isEmpty()
@@ -1606,7 +1552,6 @@ void VlmApprovalPanel::refreshAutoStatus()
   }
   instruction_input_->setEnabled(!active);
   instruction_start_button_->setEnabled(!active);
-  instruction_stop_button_->setEnabled(active && !stop_requested);
   if (instruction_display_.empty()) {
     instruction_status_label_->setText("当前指令：无");
   } else {
@@ -1690,7 +1635,6 @@ void VlmApprovalPanel::refreshInstructionTasks()
       QString("当前指令：")
       + QString::fromStdString(instruction_display_));
   }
-  instruction_decompose_button_->setEnabled(!busy);
   if (busy) {
     subtask_output_->setPlainText("正在判断指令是否需要分解，请稍候…");
     return;

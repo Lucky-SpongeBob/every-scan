@@ -42,11 +42,9 @@ private Q_SLOTS:
   void backupDistance();
   void rotateLeft30();
   void rotateRight30();
-  void decomposeInstruction();
   void selectionStrategyToggled();
   void clearBevClick();
   void startInstructionNavigation();
-  void stopInstructionNavigation();
   void findObject();
   void cancelAllTasks();
   void refreshStatus();
@@ -97,8 +95,6 @@ private:
   QLineEdit * instruction_input_{nullptr};
   QLabel * instruction_status_label_{nullptr};
   QPushButton * instruction_start_button_{nullptr};
-  QPushButton * instruction_stop_button_{nullptr};
-  QPushButton * instruction_decompose_button_{nullptr};
   QLineEdit * object_search_input_{nullptr};
   QPushButton * object_search_button_{nullptr};
   QLabel * object_search_result_label_{nullptr};

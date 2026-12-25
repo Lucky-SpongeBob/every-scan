@@ -19,12 +19,56 @@ from panorama_candidates import (  # noqa: E402
     load_panorama_calibration,
     panorama_bbox_to_local_at_range,
     panorama_bbox_to_local_ground,
+    panorama_point_to_local_ground,
     panorama_road_mask_to_local_points,
     project_panorama_candidates,
     project_body_points_to_panorama,
     rasterize_panorama_road_points_to_geometric_mask,
     transform_panorama_calibration,
 )
+
+
+def test_panorama_road_point_round_trips_through_ground_projection():
+    rotation = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    calibration = PanoramaCalibration(
+        width=1024,
+        height=512,
+        forward_column=512.0,
+        horizon_row=256.0,
+        horizontal_fov_deg=360.0,
+        vertical_fov_deg=180.0,
+        body_from_panorama=np.block(
+            [
+                [rotation, np.array([[0.050], [-0.060], [0.450]])],
+                [np.zeros((1, 3)), np.ones((1, 1))],
+            ]
+        ),
+    )
+    body_point = np.array([2.35, -0.72, -0.45])
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        body_point.reshape(1, 3),
+        calibration.width,
+        calibration.height,
+    )
+    assert bool(valid[0])
+    mapped = panorama_point_to_local_ground(
+        calibration,
+        float(u[0] / calibration.width),
+        float(v[0] / (calibration.height - 1)),
+        -0.45,
+        min_range_m=0.25,
+        max_range_m=6.0,
+    )
+    assert mapped is not None
+    assert np.linalg.norm(mapped[:2] - body_point[:2]) < 0.02
 
 
 FLOOR_BGR = (185, 190, 190)

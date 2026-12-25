@@ -345,6 +345,82 @@ def panorama_pixel_to_body_ray(
     )
 
 
+def panorama_point_to_local_ground(
+    calibration,
+    u_norm,
+    v_norm,
+    ground_height_m,
+    *,
+    min_range_m=0.35,
+    max_range_m=5.5,
+    align=True,
+):
+    """Project one normalized panorama road point onto the local ground.
+
+    This is the point equivalent of the existing box-bottom projection.  The
+    camera calibration, panorama alignment, ray/ground intersection and range
+    limits are shared, so projecting a ground point to the panorama and then
+    resolving the selected pixel back to the floor is an exact inverse within
+    calibration precision.
+    """
+    if calibration is None:
+        return None
+    try:
+        u_value = float(u_norm)
+        v_value = float(v_norm)
+        ground_z = float(ground_height_m)
+        minimum = float(min_range_m)
+        maximum = float(max_range_m)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not all(
+            math.isfinite(value)
+            for value in (
+                u_value,
+                v_value,
+                ground_z,
+                minimum,
+                maximum,
+            )
+        )
+        or not 0.0 <= u_value <= 1.0
+        or not 0.0 <= v_value <= 1.0
+        or minimum <= 0.0
+        or maximum <= minimum
+    ):
+        return None
+    ray = panorama_pixel_to_body_ray(
+        calibration,
+        u_value,
+        v_value,
+        align=align,
+    )
+    if ray is None:
+        return None
+    origin, direction = ray
+    if float(direction[2]) >= -1e-5:
+        return None
+    distance_along_ray = (
+        ground_z - float(origin[2])
+    ) / float(direction[2])
+    if (
+        not math.isfinite(distance_along_ray)
+        or distance_along_ray <= 0.0
+        or distance_along_ray > max(maximum * 2.0, 30.0)
+    ):
+        return None
+    point = origin + distance_along_ray * direction
+    point[2] = ground_z
+    horizontal_range = math.hypot(
+        float(point[0]),
+        float(point[1]),
+    )
+    if not minimum <= horizontal_range <= maximum:
+        return None
+    return point
+
+
 def panorama_road_mask_to_local_points(
     road_mask,
     calibration,

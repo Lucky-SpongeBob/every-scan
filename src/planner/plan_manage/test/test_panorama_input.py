@@ -73,11 +73,13 @@ from vlm_pixel_shadow import (  # noqa: E402
     odometry_motion_active,
     parse_agent_candidate_choice,
     parse_agent_geometric_point,
+    parse_agent_panorama_road_point,
     parse_instruction_decomposition,
     parse_object_search_response,
     parse_panorama_target_detection,
     plan_agent_candidate_global_route,
     select_exploration_route_decision,
+    snap_panorama_point_to_mask,
     stabilize_candidate_robot_pose,
     validate_agent_selection_decision,
 )
@@ -363,6 +365,7 @@ def test_odometry_motion_uses_sample_time_when_callbacks_are_batched():
     assert node.motion_ready is True
     assert node.is_moving is False
     assert abs(node.stable_since - 2000.8) < 1e-6
+    assert abs(node.stable_since_monotonic - 1002.4) < 1e-6
 
 
 def test_agent_rotation_budget_exhausts_and_resets_after_movement():
@@ -1968,6 +1971,193 @@ def test_agent_choice_parser_normalizes_source_and_prefixed_id():
     assert error == "geometric_coordinates_out_of_map"
 
 
+def test_panorama_road_point_parser_and_road_mask_snap():
+    assert parse_agent_candidate_choice(
+        {
+            "route_source": "panorama_road",
+            "panorama_x": 0.53,
+            "panorama_y": 0.66,
+        }
+    ) == ("panorama_road", None)
+    assert parse_agent_panorama_road_point(
+        {
+            "panorama_road_point": [0.53, 0.66],
+        }
+    ) == ((0.53, 0.66), "")
+    point, error = parse_agent_panorama_road_point(
+        {"panorama_x": 1.1, "panorama_y": 0.5}
+    )
+    assert point is None
+    assert error == "panorama_coordinates_out_of_image"
+
+    mask = np.zeros((100, 200), dtype=bool)
+    mask[55:70, 95:110] = True
+    snapped, diagnostics = snap_panorama_point_to_mask(
+        mask,
+        0.46,
+        0.60,
+        max_snap_norm=0.08,
+    )
+    assert snapped is not None
+    assert diagnostics["snapped"] is True
+    assert mask[
+        int(round(snapped[1] * 99)),
+        int(round(snapped[0] * 199)),
+    ]
+
+
+def test_panorama_road_candidate_maps_through_calibration_and_bev():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_vlm_image_width=360,
+        panorama_road_min_range_m=0.35,
+        geometric_click_min_range_m=0.35,
+        geometric_click_max_range_m=5.5,
+        geometric_click_clearance_m=0.28,
+        geometric_click_semantic_clearance_m=0.50,
+        geometric_click_snap_max_m=1.25,
+        global_plan_robot_radius_m=0.12,
+        frame_id="world",
+        distance_frame="body",
+    )
+    node.panorama_calibration = _test_panorama_calibration()
+    node.latest_fused_ground_height_m = -0.45
+    node.panorama_road_mask_for_frame = lambda *_args, **_kwargs: (
+        (_ for _ in ()).throw(
+            AssertionError("captured VLM mask must be reused")
+        )
+    )
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    body_point = np.array([2.35, -0.72, -0.45])
+    u, v, valid = project_body_points_to_panorama(
+        node.panorama_calibration,
+        body_point.reshape(1, 3),
+        360,
+        180,
+    )
+    assert bool(valid[0])
+    panorama_x = float(u[0] / 360.0)
+    panorama_y = float(v[0] / 179.0)
+    snapshot = {
+        "image": np.zeros((180, 360, 3), dtype=np.uint8),
+        "header": header,
+        "age_s": 0.05,
+    }
+    road_mask = np.zeros((180, 360), dtype=bool)
+    pixel_x = int(round(panorama_x * 359))
+    pixel_y = int(round(panorama_y * 179))
+    road_mask[
+        pixel_y - 3 : pixel_y + 4,
+        pixel_x - 3 : pixel_x + 4,
+    ] = True
+
+    def fake_world_mapping(forward, left, stamp, max_distance_m=None):
+        assert abs(float(forward) - 2.35) < 0.02
+        assert abs(float(left) + 0.72) < 0.02
+        return np.array([float(forward), float(left), 0.0]), {
+            "panorama_forward_m": round(float(forward), 3),
+            "panorama_left_m": round(float(left), 3),
+            "tf_latest": False,
+            "ground_source": "ground_plane",
+            "robot_origin": [0.0, 0.0, 0.0],
+            "target_distance_m": round(
+                math.hypot(float(forward), float(left)),
+                3,
+            ),
+        }
+
+    node.panorama_target_to_world = fake_world_mapping
+    masks = {
+        "walkable": np.ones((100, 100), dtype=np.uint8) * 255,
+        "obstacle": np.zeros((100, 100), dtype=np.uint8),
+        "unknown": np.zeros((100, 100), dtype=np.uint8),
+    }
+    layout = {
+        "map_rect": [0, 0, 100, 100],
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": 0.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+        "robot_z": 0.0,
+    }
+    candidate, error = node.resolve_panorama_road_candidate(
+        {
+            "route_source": "panorama_road",
+            "panorama_x": panorama_x,
+            "panorama_y": panorama_y,
+        },
+        snapshot,
+        masks,
+        layout,
+        [],
+        road_mask_override=road_mask,
+    )
+
+    assert error == ""
+    assert candidate is not None
+    assert candidate["candidate_source"] == "panorama_road_point"
+    assert candidate["panorama_geometric_mapping"]["source"] == (
+        "calibrated_panorama_ray_ground"
+    )
+    assert (
+        candidate["panorama_geometric_mapping"]["mapping_error_m"]
+        < 0.25
+    )
+    assert candidate["global_plan_waypoints"]
+
+
+def test_front_camera_query_overlay_uses_shared_candidate_ids():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(frame_id="world")
+    identity_transform = SimpleNamespace(
+        transform=SimpleNamespace(
+            rotation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+            translation=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        )
+    )
+    node.tf_buffer = SimpleNamespace(
+        lookup_transform=lambda *_args, **_kwargs: identity_transform
+    )
+    header = Header(
+        stamp=Time(sec=100, nanosec=0),
+        frame_id="front_camera",
+    )
+    camera_info = SimpleNamespace(
+        header=Header(frame_id="front_camera"),
+        width=100,
+        height=50,
+        k=[50.0, 0.0, 50.0, 0.0, 50.0, 25.0, 0.0, 0.0, 1.0],
+        d=[0.0, 0.0, 0.0, 0.0],
+    )
+    image = np.zeros((50, 100, 3), dtype=np.uint8)
+    annotated, visible = node.annotate_front_camera_candidates(
+        image,
+        header,
+        camera_info,
+        [
+            {
+                "id": 7,
+                "world_x": 0.0,
+                "world_y": 0.0,
+                "world_z": 2.0,
+            },
+            {
+                "id": 8,
+                "world_x": 0.0,
+                "world_y": 0.0,
+                "world_z": -2.0,
+            },
+        ],
+    )
+
+    assert visible == 1
+    assert np.any(annotated != image)
+    assert np.any(annotated[16:35, 41:60] != 0)
+
+
 def test_agent_geometric_choice_is_validated_before_world_mapping():
     masks = {
         "walkable": np.ones((100, 100), dtype=np.uint8) * 255,
@@ -2036,8 +2226,9 @@ def test_agent_selection_strategy_restricts_route_source_and_prompt():
     assert strategy == "geometric"
     assert "只允许" not in geometric_rule
     assert 'route_source="geometric"' in geometric_rule
-    assert '"route_source":"geometric"' in geometric_json
-    assert "不要返回 H#/P# 作为移动目标" in geometric_note
+    assert 'route_source="panorama_road"' in geometric_rule
+    assert '"route_source":"panorama_road"' in geometric_json
+    assert "不要返回 P# 作为离散候选目标" in geometric_note
 
     (
         strategy,
@@ -2046,7 +2237,7 @@ def test_agent_selection_strategy_restricts_route_source_and_prompt():
         candidate_note,
     ) = format_agent_selection_strategy_rules("candidates")
     assert strategy == "candidates"
-    assert 'route_source="hsgm"' in candidate_rule
+    assert 'route_source="panorama"' in candidate_rule
     assert 'candidate_id' in candidate_json
     assert "禁止返回 route_source=\"geometric\"" in candidate_rule
     assert "不要返回 geometric_x/geometric_y" in candidate_note
@@ -2414,13 +2605,48 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
             captured["append_kwargs"] = kwargs
             images.append(
                 {
-                    "label": "IMAGE 4 PANORAMA P candidates",
+                    "label": "IMAGE 3 PANORAMA P candidates",
                     "jpeg": b"panorama",
                 }
             )
             return "P 候选说明", candidates
 
         node.append_vlm_panorama = fake_append
+        road_candidate = {
+            "id": None,
+            "world_x": 3.0,
+            "world_y": 1.0,
+            "world_z": 0.0,
+            "bev_x": 0.58,
+            "bev_y": 0.50,
+            "canvas_u": 60,
+            "canvas_v": 50,
+            "forward_m": 2.5,
+            "left_m": 0.5,
+            "radius_m": 2.55,
+            "bearing_deg": 11.3,
+            "panorama_pixel": [450, 320],
+            "panorama_x": 0.44,
+            "panorama_y": 0.63,
+            "panorama_frame_stamp_ns": 100_000_000_000,
+            "candidate_source": "panorama_road_point",
+            "panorama_geometric_mapping": {
+                "mapped_geometric_x": 0.58,
+                "mapped_geometric_y": 0.50,
+                "mapping_error_m": 0.02,
+            },
+            "global_plan_waypoints": [[3.0, 1.0]],
+            "global_plan_points": 2,
+            "global_plan_waypoint_count": 1,
+            "global_plan_length_m": 2.5,
+            "global_plan_message": "ok",
+        }
+        node.resolve_panorama_road_candidate = (
+            lambda *_args, **_kwargs: (
+                dict(road_candidate),
+                "",
+            )
+        )
         node.hsgm_semantic_prompt_block = lambda objects: ""
         node.semantic_prompt_block = lambda objects: ""
         node.ground_plane = lambda: (
@@ -2462,9 +2688,16 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
                         ),
                     }
                 )
+        elif route_source == "panorama_road":
+            decision.update(
+                {
+                    "panorama_x": 0.44,
+                    "panorama_y": 0.63,
+                }
+            )
         else:
             decision["candidate_id"] = (
-                2 if route_source == "hsgm" else 5
+                5
             )
         if first_decision is not None:
             decisions = [
@@ -2494,27 +2727,29 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
                 SimpleNamespace(),
             )
         prompt = query_mock.call_args[0][1]
-        assert "不存在预设的来源优先级" in prompt
+        assert "本轮不输入累计几何-语义地图" in prompt
         assert "route_source" in prompt
         assert "detected_target" in prompt
         assert "bbox_norm" in prompt
-        assert len(query_mock.call_args[0][2]) == 4
+        assert len(query_mock.call_args[0][2]) == 3
         assert "GEOMETRIC GLOBAL BEV" in (
             query_mock.call_args[0][2][1]["label"]
         )
-        assert "SEMANTIC-GEOMETRIC GLOBAL BEV" in (
+        assert "PANORAMA" in (
             query_mock.call_args[0][2][2]["label"]
         )
-        assert "PANORAMA" in (
-            query_mock.call_args[0][2][3]["label"]
+        assert all(
+            "SEMANTIC-GEOMETRIC GLOBAL BEV" not in item["label"]
+            for item in query_mock.call_args[0][2]
         )
-        assert "P# 与 H# 是两套独立编号" in prompt
+        assert 'route_source="panorama_road"' in prompt
         assert "route_source=\"geometric\"" in prompt
         assert "geometric_x" in prompt
-        assert "三张图必须联合使用" in prompt
-        assert "图框底边印的是 x，左边印的是 y" in prompt
+        assert "每轮恰好输入三张图" in prompt
+        assert "几何图方形边框内" in prompt
         assert "同一个物理点" in prompt
-        assert "只有与机器人所在区域经过全局 BEV A* 连通验证" in prompt
+        assert "射线-地面交点" in prompt
+        assert "P# 的跨图位置" in prompt
         assert "当前全景已经覆盖 360 度" in prompt
         assert captured["append_kwargs"]["candidate_label_prefix"] == "P"
         return node, result, query_mock.call_count
@@ -2540,15 +2775,25 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     assert geometric_node.hsgm_display_target is not None
     assert geometric_node.selected_panorama_target is None
 
-    hsgm_node, hsgm_result, calls = run_query("hsgm")
-    assert hsgm_result["route_source"] == "hsgm"
+    road_node, road_result, calls = run_query("panorama_road")
+    assert road_result["route_source"] == "panorama_road"
     assert calls == 1
-    assert hsgm_result["selected_map_source"] == "hsgm"
-    assert hsgm_result["target_source"] == "hsgm_waypoint"
-    assert hsgm_result["global_plan"]["source"] == "bev_geometric_astar"
-    assert hsgm_result["global_plan"]["waypoint_xy"]
-    assert hsgm_node.hsgm_display_target == (3.0, 1.0)
-    assert hsgm_node.selected_panorama_target is None
+    assert road_result["candidate_id"] is None
+    assert (
+        road_result["selected_map_source"]
+        == "panorama_road_projection"
+    )
+    assert (
+        road_result["target_source"]
+        == "panorama_road_geometric_mapping"
+    )
+    assert road_result["global_plan"]["source"] == "bev_geometric_astar"
+    assert road_result["global_plan"]["waypoint_xy"]
+    assert road_node.hsgm_display_target == (3.0, 1.0)
+    assert (
+        road_node.selected_panorama_target["candidate_id"]
+        == "ROAD"
+    )
 
     panorama_node, panorama_result, calls = run_query("panorama")
     assert panorama_result["route_source"] == "panorama"
@@ -2559,17 +2804,17 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         panorama_result["target_source"]
         == "agent_panorama_waypoint"
     )
-    assert panorama_node.hsgm_display_target is None
+    assert panorama_node.hsgm_display_target == (3.0, 1.0)
     assert (
         panorama_node.selected_panorama_target["candidate_id"]
         == 5
     )
 
     _, corrected_result, calls = run_query(
-        "hsgm",
+        "panorama",
         first_decision={
             "walkable": True,
-            "route_source": "hsgm",
+            "route_source": "panorama",
             "candidate_id": 99,
             "action": "none",
             "backup_required": False,
@@ -2579,8 +2824,8 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         },
     )
     assert calls == 2
-    assert corrected_result["candidate_id"] == 2
-    assert corrected_result["selected_map_source"] == "hsgm"
+    assert corrected_result["candidate_id"] == 5
+    assert corrected_result["selected_map_source"] == "panorama"
 
     _, corrected_geometric, calls = run_query(
         "geometric",
@@ -2638,8 +2883,8 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     }
     fallback_candidate = {
         "walkable": True,
-        "route_source": "hsgm",
-        "candidate_id": 2,
+        "route_source": "panorama",
+        "candidate_id": 5,
         "action": "none",
         "backup_required": False,
         "mission_complete": False,
@@ -2655,8 +2900,8 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     )
     assert calls == 3
     assert candidate_fallback["walkable"] is True
-    assert candidate_fallback["route_source"] == "hsgm"
-    assert candidate_fallback["candidate_id"] == 2
+    assert candidate_fallback["route_source"] == "panorama"
+    assert candidate_fallback["candidate_id"] == 5
     assert (
         candidate_fallback["selection_fallback"]["resolution"]
         == "vlm_candidate"
@@ -2676,7 +2921,7 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     )
     assert calls == 3
     assert program_fallback["walkable"] is True
-    assert program_fallback["route_source"] in ("hsgm", "panorama")
+    assert program_fallback["route_source"] == "panorama"
     assert (
         program_fallback["selection_fallback"]["resolution"]
         == "program_validated_candidate"
@@ -2694,10 +2939,7 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     )
     assert calls == 3
     assert recovery_error_fallback["walkable"] is True
-    assert recovery_error_fallback["route_source"] in (
-        "hsgm",
-        "panorama",
-    )
+    assert recovery_error_fallback["route_source"] == "panorama"
     assert (
         recovery_error_fallback["selection_fallback"]["resolution"]
         == "program_validated_candidate"
@@ -2728,7 +2970,7 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     )
 
     _, forced_result, calls = run_query(
-        "hsgm",
+        "panorama",
         first_decision={
             "walkable": False,
             "action": "rotate",
@@ -2742,7 +2984,7 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         rotation_budget=(1, 60.0),
     )
     assert calls == 1
-    assert forced_result["route_source"] == "hsgm"
+    assert forced_result["route_source"] == "panorama"
     assert forced_result["rotation_limit_fallback"] is True
     assert forced_result["action"] == "none"
 
@@ -2802,6 +3044,156 @@ def test_vlm_snapshot_decodes_fresh_compressed_panorama():
     assert snapshot is not None
     assert snapshot["image"].shape == source.shape
     assert abs(snapshot["age_s"] - 0.5) < 1e-6
+
+
+def _post_settle_panorama_node(
+    samples,
+    *,
+    is_moving=False,
+    latest_stamp_s=1000.5,
+):
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_max_age=2.0,
+        panorama_post_settle_margin_s=0.25,
+        panorama_post_settle_min_frames=2,
+    )
+    node.last_odom_monotonic = 99.9
+    node.motion_ready = True
+    node.is_moving = is_moving
+    node.stable_since = 1000.0
+    node.stable_since_monotonic = 99.5
+    node.panorama_frame_samples = deque(samples, maxlen=32)
+    node.latest_panorama_compressed = None
+    node.latest_panorama_image = np.zeros(
+        (8, 16, 3),
+        dtype=np.uint8,
+    )
+    node.latest_panorama_header = Header(
+        stamp=Time(
+            sec=int(latest_stamp_s),
+            nanosec=int(
+                round((latest_stamp_s % 1.0) * 1e9)
+            ),
+        )
+    )
+    node.latest_panorama_compressed_header = None
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(
+            to_msg=lambda: Time(sec=1000, nanosec=750_000_000)
+        )
+    )
+    return node
+
+
+def test_post_settle_panorama_requires_confirmed_stop_and_two_new_frames():
+    old_or_single = _post_settle_panorama_node(
+        [
+            (1000_100_000_000, 99.6),
+            (1000_400_000_000, 99.7),
+        ]
+    )
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        waiting = old_or_single.settled_panorama_status()
+
+    assert waiting["ready"] is False
+    assert waiting["reason"] == "waiting_post_settle_frames"
+    assert waiting["post_settle_frame_count"] == 1
+    assert waiting["required_stamp_ns"] == 1000_250_000_000
+
+    ready_node = _post_settle_panorama_node(
+        [
+            (1000_100_000_000, 99.6),
+            (1000_300_000_000, 99.8),
+            (1000_500_000_000, 99.9),
+        ]
+    )
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        ready = ready_node.settled_panorama_status()
+
+    assert ready["ready"] is True
+    assert ready["post_settle_frame_count"] == 2
+
+    ready_node.is_moving = True
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        moving = ready_node.settled_panorama_status()
+
+    assert moving["ready"] is False
+    assert moving["reason"] == "robot_moving"
+
+
+def test_snapshot_vlm_panorama_rejects_frame_before_settle_threshold():
+    node = _post_settle_panorama_node([])
+
+    old = node.snapshot_vlm_panorama(
+        SimpleNamespace(sec=1000, nanosec=750_000_000),
+        minimum_stamp_ns=1000_600_000_000,
+    )
+    node.candidate_panorama_calibration = lambda: None
+    accepted = node.snapshot_vlm_panorama(
+        SimpleNamespace(sec=1000, nanosec=750_000_000),
+        minimum_stamp_ns=1000_400_000_000,
+    )
+
+    assert old is None
+    assert accepted is not None
+
+
+def test_maybe_query_does_not_start_vlm_before_post_settle_panorama():
+    node = _post_settle_panorama_node(
+        [(1000_400_000_000, 99.7)]
+    )
+    node.args = SimpleNamespace(
+        auto_select=False,
+        lock_target=True,
+        interval=8.0,
+        panorama_max_age=2.0,
+        panorama_post_settle_margin_s=0.25,
+        panorama_post_settle_min_frames=2,
+    )
+    node.decomposition_busy = False
+    node.mission_completed = False
+    node.locked_result = None
+    node.pending_rotation = None
+    node.pending_backup = None
+    node.selection_requested = True
+    node.rotation_active = False
+    node.backup_active = False
+    node.rotation_resume_at = 0.0
+    node.last_query_at = 0.0
+    node.busy = False
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.auto_message = "正在规划下一步"
+    node.last_panorama_gate_log_monotonic = 99.0
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+    )
+
+    thread = MagicMock()
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ), patch(
+        "vlm_pixel_shadow.threading.Thread",
+        thread,
+    ):
+        node.maybe_query()
+
+    thread.assert_not_called()
+    assert node.selection_requested is True
+    assert "停稳后的画面" in node.auto_message
 
 
 def test_vlm_omits_stale_panorama():
@@ -4262,7 +4654,6 @@ def test_auto_tick_replans_when_stationary_goal_produces_no_motion():
     node.lock = threading.Lock()
     node.auto_active = True
     node.auto_phase = "waiting_motion"
-    node.auto_stop_requested = False
     node.busy = False
     node.auto_action = "goal"
     node.auto_action_started_at = 80.0
@@ -4333,7 +4724,6 @@ def test_auto_approved_goal_uses_same_locked_publish_path():
     node.lock = threading.Lock()
     node.auto_active = True
     node.auto_phase = "selecting"
-    node.auto_stop_requested = False
     node.locked_result = None
     node.goal_published = False
     node.rotation_active = False
@@ -4377,7 +4767,6 @@ def test_query_worker_auto_approves_valid_unlocked_goal():
     node.busy = True
     node.auto_active = True
     node.auto_phase = "selecting"
-    node.auto_stop_requested = False
     node.navigation_instruction = "找到饮水机"
     node.args = SimpleNamespace(lock_target=False)
     node.query = lambda *args, **kwargs: {
@@ -4418,7 +4807,6 @@ def test_query_worker_retries_transient_observation_instead_of_stopping_auto():
     node.busy = True
     node.auto_active = True
     node.auto_phase = "selecting"
-    node.auto_stop_requested = False
     node.navigation_instruction = "找到饮水机"
     node.selection_requested = False
     node.last_query_at = 0.0
@@ -5065,20 +5453,29 @@ def test_removed_navigation_mode_commands_are_ignored():
     assert node.selection_mode == "agent"
 
 
-def test_removed_auto_execution_commands_do_not_change_task_state():
+def test_removed_start_stop_and_preview_commands_do_not_change_task_state():
     node = _new_object_search_node()
     node.start_auto_mode = MagicMock()
-    node.request_auto_stop = MagicMock()
+    node.start_instruction_decomposition = MagicMock()
+    node.cancel_all_tasks = MagicMock()
 
-    for command in ("auto_start", "auto_stop"):
+    payloads = (
+        {"command": "auto_start"},
+        {"command": "auto_stop"},
+        {
+            "command": "mission_decompose",
+            "instruction": "找到白色大门",
+        },
+        {"command": "mission_stop"},
+    )
+    for payload in payloads:
         node.approval_callback(
-            SimpleNamespace(
-                data=json.dumps({"command": command})
-            )
+            SimpleNamespace(data=json.dumps(payload))
         )
 
     node.start_auto_mode.assert_not_called()
-    node.request_auto_stop.assert_not_called()
+    node.start_instruction_decomposition.assert_not_called()
+    node.cancel_all_tasks.assert_not_called()
 
 
 def test_autonomous_rotation_is_dispatched_without_manual_approval():
@@ -5086,7 +5483,6 @@ def test_autonomous_rotation_is_dispatched_without_manual_approval():
     node.busy = False
     node.auto_active = True
     node.auto_phase = "selecting"
-    node.auto_stop_requested = False
     node.auto_action = "none"
     node.auto_action_started_at = 0.0
     node.auto_message = ""
@@ -5179,7 +5575,7 @@ def test_instruction_decomposition_uses_all_three_core_observations():
     ):
         images.append(
             {
-                "label": "IMAGE 4 PANORAMA",
+                "label": "IMAGE 3 PANORAMA",
                 "jpeg": b"panorama",
             }
         )
@@ -5199,12 +5595,11 @@ def test_instruction_decomposition_uses_all_three_core_observations():
     assert result["decompose"] is False
     images = query_mock.call_args[0][2]
     prompt = query_mock.call_args[0][1]
-    assert len(images) == 4
+    assert len(images) == 3
     assert "GEOMETRIC GLOBAL BEV" in images[1]["label"]
-    assert "SEMANTIC-GEOMETRIC GLOBAL BEV" in images[2]["label"]
-    assert images[3]["label"] == "IMAGE 4 PANORAMA"
+    assert "PANORAMA" in images[2]["label"]
     assert "几何全局 BEV" in prompt
-    assert "几何-语义全局 BEV" in prompt
+    assert "本轮不提供累计语义图" in prompt
     assert "由 Agent 根据每一轮" in prompt
 
 
@@ -5261,19 +5656,13 @@ def test_subtask_verification_uses_all_three_core_observations():
                     "label": "IMAGE 2 GEOMETRIC GLOBAL BEV",
                     "jpeg": b"geometry",
                 },
-                {
-                    "label": (
-                        "IMAGE 3 SEMANTIC-GEOMETRIC GLOBAL BEV"
-                    ),
-                    "jpeg": b"semantic",
-                },
             ]
         )
         return {
             "geometry_number": 2,
-            "semantic_number": 3,
-            "panorama_number": 4,
-            "prompt_block": "几何图、几何语义图和全景必须联合判断。",
+            "semantic_number": None,
+            "panorama_number": 3,
+            "prompt_block": "几何图和全景必须联合判断。",
         }
 
     def fake_panorama(
@@ -5284,7 +5673,7 @@ def test_subtask_verification_uses_all_three_core_observations():
     ):
         images.append(
             {
-                "label": "IMAGE 4 PANORAMA",
+                "label": "IMAGE 3 PANORAMA",
                 "jpeg": b"panorama",
             }
         )
@@ -5307,11 +5696,11 @@ def test_subtask_verification_uses_all_three_core_observations():
     assert result["completed"] is True
     images = query_mock.call_args[0][2]
     prompt = query_mock.call_args[0][1]
-    assert len(images) == 4
+    assert len(images) == 3
     assert "GEOMETRIC GLOBAL BEV" in images[1]["label"]
-    assert "SEMANTIC-GEOMETRIC GLOBAL BEV" in images[2]["label"]
-    assert "几何图、几何语义图和全景必须联合判断" in prompt
-    assert "三者必须相互支持后才能判定完成" in prompt
+    assert "PANORAMA" in images[2]["label"]
+    assert "几何图和全景必须联合判断" in prompt
+    assert "三张图必须相互支持后才能判定完成" in prompt
 
 
 def test_object_search_not_found_without_exploration_map_stays_fail_closed():

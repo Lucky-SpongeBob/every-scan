@@ -34,7 +34,6 @@ def test_cancel_all_tasks_clears_state_and_stops_all_motion_paths():
     node.backup_active = True
     node.auto_active = True
     node.auto_phase = "selecting"
-    node.auto_stop_requested = False
     node.auto_action_started_at = 123.0
     node.auto_action = "goal"
     node.auto_message = "running"

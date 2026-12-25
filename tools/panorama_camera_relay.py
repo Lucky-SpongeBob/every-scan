@@ -440,7 +440,7 @@ class PanoramaCameraRelay(Node):
         timeout,
         reconnect_delay,
         compressed_passthrough,
-        max_source_age=5.0,
+        max_source_age=1.0,
         fallback_host=None,
         fallback_port=0,
         transport="auto",
@@ -825,7 +825,7 @@ def main():
         default=float(
             os.environ.get(
                 "SCAN_PANORAMA_MAX_SOURCE_AGE",
-                "5.0",
+                "1.0",
             )
         ),
         help="discard cached panorama frames older than this many seconds",

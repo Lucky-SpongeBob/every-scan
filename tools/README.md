@@ -630,8 +630,8 @@ and never locked.
 
 Object-search observation points may still wait for `批准并发送到 SCAN`;
 verified autonomous-Agent goals follow the normal autonomous execution path.
-Use `停止自主导航` or `结束当前任务` to cancel the current task. SCAN still
-performs its normal planning, collision checks, and emergency stop. Set
+Use `结束当前任务` to immediately cancel the current task. SCAN still performs
+its normal planning, collision checks, and emergency stop. Set
 `SCAN_VLM_DRIVE=0` for display-only validation.
 
 Build the workstation node once:
