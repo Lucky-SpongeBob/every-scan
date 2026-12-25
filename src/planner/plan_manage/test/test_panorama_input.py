@@ -49,6 +49,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     _load_cjk_label_font,
     VlmPixelShadow,
     apply_transform_to_xyz,
+    autonomous_target_completion_status,
     annotate_hsgm_candidate_prefixes,
     annotate_panorama_for_vlm,
     append_odometry_trajectory,
@@ -61,15 +62,14 @@ from vlm_pixel_shadow import (  # noqa: E402
     filter_candidates_by_global_navigation_reachability,
     filter_fused_candidates_with_global_bev,
     filter_world_candidates_by_panorama_road_mask,
+    format_agent_geometric_selection_rules,
     format_agent_rotation_policy_prompt,
-    format_agent_selection_strategy_rules,
     format_spatial_memory_prompt,
     fused_candidates_to_world,
     geometric_decision_indicates_exploration,
     global_bev_local_sampling_mask,
     merge_hsgm_fallback_candidates,
     merge_panorama_ground_fallback_candidates,
-    normalize_agent_selection_strategy,
     odometry_motion_active,
     parse_agent_candidate_choice,
     parse_agent_geometric_point,
@@ -1044,6 +1044,63 @@ def test_near_panorama_target_skips_lidar_map_projection():
     assert target["world_xyz"] == []
     assert node.detected_target is None
     assert node.panorama_detected_box["distance_band"] == "near"
+
+
+def test_autonomous_target_completion_uses_semantic_target_and_distance():
+    near = autonomous_target_completion_status(
+        {
+            "label": "饮水机",
+            "confidence": 0.92,
+            "estimated_distance_m": 1.35,
+            "distance_source": "lidar_panorama_bbox",
+        },
+        near_distance_m=2.0,
+        min_confidence=0.60,
+    )
+    assert near["complete"] is True
+    assert near["distance_m"] == 1.35
+    assert near["label"] == "饮水机"
+    assert near["reason"] == "target_already_in_safe_observation_range"
+
+    observed_indoor = autonomous_target_completion_status(
+        {
+            "label": "饮水机",
+            "confidence": 0.95,
+            "estimated_distance_m": 2.5,
+            "distance_source": "vlm_estimated",
+        }
+    )
+    assert observed_indoor["complete"] is True
+    assert observed_indoor["distance_m"] == 2.5
+
+    far = autonomous_target_completion_status(
+        {
+            "label": "饮水机",
+            "confidence": 0.92,
+            "detection_range_m": 3.4,
+        }
+    )
+    assert far["complete"] is False
+    assert far["reason"] == "target_outside_observation_distance"
+
+    low_confidence = autonomous_target_completion_status(
+        {
+            "label": "饮水机",
+            "confidence": 0.45,
+            "estimated_distance_m": 1.0,
+        }
+    )
+    assert low_confidence["complete"] is False
+    assert low_confidence["reason"] == "confidence_below_threshold"
+
+    no_distance = autonomous_target_completion_status(
+        {
+            "label": "饮水机",
+            "confidence": 0.95,
+        }
+    )
+    assert no_distance["complete"] is False
+    assert no_distance["reason"] == "distance_unavailable"
 
 
 def test_publish_result_separates_target_object_and_safe_observation_marker():
@@ -2320,52 +2377,17 @@ def test_agent_geometric_choice_is_validated_before_world_mapping():
     assert invalid["error"] == "geometric_point_too_far"
 
 
-def test_agent_selection_strategy_restricts_route_source_and_prompt():
-    assert normalize_agent_selection_strategy("geometry-map") == "geometric"
-    assert (
-        normalize_agent_selection_strategy("discrete-candidates")
-        == "candidates"
-    )
+def test_agent_selection_is_fixed_to_geometry_map():
     (
-        strategy,
         geometric_rule,
         geometric_json,
         geometric_note,
-    ) = format_agent_selection_strategy_rules("geometric")
-    assert strategy == "geometric"
-    assert "只允许" not in geometric_rule
+    ) = format_agent_geometric_selection_rules()
+    assert "固定使用几何地图选点" in geometric_rule
     assert 'route_source="geometric"' in geometric_rule
     assert 'route_source="panorama_road"' in geometric_rule
     assert '"route_source":"panorama_road"' in geometric_json
-    assert "不要返回 P# 作为离散候选目标" in geometric_note
-
-    (
-        strategy,
-        candidate_rule,
-        candidate_json,
-        candidate_note,
-    ) = format_agent_selection_strategy_rules("candidates")
-    assert strategy == "candidates"
-    assert 'route_source="panorama"' in candidate_rule
-    assert 'candidate_id' in candidate_json
-    assert "禁止返回 route_source=\"geometric\"" in candidate_rule
-    assert "不要返回 geometric_x/geometric_y" in candidate_note
-
-    geometric_decision = {
-        "route_source": "geometric",
-        "geometric_x": 0.60,
-        "geometric_y": 0.50,
-    }
-    rejected = validate_agent_selection_decision(
-        geometric_decision,
-        [{"id": 1, "world_x": 1.0, "world_y": 0.0}],
-        [],
-        None,
-        None,
-        [],
-        selection_strategy="candidates",
-    )
-    assert rejected["error"].startswith("当前是离散候选点模式")
+    assert "不要返回 P# 作为常规离散候选目标" in geometric_note
 
     rejected_candidate = validate_agent_selection_decision(
         {"route_source": "hsgm", "candidate_id": 1},
@@ -2374,10 +2396,9 @@ def test_agent_selection_strategy_restricts_route_source_and_prompt():
         None,
         None,
         [],
-        selection_strategy="geometric",
     )
     assert rejected_candidate["error"].startswith(
-        "当前是几何地图点模式"
+        "自主导航固定使用几何地图选点"
     )
 
     accepted_candidate = validate_agent_selection_decision(
@@ -2387,7 +2408,7 @@ def test_agent_selection_strategy_restricts_route_source_and_prompt():
         None,
         None,
         [],
-        selection_strategy="candidates",
+        allow_validated_candidate=True,
     )
     assert accepted_candidate["error"] == ""
 
@@ -2532,13 +2553,12 @@ def test_hsgm_agent_copy_labels_candidates_with_h_prefix():
     assert np.count_nonzero(annotated[45:75, 65:95]) > 0
 
 
-def test_agent_query_selects_geometric_point_or_discrete_candidate():
+def test_agent_query_uses_geometric_point_with_candidate_fallback():
     def run_query(
         route_source,
         first_decision=None,
         rotation_budget=None,
         exploration=False,
-        selection_strategy=None,
         second_decision=None,
         fallback_decision=None,
         include_candidates=True,
@@ -2558,8 +2578,6 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
             agent_max_consecutive_rotations=1,
             agent_max_consecutive_rotation_deg=120.0,
         )
-        if selection_strategy is not None:
-            node.action_selection_strategy = selection_strategy
         header = Header(stamp=Time(sec=100, nanosec=0))
         hsgm_candidate = {
             "id": 2,
@@ -2904,37 +2922,58 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         == "ROAD"
     )
 
-    panorama_node, panorama_result, calls = run_query("panorama")
-    assert panorama_result["route_source"] == "panorama"
-    assert panorama_result["selected_map_source"] == "panorama"
-    assert panorama_result["global_plan"]["source"] == "bev_geometric_astar"
-    assert panorama_result["global_plan"]["waypoint_xy"]
-    assert (
-        panorama_result["target_source"]
-        == "agent_panorama_waypoint"
+    _, near_target_result, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 0.54,
+            "geometric_y": 0.50,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.8,
+            "reason": "看到饮水机但继续选点",
+            "detected_target": {
+                "label": "饮水机",
+                "confidence": 0.95,
+                "bbox_norm": [0.20, 0.25, 0.34, 0.70],
+                "estimated_distance_m": 2.5,
+            },
+        },
     )
-    assert panorama_node.hsgm_display_target == (3.0, 1.0)
+    assert calls == 1
+    assert near_target_result["mission_complete"] is True
+    assert near_target_result["current_safe_observation"] is True
     assert (
-        panorama_node.selected_panorama_target["candidate_id"]
-        == 5
+        near_target_result["target_source"]
+        == "near_target_already_observed"
     )
+    assert (
+        near_target_result["mission_completion_source"]
+        == "panorama_target_observation"
+    )
+    assert near_target_result["detected_target"]["label"] == "饮水机"
+    assert near_target_result["target_distance_m"] == 2.5
 
-    _, corrected_result, calls = run_query(
-        "panorama",
+    _, corrected_candidate, calls = run_query(
+        "geometric",
         first_decision={
             "walkable": True,
             "route_source": "panorama",
-            "candidate_id": 99,
+            "candidate_id": 5,
             "action": "none",
             "backup_required": False,
             "mission_complete": False,
             "confidence": 0.4,
-            "reason": "错误编号",
+            "reason": "尝试把P#作为常规目标",
         },
     )
     assert calls == 2
-    assert corrected_result["candidate_id"] == 5
-    assert corrected_result["selected_map_source"] == "panorama"
+    assert corrected_candidate["route_source"] == "geometric"
+    assert corrected_candidate["selected_map_source"] == (
+        "geometric_global_bev"
+    )
 
     _, corrected_geometric, calls = run_query(
         "geometric",
@@ -3005,7 +3044,6 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         first_decision=unknown_decision,
         second_decision=unknown_decision,
         fallback_decision=fallback_candidate,
-        selection_strategy="geometric",
     )
     assert calls == 3
     assert candidate_fallback["walkable"] is True
@@ -3015,18 +3053,14 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         candidate_fallback["selection_fallback"]["resolution"]
         == "vlm_candidate"
     )
-    assert (
-        candidate_fallback["agent_next_selection_strategy"]
-        == "geometric"
-    )
-    assert fallback_node.action_selection_strategy == "geometric"
+    assert "agent_next_selection_strategy" not in candidate_fallback
+    assert not hasattr(fallback_node, "action_selection_strategy")
 
     program_node, program_fallback, calls = run_query(
         "geometric",
         first_decision=unknown_decision,
         second_decision=unknown_decision,
         fallback_decision=unknown_decision,
-        selection_strategy="geometric",
     )
     assert calls == 3
     assert program_fallback["walkable"] is True
@@ -3035,7 +3069,6 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         program_fallback["selection_fallback"]["resolution"]
         == "program_validated_candidate"
     )
-    assert program_node.action_selection_strategy == "geometric"
 
     recovery_error_node, recovery_error_fallback, calls = run_query(
         "geometric",
@@ -3044,7 +3077,6 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         fallback_decision=RuntimeError(
             "transient malformed candidate recovery response"
         ),
-        selection_strategy="geometric",
     )
     assert calls == 3
     assert recovery_error_fallback["walkable"] is True
@@ -3053,16 +3085,11 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         recovery_error_fallback["selection_fallback"]["resolution"]
         == "program_validated_candidate"
     )
-    assert (
-        recovery_error_node.action_selection_strategy
-        == "geometric"
-    )
 
     _, unavailable_fallback, calls = run_query(
         "geometric",
         first_decision=unknown_decision,
         second_decision=unknown_decision,
-        selection_strategy="geometric",
         include_candidates=False,
     )
     assert calls == 2
@@ -3079,7 +3106,7 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
     )
 
     _, forced_result, calls = run_query(
-        "panorama",
+        "geometric",
         first_decision={
             "walkable": False,
             "action": "rotate",
@@ -3093,7 +3120,7 @@ def test_agent_query_selects_geometric_point_or_discrete_candidate():
         rotation_budget=(1, 60.0),
     )
     assert calls == 1
-    assert forced_result["route_source"] == "panorama"
+    assert forced_result["route_source"] == "geometric"
     assert forced_result["rotation_limit_fallback"] is True
     assert forced_result["action"] == "none"
 
@@ -3647,6 +3674,7 @@ def test_hsgm_agent_candidate_gets_global_bev_a_star_plan():
         layout,
         [],
         global_robot_radius_m=0.12,
+        allow_validated_candidate=True,
     )
 
     assert error == ""
@@ -3693,6 +3721,7 @@ def test_candidate_validation_uses_scan_fallback_when_global_map_is_incomplete()
         layout,
         [],
         allow_global_route_fallback=True,
+        allow_validated_candidate=True,
     )
     strict = validate_agent_selection_decision(
         decision,
@@ -3702,6 +3731,7 @@ def test_candidate_validation_uses_scan_fallback_when_global_map_is_incomplete()
         layout,
         [],
         allow_global_route_fallback=False,
+        allow_validated_candidate=True,
     )
 
     assert accepted["error"] == ""
@@ -4970,6 +5000,42 @@ def test_query_worker_auto_approves_valid_unlocked_goal():
     assert node.busy is False
 
 
+def test_query_worker_finishes_auto_after_panorama_target_completion():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.task_generation = 1
+    node.busy = True
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.navigation_instruction = "找到饮水机"
+    node.args = SimpleNamespace(lock_target=True)
+    node.query = lambda *args, **kwargs: {
+        "ok": True,
+        "walkable": False,
+        "action": "mission_complete",
+        "mission_complete": True,
+        "current_safe_observation": True,
+        "target_source": "near_target_already_observed",
+        "reason": "已通过全景确认饮水机，当前位置属于安全观察范围",
+    }
+    node.prepare_autonomous_safe_observation = lambda result: result
+    node.finish_auto = MagicMock()
+    node.publish_result = MagicMock()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+
+    node.query_worker("image", "header", "camera", generation=1)
+
+    node.finish_auto.assert_called_once_with(
+        "自主导航任务完成",
+        completed=True,
+    )
+    node.publish_result.assert_called_once()
+    assert node.busy is False
+
+
 def test_query_worker_retries_transient_observation_instead_of_stopping_auto():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.lock = threading.Lock()
@@ -5671,7 +5737,19 @@ def test_removed_navigation_mode_commands_are_ignored():
             )
         )
 
+    node.approval_callback(
+        SimpleNamespace(
+            data=json.dumps(
+                {
+                    "command": "action_selection_strategy",
+                    "strategy": "candidates",
+                }
+            )
+        )
+    )
+
     assert node.selection_mode == "agent"
+    assert not hasattr(node, "action_selection_strategy")
 
 
 def test_removed_start_stop_and_preview_commands_do_not_change_task_state():

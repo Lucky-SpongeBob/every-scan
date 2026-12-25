@@ -312,10 +312,15 @@ sender uses the latency guard from
 The VLM control panel has one fixed navigation mode, `自主导航`; the former
 manual `前视相机`, `Semantic-Geometric Global BEV`, `全景相机`, and
 `融合局部 BEV` navigation-mode selector and their independent query paths
-were removed. The autonomous agent still consumes the current front camera,
-panorama, Geometric Global BEV and Semantic-Geometric Global BEV together.
-The fused local BEV remains an internal observation source for panorama
-candidates rather than a separate user-selectable mode.
+were removed. Selection is also fixed to `几何地图选点`; the RViz
+`选点方式：几何地图点/离散候选点` toggle and its
+`action_selection_strategy` command were removed. Normal Agent decisions use
+the panorama road-to-geometry mapping or a free point on Geometric Global BEV.
+Validated `P#` candidates remain only as an automatic one-cycle safety
+fallback after repeated invalid geometric selections. The autonomous agent
+still consumes the current front camera, panorama, and Geometric Global BEV
+together. The fused local BEV remains an internal observation source for
+panorama candidates rather than a separate user-selectable mode.
 
 For autonomous navigation, the VLM node builds a new, stateless local BEV
 from the current panorama RGB, current dual-LiDAR cloud, and current local
@@ -546,15 +551,19 @@ normalized panorama bounding box in the same VLM response and keeps that box
 on the live panorama overlay. Target distance is estimated first from current
 LiDAR points projected inside that panorama box, with the VLM's
 `estimated_distance_m` as fallback. Objects at or below
-`SCAN_PANORAMA_TARGET_NEAR_DISTANCE` (default `2.0 m`) are reported as already
+`SCAN_PANORAMA_TARGET_NEAR_DISTANCE` (default `3.0 m`) are reported as already
 found: the box remains visible, but no radar/global-BEV projection, `OBSERVE`
 goal or SCAN approval is created. This avoids the floor-ray error for nearby
 objects on desks and tables, where the box-bottom ray would otherwise pass
 through the tabletop and intersect distant floor. For farther targets, the box
 bearing is combined with the measured range to place the ground footprint; a
-connected, collision-free route candidate is then selected as the green
+connected, collision-free route candidate is selected as the green
 `OBSERVE` goal, preferring a `1.10 m` standoff while enforcing at least
-`0.70 m` target clearance. Tune these with
+`0.70 m` target clearance. This near-target completion rule applies to both
+the standalone object-search button and ordinary single-target autonomous
+navigation: once the requested object is visibly confirmed inside the safe
+observation range, the program ends autonomous navigation even if the model
+also returned another road point. Tune distance and clearance with
 `SCAN_PANORAMA_TARGET_STANDOFF` and
 `SCAN_PANORAMA_TARGET_MIN_CLEARANCE`; confidence and projection range are
 controlled by `SCAN_PANORAMA_TARGET_MIN_CONFIDENCE` (default `0.60`) and

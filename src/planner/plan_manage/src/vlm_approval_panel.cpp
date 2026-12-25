@@ -99,16 +99,6 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   instruction_row->addWidget(instruction_input_, 1);
   navigation_layout->addLayout(instruction_row);
 
-  action_selection_strategy_button_ = new QPushButton(
-    "选点方式：几何地图点", this);
-  action_selection_strategy_button_->setStyleSheet(
-    "QPushButton { background-color: #315f7a; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  action_selection_strategy_button_->setToolTip(
-    "点击切换自主导航的下一步选点方式：几何地图自由点或离散候选点。"
-    "切换后从下一轮 VLM 决策开始生效。");
-  navigation_layout->addWidget(action_selection_strategy_button_);
-
   instruction_status_label_ = new QLabel("当前指令：无", this);
   instruction_status_label_->setWordWrap(true);
   navigation_layout->addWidget(instruction_status_label_);
@@ -257,8 +247,6 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::rotateRight30);
   connect(instruction_start_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::startInstructionNavigation);
-  connect(action_selection_strategy_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::selectionStrategyToggled);
   connect(bev_click_clear_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::clearBevClick);
   connect(object_search_button_, &QPushButton::clicked,
@@ -284,7 +272,6 @@ void VlmApprovalPanel::onInitialize()
     rotate_left_button_->setEnabled(false);
     rotate_right_button_->setEnabled(false);
     instruction_input_->setEnabled(false);
-    action_selection_strategy_button_->setEnabled(false);
     instruction_start_button_->setEnabled(false);
     object_search_input_->setEnabled(false);
     object_search_button_->setEnabled(false);
@@ -393,7 +380,6 @@ void VlmApprovalPanel::onInitialize()
   rotate_left_button_->setEnabled(true);
   rotate_right_button_->setEnabled(true);
   instruction_input_->setEnabled(true);
-  action_selection_strategy_button_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
   object_search_input_->setEnabled(true);
   object_search_button_->setEnabled(true);
@@ -922,35 +908,6 @@ void VlmApprovalPanel::findObject()
   status_label_->setText(
     "先检查当前全景；找到目标或未找到后选中探索点，"
     "都需要点击批准后才会移动。");
-}
-
-void VlmApprovalPanel::selectionStrategyToggled()
-{
-  const std::string next_strategy =
-    action_selection_strategy_ == "geometric"
-    ? "candidates"
-    : "geometric";
-  Json::Value payload;
-  payload["command"] = "action_selection_strategy";
-  payload["strategy"] = next_strategy;
-  Json::StreamWriterBuilder builder;
-  builder["indentation"] = "";
-  publishCommand(Json::writeString(builder, payload));
-
-  action_selection_strategy_ = next_strategy;
-  if (action_selection_strategy_ == "geometric") {
-    action_selection_strategy_button_->setText(
-      "选点方式：几何地图点");
-    status_label_->setText(
-      "已切换为几何地图选点：VLM 将在几何全局 BEV 的连通路面上"
-      "选择自由点，并把最终目标标回几何地图；下一轮决策生效。");
-  } else {
-    action_selection_strategy_button_->setText(
-      "选点方式：离散候选点");
-    status_label_->setText(
-      "已切换为离散候选点模式：VLM 只能选择图中实际存在的 H#/P#；"
-      "下一轮决策生效。");
-  }
 }
 
 void VlmApprovalPanel::publishBevGoalMarker(
@@ -1503,18 +1460,6 @@ void VlmApprovalPanel::refreshAutoStatus()
     root.get("front_min_safe_distance_m", 0.4).asDouble();
   const bool front_too_close =
     root.get("front_too_close", false).asBool();
-  const std::string selection_strategy =
-    root.get("action_selection_strategy", "").asString();
-  if (
-    selection_strategy == "geometric" ||
-    selection_strategy == "candidates")
-  {
-    action_selection_strategy_ = selection_strategy;
-    action_selection_strategy_button_->setText(
-      selection_strategy == "geometric"
-      ? QString("选点方式：几何地图点")
-      : QString("选点方式：离散候选点"));
-  }
   const std::string message =
     root.get("auto_message", "").asString();
   QString message_text = QString::fromStdString(message);

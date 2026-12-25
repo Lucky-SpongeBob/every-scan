@@ -384,84 +384,24 @@ def format_agent_rotation_policy_prompt(policy):
     )
 
 
-AGENT_SELECTION_STRATEGIES = ("geometric", "candidates")
-
-
-def normalize_agent_selection_strategy(value, default=""):
-    """Normalize the RViz action-selection strategy."""
-    text = str(value or "").strip().lower().replace("-", "_")
-    if text in ("geometric", "geometry", "map", "geometry_map"):
-        return "geometric"
-    if text in (
-        "candidates",
-        "candidate",
-        "discrete",
-        "discrete_candidates",
-    ):
-        return "candidates"
-    return default
-
-
-def format_agent_selection_strategy_rules(strategy):
-    """Return the strategy rule, JSON example and output note for an Agent."""
-    normalized = normalize_agent_selection_strategy(strategy)
-    if normalized == "candidates":
-        rule = (
-            "本轮用户在 RViz 中选择了“离散候选点”模式。未完成目标且"
-            "需要移动时，只能选择图中实际存在的 P# 离散候选："
-            '返回 route_source="panorama"，candidate_id 只填写编号整数。'
-            "本轮禁止返回 route_source=\"geometric\"，也不要输出 "
-            "geometric_x、geometric_y 或全景自由选点。几何图仍用于核对"
-            "道路连通性、障碍和候选位置，但不能自由标点。如果候选集中"
-            "没有可推进目标的点，返回 rotate 或 backup。"
-        )
-        candidate_json = (
-            '{"walkable":true,"route_source":"panorama","candidate_id":3,'
-            '"action":"none","backup_required":false,'
-            '"mission_complete":false,"confidence":0.8,'
-            '"reason":"20字内中文原因"}'
-        )
-        output_note = (
-            "当前是离散候选点模式：只返回实际存在的 P#，"
-            "不要返回 geometric_x/geometric_y、图片像素或世界坐标。"
-        )
-        return normalized, rule, candidate_json, output_note
-    if normalized == "geometric":
-        rule = (
-            "本轮用户在 RViz 中选择了“几何地图点”模式。未完成目标且"
-            "需要移动时，优先从 IMAGE 3 PANORAMA 的半透明绿色道路层"
-            "选择一个清晰、位于道路内部且能推进目标的自由点，返回 "
-            'route_source="panorama_road"、panorama_x 和 panorama_y。'
-            "panorama_x/y 以整张等距柱状全景为坐标范围：左上(0,0)、"
-            "右下(1,1)，x 向右增大、y 向下增大；选点必须落在绿色道路"
-            "区域内部，不要只选道路边缘。程序会用相机标定把该像素射线"
-            "与地面相交，精确换算到机器人坐标和固定世界坐标，再映射到"
-            "几何全局 BEV 并执行连通性与障碍净空检查；全局 A* 优先"
-            "提供引导路径，累计图暂时不完整时交给 SCAN 最终规划。"
-            "若全景绿色道路不适合当前目标或没有清晰可选点，也可以直接"
-            "在 IMAGE 2 GEOMETRIC GLOBAL BEV 的浅灰色机器人连通道路内部"
-            '选点，返回 route_source="geometric" 以及方形地图边框内的 '
-            "geometric_x、geometric_y。P# 可用于辅助核对，但本轮不得把"
-            ' route_source="panorama" 作为离散候选目标。只有全景绿色'
-            "路面和几何地图都没有可安全移动的点时，才返回 rotate 或"
-            " backup。"
-        )
-        candidate_json = (
-            '{"walkable":true,"route_source":"panorama_road",'
-            '"panorama_x":0.52,"panorama_y":0.64,"action":"none",'
-            '"backup_required":false,"mission_complete":false,'
-            '"confidence":0.8,"reason":"20字内中文原因"}'
-        )
-        output_note = (
-            "当前是几何地图点模式：优先生成 route_source=panorama_road "
-            "及绿色路面内的 panorama_x/panorama_y；也可直接返回 "
-            "route_source=geometric 和方形图框内的 geometric_x/"
-            "geometric_y。不要返回 P# 作为离散候选目标。"
-        )
-        return normalized, rule, candidate_json, output_note
+def format_agent_geometric_selection_rules():
+    """Return the fixed geometric-map selection rules for the Agent."""
     rule = (
-        "未指定额外选点偏好。优先从全景绿色道路层选择 panorama_road，"
-        "其次是几何全局 BEV 自由点；需要离散候选时只能选择实际存在的 P#。"
+        "自主导航固定使用几何地图选点。未完成目标且需要移动时，优先从 "
+        "IMAGE 3 PANORAMA 的半透明绿色道路层选择一个清晰、位于道路"
+        "内部且能推进目标的自由点，返回 route_source=\"panorama_road\"、"
+        "panorama_x 和 panorama_y。panorama_x/y 以整张等距柱状全景为"
+        "坐标范围：左上(0,0)、右下(1,1)，x 向右增大、y 向下增大；选点"
+        "必须落在绿色道路区域内部，不要只选道路边缘。程序会用相机"
+        "标定把该像素射线与地面相交，精确换算到机器人坐标和固定世界"
+        "坐标，再映射到几何全局 BEV 并执行连通性与障碍净空检查；全局"
+        " A* 优先提供引导路径，累计图暂时不完整时交给 SCAN 最终规划。"
+        "若全景绿色道路不适合当前目标或没有清晰可选点，也可以直接在 "
+        "IMAGE 2 GEOMETRIC GLOBAL BEV 的浅灰色机器人连通道路内部选点，"
+        "返回 route_source=\"geometric\" 以及方形地图边框内的 "
+        "geometric_x、geometric_y。P# 只用于辅助核对，不得把 "
+        "route_source=\"panorama\" 作为常规离散候选目标。只有全景绿色"
+        "路面和几何地图都没有可安全移动的点时，才返回 rotate 或 backup。"
     )
     candidate_json = (
         '{"walkable":true,"route_source":"panorama_road",'
@@ -470,10 +410,12 @@ def format_agent_selection_strategy_rules(strategy):
         '"confidence":0.8,"reason":"20字内中文原因"}'
     )
     output_note = (
-        "优先返回 panorama_road 全景绿色道路点或 geometric 自由点；"
-        "离散候选只允许实际存在的 P#。不要返回世界坐标。"
+        "固定使用几何地图选点：优先返回 route_source=panorama_road 及"
+        "绿色路面内的 panorama_x/panorama_y；也可直接返回 "
+        "route_source=geometric 和方形图框内的 geometric_x/geometric_y。"
+        "不要返回 P# 作为常规离散候选目标，也不要返回世界坐标。"
     )
-    return "", rule, candidate_json, output_note
+    return rule, candidate_json, output_note
 
 
 def build_agent_candidate_fallback_prompt(
@@ -484,9 +426,9 @@ def build_agent_candidate_fallback_prompt(
     """Override geometric selection for one validated candidate recovery."""
     return (
         prompt
-        + "\n\n【安全候选恢复，覆盖前文的选点方式】"
+        + "\n\n【安全候选恢复，临时覆盖本轮常规几何选点】"
         "模型连续两次未能给出通过安全校验的选点，最后错误为：%s。"
-        "本轮临时切换为从已验证候选中恢复，不再输出 "
+        "本轮临时改为从已验证候选中恢复，不再输出 "
         "route_source=geometric。"
         "当前可用的已验证全景候选 P#=%s。"
         "请结合当前全景和几何地图，从这些真实存在的 P# 候选里选择"
@@ -494,8 +436,8 @@ def build_agent_candidate_fallback_prompt(
         'route_source="panorama" 及 candidate_id。'
         "候选已经通过当前帧连通性、障碍净空和历史重复过滤；"
         "全局 A* 只用于优先规划路线，不应因累计图暂时缺路拒绝这些候选。"
-        "不要自创编号或输出坐标。本轮只是临时恢复，下一轮会恢复原先的"
-        "地图选点方式。只有确实没有可执行候选时才返回 rotate 或 backup。"
+        "不要自创编号或输出坐标。本轮只是临时恢复，下一轮会恢复固定的"
+        "几何地图选点。只有确实没有可执行候选时才返回 rotate 或 backup。"
         "\n严格只输出 JSON，例如："
         '{"walkable":true,"route_source":"panorama",'
         '"candidate_id":1,"action":"none",'
@@ -2050,7 +1992,7 @@ def validate_agent_selection_decision(
     geometric_snap_max_m=0.0,
     global_robot_radius_m=0.12,
     allow_global_route_fallback=True,
-    selection_strategy="",
+    allow_validated_candidate=False,
     panorama_road_resolver=None,
 ):
     """Validate one Agent route choice before action/coordinate handling."""
@@ -2061,22 +2003,16 @@ def validate_agent_selection_decision(
         "candidate": None,
         "error": "",
     }
-    strategy = normalize_agent_selection_strategy(selection_strategy)
-    if strategy == "candidates" and route_source not in (
-        "hsgm",
-        "panorama",
+    validated_candidate = bool(
+        allow_validated_candidate
+        and route_source in ("hsgm", "panorama")
+    )
+    if (
+        not validated_candidate
+        and route_source not in ("geometric", "panorama_road")
     ):
         result["error"] = (
-            "当前是离散候选点模式，禁止使用 route_source=%s；"
-            "必须选择实际存在的 P#" % (route_source or "空")
-        )
-        return result
-    if strategy == "geometric" and route_source not in (
-        "geometric",
-        "panorama_road",
-    ):
-        result["error"] = (
-            "当前是几何地图点模式，禁止使用 route_source=%s；"
+            "自主导航固定使用几何地图选点，禁止使用 route_source=%s；"
             "必须选择全景绿色道路映射点或几何地图上的可通行点"
             % (route_source or "空")
         )
@@ -2289,6 +2225,85 @@ def parse_panorama_target_detection(
             3,
         )
     return detection
+
+
+def autonomous_target_completion_status(
+    detected_target,
+    *,
+    near_distance_m=3.0,
+    min_confidence=0.60,
+):
+    """Decide whether a panorama target is already safely observable."""
+    summary = {
+        "complete": False,
+        "reason": "target_unavailable",
+        "label": "",
+        "confidence": 0.0,
+        "distance_m": None,
+        "distance_source": "",
+    }
+    if not isinstance(detected_target, dict):
+        return summary
+    label = str(detected_target.get("label", "") or "").strip()
+    if not label:
+        return summary
+    try:
+        confidence = float(detected_target.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        return summary
+    if not math.isfinite(confidence):
+        return summary
+    confidence = max(0.0, min(1.0, confidence))
+    summary.update(
+        {
+            "label": label,
+            "confidence": round(confidence, 4),
+            "reason": "confidence_below_threshold",
+        }
+    )
+    if confidence < float(min_confidence):
+        return summary
+
+    distance_m = None
+    distance_source = ""
+    for key, source in (
+        ("estimated_distance_m", "estimated_distance"),
+        ("detection_range_m", "detection_range"),
+    ):
+        try:
+            value = float(detected_target.get(key))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and 0.05 <= value <= 50.0:
+            distance_m = value
+            distance_source = str(
+                detected_target.get("distance_source") or source
+            )
+            break
+    if distance_m is None:
+        summary["reason"] = "distance_unavailable"
+        return summary
+
+    maximum = float(near_distance_m)
+    summary.update(
+        {
+            "distance_m": round(distance_m, 3),
+            "distance_source": distance_source,
+        }
+    )
+    if not math.isfinite(maximum) or maximum <= 0.0:
+        summary["reason"] = "invalid_observation_distance"
+        return summary
+    if distance_m > maximum + 1e-9:
+        summary["reason"] = "target_outside_observation_distance"
+        return summary
+    summary.update(
+        {
+            "complete": True,
+            "reason": "target_already_in_safe_observation_range",
+        }
+    )
+    return summary
 
 
 def parse_object_search_response(
@@ -4476,7 +4491,6 @@ class VlmPixelShadow(Node):
         self.last_subtask_result = ""
         self.last_subtask_front_clearance = None
         self.selection_mode = "agent"
-        self.action_selection_strategy = "geometric"
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.panorama_calibration = None
@@ -6074,7 +6088,7 @@ class VlmPixelShadow(Node):
             getattr(
                 self.args,
                 "panorama_target_near_distance_m",
-                2.0,
+                3.0,
             )
         )
         if (
@@ -6221,7 +6235,7 @@ class VlmPixelShadow(Node):
             getattr(
                 self.args,
                 "panorama_target_near_distance_m",
-                2.0,
+                3.0,
             )
         )
         distance_band = (
@@ -6286,6 +6300,7 @@ class VlmPixelShadow(Node):
                     distance_estimate.get("source", "unknown")
                 ),
                 "distance_band": distance_band,
+                "near_target": distance_band == "near",
                 "panorama_frame_stamp_ns": detection_stamp,
                 "observations": observations,
                 "updated_unix_time": now,
@@ -6328,7 +6343,8 @@ class VlmPixelShadow(Node):
             wake_event.set()
         self.get_logger().info(
             "Panorama target mapped to LiDAR map: %s bbox=%s "
-            "world=[%.3f, %.3f, %.3f] range=%.2fm confidence=%.2f"
+            "world=[%.3f, %.3f, %.3f] range=%.2fm source=%s "
+            "confidence=%.2f"
             % (
                 target["label"],
                 target["bbox_norm"],
@@ -6336,6 +6352,7 @@ class VlmPixelShadow(Node):
                 target["world_xyz"][1],
                 target["world_xyz"][2],
                 detection_range,
+                target["distance_source"],
                 target["confidence"],
             )
         )
@@ -13419,14 +13436,6 @@ class VlmPixelShadow(Node):
                     < self.args.front_min_safe_distance
                 ),
                 "selection_mode": self.selection_mode,
-                "action_selection_strategy": normalize_agent_selection_strategy(
-                    getattr(
-                        self,
-                        "action_selection_strategy",
-                        "geometric",
-                    ),
-                    "geometric",
-                ),
                 "candidate_history_filter": dict(
                     getattr(
                         self,
@@ -15343,49 +15352,6 @@ class VlmPixelShadow(Node):
         if command == "find_object":
             self.start_object_search(object_name)
             return
-        if command == "action_selection_strategy":
-            strategy = normalize_agent_selection_strategy(
-                payload.get(
-                    "strategy",
-                    payload.get("mode", ""),
-                )
-            )
-            if strategy not in AGENT_SELECTION_STRATEGIES:
-                self.status_pub.publish(
-                    String(
-                        data=json.dumps(
-                            {
-                                "ok": False,
-                                "error": (
-                                    "选点方式只能是 geometric（几何地图点）"
-                                    "或 candidates（离散候选点）"
-                                ),
-                                "approval_required": False,
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                )
-                return
-            with self.lock:
-                self.action_selection_strategy = strategy
-            self.publish_auto_status(force=True)
-            self.status_pub.publish(
-                String(
-                    data=json.dumps(
-                        {
-                            "ok": True,
-                            "action_selection_strategy": strategy,
-                            "approval_required": False,
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            )
-            self.get_logger().info(
-                "VLM action selection strategy: %s" % strategy
-            )
-            return
         if command == "mission_start":
             if not instruction:
                 self.get_logger().warning(
@@ -15687,15 +15653,6 @@ class VlmPixelShadow(Node):
             # Autonomous navigation is the only exposed navigation mode.
             # Keep the label at the reasoning/status protocol boundary.
             selection_mode = "agent"
-            action_selection_strategy = (
-                normalize_agent_selection_strategy(
-                    getattr(
-                        self,
-                        "action_selection_strategy",
-                        "",
-                    )
-                )
-            )
             latest_odom = self.latest_odom
             auto_active = bool(
                 getattr(self, "auto_active", False)
@@ -16147,8 +16104,10 @@ class VlmPixelShadow(Node):
             ]
             if panorama_ids:
                 panorama_availability = (
-                    "当前可选的共享候选编号是 %s：P# 在前置相机可见范围内、"
-                    "全景和几何全局 BEV 中使用同一编号并对应同一物理点。"
+                    "当前用于跨图核对的共享候选编号是 %s：P# 在前置"
+                    "相机可见范围内、全景和几何全局 BEV 中使用同一编号"
+                    "并对应同一物理点；它们只用于辅助核对，不是常规"
+                    "选点目标。"
                     % ", ".join(
                         "P%d" % value for value in panorama_ids
                     )
@@ -16156,21 +16115,18 @@ class VlmPixelShadow(Node):
             elif panorama_snapshot is not None:
                 panorama_availability = (
                     "当前全景画面没有满足连通性、净空和间隔要求的 "
-                    "P 候选点。"
+                    "P 候选点，但仍应进行几何地图选点。"
                 )
             else:
                 panorama_availability = (
-                    "当前帧全景候选不可用，不得返回 "
-                    "route_source=panorama。"
+                    "当前帧全景候选不可用；不得声称画面中存在 P#，"
+                    "应优先选择几何地图中的安全连通路面点。"
                 )
             (
-                action_selection_strategy,
                 strategy_rule,
                 candidate_json,
                 output_note,
-            ) = format_agent_selection_strategy_rules(
-                action_selection_strategy
-            )
+            ) = format_agent_geometric_selection_rules()
             selection_rule = (
                 "你是机械狗的自主导航 Agent。用户自然语言指令是最高层"
                 "任务目标。每轮恰好输入三张图：IMAGE 1 前置相机、"
@@ -16195,7 +16151,7 @@ class VlmPixelShadow(Node):
                 "后端会按标定把像素精确映射到机器人坐标、世界坐标和"
                 "几何 BEV；3) 如果全景绿色区域没有适合推进目标的点，"
                 "直接在几何 BEV 方形图框的浅灰连通道路内部选择 geometric "
-                "点；4) 只有在当前选点方式允许时才选择实际存在的 P#。"
+                "点。P# 只用于跨图核对，不能作为常规选点目标。"
             "所有选点最终都由后端映射到几何 BEV 并执行连通性、"
             "障碍净空和距离检查；全局 A* 优先给路线建议，其历史地图"
             "暂时不完整时交给 SCAN 局部规划器完成最终碰撞检查。"
@@ -16245,7 +16201,7 @@ class VlmPixelShadow(Node):
             "物体或路面在固定世界中哪里、是否与机器人连通、沿路是否"
             "有障碍”。相同 P# 在三张图中编号相同且表示同一个物理点。"
             "panorama_road 的 panorama_x/y 是全景像素位置，不是世界"
-            "坐标；panorama 的 candidate_id 才是 P# 编号；geometric_x/y "
+            "坐标；P# 仅用于跨图核对，不是常规选点格式；geometric_x/y "
             "是几何图方形边框内的坐标。后端会拒绝不在绿色路面、不能"
             "映射到几何道路或没有净空的点；全局 A* 只作优先路线建议，"
             "历史全局图暂时缺少连接时仍由 SCAN 对已通过当前场景检查的点"
@@ -16254,6 +16210,13 @@ class VlmPixelShadow(Node):
         )
         panorama_target_rule = ""
         if panorama_rule:
+            near_target_distance_m = float(
+                getattr(
+                    self.args,
+                    "panorama_target_near_distance_m",
+                    3.0,
+                )
+            )
             panorama_target_rule = (
                 "\n目标检测输出（仅针对附带的 PANORAMA 图像）：如果用户指令"
                 "要求寻找、前往或靠近某个具体物体，并且该物体清晰出现在"
@@ -16267,12 +16230,13 @@ class VlmPixelShadow(Node):
                 "与用户指令一致、简短的中文名称。若目标被完全遮挡、当前"
                 "不可见，或用户只是在要求普通道路导航，则返回 "
                 "detected_target=null，绝不能猜测。正常选路 JSON 的"
-                " route_source/action 等字段必须保留；选离散候选时保留"
-                "candidate_id，选全景绿色道路点时保留 panorama_x/"
+                " route_source/action 等字段必须保留；选全景绿色道路点时"
+                "保留 panorama_x/"
                 "panorama_y，选几何地图点时保留 geometric_x/"
                 "geometric_y。只在顶层追加目标字段，例如加入 "
                 ',"detected_target":{"label":"饮水机",'
-                '"confidence":0.95,"bbox_norm":[0.62,0.32,0.66,0.65]}。'
+                '"confidence":0.95,"bbox_norm":[0.62,0.32,0.66,0.65],'
+                '"estimated_distance_m":1.2}。'
                 "图中已有的绿色框是系统"
                 "上一帧跟踪到的目标，只能用来辅助确认，不能复制旧框；请按"
                 "当前全景重新定位。该框只用于把物体映射到雷达地图并选择"
@@ -16283,8 +16247,16 @@ class VlmPixelShadow(Node):
                 "选择几何地图自由点时要避开目标本体及其语义净空区；程序"
                 "会再次验证该点属于机器人连通的可行路面。\n"
             ) + self.target_detection_prompt_block()
+            panorama_target_rule += (
+                "\n如果当前全景已经清晰确认目标，并且目标估算距离不超过"
+                "当前安全观察距离 %.2f 米，说明机械狗已经位于附近观察"
+                "位置：必须返回 mission_complete=true、action=stop，并"
+                "保留 detected_target 和 estimated_distance_m，"
+                "不要再选择更近的道路点或继续寻找其他方向。\n"
+                % near_target_distance_m
+            )
         no_candidate_rule = (
-            "如果存在全景绿色道路点、候选点或几何地图自由点，action 返回 none，"
+            "如果存在全景绿色道路点或几何地图自由点，action 返回 none，"
             "backup_required 返回 false。如果没有任何可靠候选点，"
             "不要猜测坐标；先在几何全局 BEV 寻找并选择能离开当前"
             "位置的安全连通路面点。只有当前全景、前置相机和几何图都无法"
@@ -16314,7 +16286,7 @@ class VlmPixelShadow(Node):
             "后方候选或建议大幅掉头。"
             + output_note
             + "导航选点只接受 panorama_road 的 panorama_x/y、"
-            "geometric 的 geometric_x/y 或 panorama 的 P# candidate_id；"
+            "geometric 的 geometric_x/y；"
             "检测目标时才额外返回 detected_target.bbox_norm。"
             + "严格只输出JSON："
             + candidate_json
@@ -16354,17 +16326,7 @@ class VlmPixelShadow(Node):
                 return candidate_decision
 
             fallback = None
-            if action_selection_strategy != "geometric":
-                fallback = select_exploration_route_decision(
-                    bev_candidates,
-                    panorama_candidates,
-                    robot_pose,
-                )
-            if (
-                fallback is None
-                and action_selection_strategy != "candidates"
-                and agent_global_observations is not None
-            ):
+            if agent_global_observations is not None:
                 geometric_exploration = (
                     build_agent_exploration_candidates(
                         agent_global_observations.get(
@@ -16466,7 +16428,10 @@ class VlmPixelShadow(Node):
             )
             return fallback
 
-        def validate_agent_decision(candidate_decision, strategy=None):
+        def validate_agent_decision(
+            candidate_decision,
+            allow_candidate_fallback=False,
+        ):
             return validate_agent_selection_decision(
                 candidate_decision,
                 bev_candidates,
@@ -16505,11 +16470,7 @@ class VlmPixelShadow(Node):
                     "global_plan_robot_radius_m",
                     0.12,
                 ),
-                selection_strategy=(
-                    action_selection_strategy
-                    if strategy is None
-                    else strategy
-                ),
+                allow_validated_candidate=allow_candidate_fallback,
                 panorama_road_resolver=lambda candidate_decision: (
                     self.resolve_panorama_road_candidate(
                         candidate_decision,
@@ -16568,6 +16529,7 @@ class VlmPixelShadow(Node):
             fallback_target = self.update_detected_target_from_decision(
                 fallback_decision,
                 panorama_snapshot if panorama_rule else None,
+                accept_near_target=accept_autonomous_near_target,
             )
             fallback_decision = enforce_agent_rotation_limit(
                 fallback_decision
@@ -16622,7 +16584,7 @@ class VlmPixelShadow(Node):
                 seen.add(key)
                 validation = validate_agent_decision(
                     candidate_decision,
-                    strategy="candidates",
+                    allow_candidate_fallback=True,
                 )
                 if validation["error"]:
                     self.get_logger().warning(
@@ -16643,6 +16605,91 @@ class VlmPixelShadow(Node):
                 return candidate_decision, validation
             return None, None
 
+        accept_autonomous_near_target = bool(
+            selection_mode == "agent"
+            and navigation_instruction
+            and not subtask_active
+        )
+
+        def visual_mission_completion(
+            detected_target_value,
+            current_decision,
+            elapsed_value_ms,
+        ):
+            if (
+                not accept_autonomous_near_target
+                or not isinstance(detected_target_value, dict)
+            ):
+                return None
+            completion = autonomous_target_completion_status(
+                detected_target_value,
+                near_distance_m=float(
+                    getattr(
+                        self.args,
+                        "panorama_target_near_distance_m",
+                        3.0,
+                    )
+                ),
+                min_confidence=float(
+                    getattr(
+                        self.args,
+                        "panorama_target_min_confidence",
+                        0.60,
+                    )
+                ),
+            )
+            if not completion["complete"]:
+                return None
+            label = str(completion["label"])
+            distance = float(completion["distance_m"])
+            reason = (
+                "已通过全景确认目标“%s”，距离约 %.2f 米，"
+                "当前位置已处于安全观察范围"
+                % (label, distance)
+            )
+            self.get_logger().info(
+                "Autonomous mission completed from panorama target: "
+                "%s distance=%.2fm confidence=%.2f source=%s"
+                % (
+                    label,
+                    distance,
+                    float(completion["confidence"]),
+                    completion["distance_source"],
+                )
+            )
+            try:
+                decision_confidence = float(
+                    current_decision.get("confidence", 0.0)
+                )
+            except (AttributeError, TypeError, ValueError):
+                decision_confidence = 0.0
+            return {
+                "ok": True,
+                "walkable": False,
+                "action": "mission_complete",
+                "mission_complete": True,
+                "current_safe_observation": True,
+                "navigation_instruction": navigation_instruction,
+                "target_source": "near_target_already_observed",
+                "detected_target": self.detected_target_payload(
+                    detected_target_value
+                ),
+                "observation_goal": None,
+                "target_distance_m": round(distance, 3),
+                "distance_source": completion["distance_source"],
+                "mission_completion_source": (
+                    "panorama_target_observation"
+                ),
+                "goal_publishing": False,
+                "approval_required": False,
+                "confidence": max(
+                    float(completion["confidence"]),
+                    max(0.0, min(1.0, decision_confidence)),
+                ),
+                "reason": reason[:80],
+                "elapsed_ms": round(float(elapsed_value_ms), 1),
+            }
+
         started = time.monotonic()
         query_diagnostics = {}
         if cancelled():
@@ -16659,8 +16706,8 @@ class VlmPixelShadow(Node):
         detected_target = self.update_detected_target_from_decision(
             decision,
             panorama_snapshot if panorama_rule else None,
+            accept_near_target=accept_autonomous_near_target,
         )
-        decision = enforce_agent_rotation_limit(decision)
         elapsed_ms = (time.monotonic() - started) * 1000.0
         self.publish_vlm_reasoning(
             query_diagnostics,
@@ -16669,6 +16716,14 @@ class VlmPixelShadow(Node):
             attempt=1,
             elapsed_ms=elapsed_ms,
         )
+        target_completion = visual_mission_completion(
+            detected_target,
+            decision,
+            elapsed_ms,
+        )
+        if target_completion is not None:
+            return target_completion
+        decision = enforce_agent_rotation_limit(decision)
         candidate_selection = True
         agent_geometric_candidate = None
         agent_panorama_road_candidate = None
@@ -16756,49 +16811,21 @@ class VlmPixelShadow(Node):
                 )
                 if selection_mode == "agent":
                     image_number = "IMAGE 3 全景绿色道路与 IMAGE 2 几何全局 BEV"
-                    if action_selection_strategy == "candidates":
-                        selection_clause = (
-                            "当前 RViz 选点方式是离散候选点，只能返回"
-                            "实际存在的 P# 及对应 candidate_id，"
-                            "不得改成 route_source=geometric 自由标点。"
-                            "若上次错误是没有 candidate_id 或编号不存在，"
-                            "请重新核对图中真实编号。"
-                        )
-                        correction_no_point_clause = (
-                            "如果当前没有安全离散候选，返回 rotate 或"
-                            "backup，不要绕过用户设置自行在几何地图标点。"
-                        )
-                    elif action_selection_strategy == "geometric":
-                        selection_clause = (
-                            "当前允许全景绿色道路映射点或几何自由点。"
-                            "优先在全景绿色道路内部选择新点并返回 "
-                            "route_source=panorama_road、panorama_x/y；"
-                            "若绿色区域不可用，再返回几何图中浅灰连通道路"
-                            "内部的 route_source=geometric、geometric_x/y。"
-                            "全景点必须确实落在绿色层内部，几何点必须远离"
-                            "黑色障碍和道路边缘；不得返回 P# 作为离散目标。"
-                        )
-                        correction_no_point_clause = (
-                            "继续寻找能离开当前位置、通向未探索区域的"
-                            "绿色或浅灰色连通路面点。即使全景暂时看不到目标，"
-                            "也不要反复返回 rotate；只有几何地图确实没有"
-                            "可安全移动点时，才返回必要的 backup。"
-                        )
-                    else:
-                        selection_clause = (
-                            "优先在全景绿色道路内部选择 "
-                            "panorama_road 的 panorama_x/y；否则选择几何图中"
-                            "浅灰色连通道路内部的 geometric_x/y 并返回 "
-                            "route_source=geometric；离散候选只允许实际"
-                            "存在的 P# 返回 panorama。"
-                            "若上次错误包含 clearance 或净空不足，请明显"
-                            "向浅灰色区域内部移动。"
-                        )
-                        correction_no_point_clause = (
-                            "优先选择能离开当前位置、通向未探索区域的"
-                            "安全连通点；只有确实没有可走点时，才返回"
-                            "旋转或必要的 backup。"
-                        )
+                    selection_clause = (
+                        "当前固定使用几何地图选点，允许全景绿色道路映射点"
+                        "或几何自由点。优先在全景绿色道路内部选择新点并返回 "
+                        "route_source=panorama_road、panorama_x/y；若绿色"
+                        "区域不可用，再返回几何图中浅灰连通道路内部的 "
+                        "route_source=geometric、geometric_x/y。全景点必须"
+                        "确实落在绿色层内部，几何点必须远离黑色障碍和道路"
+                        "边缘；不得返回 P# 作为常规离散目标。"
+                    )
+                    correction_no_point_clause = (
+                        "继续寻找能离开当前位置、通向未探索区域的绿色或"
+                        "浅灰色连通路面点。即使全景暂时看不到目标，也不要"
+                        "反复返回 rotate；只有几何地图确实没有可安全移动点"
+                        "时，才返回必要的 backup。"
+                    )
                 correction_prompt = prompt + (
                     "\n上一次返回的选点无效：%s。请重新观察 "
                     "%s 的道路结构。%s不要照抄示例坐标或编号，也不要返回"
@@ -16831,9 +16858,11 @@ class VlmPixelShadow(Node):
                         panorama_snapshot
                         if panorama_rule
                         else None,
+                        accept_near_target=(
+                            accept_autonomous_near_target
+                        ),
                     )
                 )
-                decision = enforce_agent_rotation_limit(decision)
                 retry_elapsed_ms = (
                     time.monotonic() - retry_started
                 ) * 1000.0
@@ -16845,6 +16874,14 @@ class VlmPixelShadow(Node):
                     attempt=2,
                     elapsed_ms=retry_elapsed_ms,
                 )
+                target_completion = visual_mission_completion(
+                    detected_target,
+                    decision,
+                    elapsed_ms,
+                )
+                if target_completion is not None:
+                    return target_completion
+                decision = enforce_agent_rotation_limit(decision)
                 if selection_mode == "agent":
                     final_action = str(
                         decision.get("action", "none")
@@ -16891,6 +16928,15 @@ class VlmPixelShadow(Node):
                                 validation_error
                             )
                             elapsed_ms += float(fallback_elapsed_ms)
+                            target_completion = (
+                                visual_mission_completion(
+                                    fallback_target,
+                                    fallback_decision,
+                                    elapsed_ms,
+                                )
+                            )
+                            if target_completion is not None:
+                                return target_completion
                             fallback_action = False
                             candidate_resolved = False
                             if isinstance(fallback_decision, dict):
@@ -16936,7 +16982,7 @@ class VlmPixelShadow(Node):
                                     fallback_validation = (
                                         validate_agent_decision(
                                             fallback_decision,
-                                            strategy="candidates",
+                                            allow_candidate_fallback=True,
                                         )
                                     )
                                     if not fallback_validation["error"]:
@@ -16994,10 +17040,6 @@ class VlmPixelShadow(Node):
                                             "no_validated_candidate"
                                         ),
                                         "temporary": True,
-                                        "next_cycle_strategy": (
-                                            action_selection_strategy
-                                            or "geometric"
-                                        ),
                                     },
                                     "reason": (
                                         "选点连续无效，且当前没有通过"
@@ -17021,15 +17063,11 @@ class VlmPixelShadow(Node):
                                         ]
                                     ),
                                     "temporary": True,
-                                    "next_cycle_strategy": (
-                                        action_selection_strategy
-                                        or "geometric"
-                                    ),
                                 }
                                 self.get_logger().info(
                                     "Using %s %s candidate #%s as a "
-                                    "one-cycle fallback; next cycle keeps "
-                                    "strategy=%s"
+                                    "one-cycle fallback; next cycle returns "
+                                    "to geometric map selection"
                                     % (
                                         resolution,
                                         agent_selection_fallback[
@@ -17037,9 +17075,6 @@ class VlmPixelShadow(Node):
                                         ],
                                         agent_selection_fallback[
                                             "candidate_id"
-                                        ],
-                                        agent_selection_fallback[
-                                            "next_cycle_strategy"
                                         ],
                                     )
                                 )
@@ -17049,10 +17084,6 @@ class VlmPixelShadow(Node):
                                     "trigger": validation_error,
                                     "resolution": resolution,
                                     "temporary": True,
-                                    "next_cycle_strategy": (
-                                        action_selection_strategy
-                                        or "geometric"
-                                    ),
                                 }
                         if (
                             not final_validation["error"]
@@ -17680,9 +17711,6 @@ class VlmPixelShadow(Node):
                 "selection_fallback": dict(
                     agent_selection_fallback or {}
                 ),
-                "agent_next_selection_strategy": (
-                    action_selection_strategy or "geometric"
-                ),
                 "rotation_limit_fallback": bool(
                     decision.get("rotation_limit_fallback")
                 ),
@@ -17980,9 +18008,6 @@ class VlmPixelShadow(Node):
                     "agent_mode": True,
                     "selection_fallback": dict(
                         agent_selection_fallback or {}
-                    ),
-                    "agent_next_selection_strategy": (
-                        action_selection_strategy or "geometric"
                     ),
                     "rotation_limit_fallback": bool(
                         decision.get("rotation_limit_fallback")
@@ -19585,7 +19610,7 @@ def main():
     parser.add_argument(
         "--panorama-target-near-distance-m",
         type=float,
-        default=2.0,
+        default=3.0,
         help=(
             "targets at or below this estimated robot distance are "
             "reported as already found without LiDAR-map projection or a "

@@ -42,7 +42,6 @@ private Q_SLOTS:
   void backupDistance();
   void rotateLeft30();
   void rotateRight30();
-  void selectionStrategyToggled();
   void clearBevClick();
   void startInstructionNavigation();
   void findObject();
@@ -104,7 +103,6 @@ private:
   QLabel * bev_click_label_{nullptr};
   QCheckBox * bev_waypoint_split_checkbox_{nullptr};
   QPushButton * bev_click_clear_button_{nullptr};
-  QPushButton * action_selection_strategy_button_{nullptr};
   QTimer * status_timer_{nullptr};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr command_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr task_cancel_pub_;
@@ -191,7 +189,6 @@ private:
   std::string battery_style_class_;
   bool approve_is_rotation_{false};
   bool approve_is_backup_{false};
-  std::string action_selection_strategy_{"geometric"};
 };
 
 }  // namespace scan_planner
