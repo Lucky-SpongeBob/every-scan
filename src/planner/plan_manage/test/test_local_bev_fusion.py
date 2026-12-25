@@ -10,20 +10,27 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from local_bev_fusion import (  # noqa: E402
+    AstraCandidateStabilizer,
     FusedBranchStabilizer,
     FusedCandidateStabilizer,
     LOCAL_BEV_FREE_BGR,
     LOCAL_BEV_OBSTACLE_BGR,
+    FUSION_CANDIDATE_FILL_BGR,
     aggregate_candidates_by_branch,
     build_local_bev_candidates,
     build_fused_local_bev,
     estimate_lidar_ground_plane,
     ground_height_at,
     rasterize_lidar_evidence,
+    rasterize_panorama_road_points_to_local_mask,
     rasterize_panorama_evidence,
     world_xyz_to_robot_local,
 )
-from panorama_candidates import project_panorama_candidates  # noqa: E402
+from panorama_candidates import (  # noqa: E402
+    PanoramaCalibration,
+    project_body_points_to_panorama,
+    project_panorama_candidates,
+)
 
 
 FLOOR_BGR = (185, 190, 190)
@@ -83,6 +90,446 @@ def _forward_pixel(size, range_m, forward_m, left_m=0.0):
     )
 
 
+def _calibrated_panorama():
+    rotation = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[:3, :3] = rotation
+    matrix[:3, 3] = [0.050, -0.060, 0.450]
+    return PanoramaCalibration(
+        width=1920,
+        height=960,
+        forward_column=960.0,
+        horizon_row=480.0,
+        horizontal_fov_deg=360.0,
+        vertical_fov_deg=180.0,
+        body_from_panorama=matrix,
+    )
+
+
+def _astra_candidate(candidate_id, forward_m, left_m, col, row):
+    return {
+        "id": candidate_id,
+        "label": "g%d" % candidate_id,
+        "forward_m": forward_m,
+        "left_m": left_m,
+        "radius_m": math.hypot(forward_m, left_m),
+        "bearing_deg": math.degrees(math.atan2(left_m, forward_m)),
+        "fused_bev_pixel": [col, row],
+        "fusion_confidence": 0.9,
+        "candidate_source": "astra_kmeans",
+    }
+
+
+def test_panorama_road_points_create_local_candidate_support_mask():
+    points = np.asarray(
+        [
+            [2.0, 0.0, -0.45],
+            [2.1, 0.1, -0.45],
+            [0.0, 2.0, -0.45],
+            [20.0, 0.0, -0.45],
+        ],
+        dtype=np.float64,
+    )
+
+    mask, summary = rasterize_panorama_road_points_to_local_mask(
+        points,
+        size=120,
+        range_m=6.0,
+    )
+
+    assert mask.shape == (120, 120)
+    assert mask[20, 60]
+    assert mask[60, 20]
+    assert not mask[0, 0]
+    assert summary["input_points"] == 4
+    assert summary["points_in_grid"] == 3
+    assert summary["support_pixels"] > 0
+    assert summary["reason"] == ""
+
+
+def test_astra_candidate_stabilizer_keeps_anchor_and_id():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=1.5,
+        confirm_frames=2,
+        match_radius_m=0.45,
+    )
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    first = [
+        _astra_candidate(1, 2.0, 0.0, 60, 20),
+        _astra_candidate(2, 1.0, 1.0, 40, 40),
+    ]
+
+    seeded = stabilizer.update(result, first, allowed, 10.0)
+    matched = stabilizer.update(
+        result,
+        [
+            _astra_candidate(1, 2.08, -0.04, 61, 19),
+            _astra_candidate(2, 1.04, 1.05, 39, 39),
+        ],
+        allowed,
+        10.2,
+    )
+
+    assert [item["id"] for item in seeded] == [1, 2]
+    assert [item["id"] for item in matched] == [1, 2]
+    assert [item["fused_bev_pixel"] for item in matched] == [
+        [60, 20],
+        [40, 40],
+    ]
+    assert all(
+        item["stability_state"] == "matched_anchor"
+        for item in matched
+    )
+    assert result["candidate_stability"]["held_count"] == 0
+
+
+def test_astra_candidate_stabilizer_holds_only_while_anchor_is_safe():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=1.5,
+        confirm_frames=2,
+    )
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    current = [_astra_candidate(1, 2.0, 0.0, 60, 20)]
+    original = stabilizer.update(result, current, allowed, 20.0)
+
+    held = stabilizer.update(result, [], allowed, 20.5)
+    expired = stabilizer.update(result, [], allowed, 22.0)
+
+    blocked_stabilizer = AstraCandidateStabilizer(
+        hold_seconds=1.5,
+        confirm_frames=2,
+    )
+    blocked_stabilizer.update(result, current, allowed, 23.0)
+    allowed[20, 60] = False
+    blocked_grace = blocked_stabilizer.update(
+        result,
+        [],
+        allowed,
+        23.1,
+    )
+    blocked = blocked_stabilizer.update(result, [], allowed, 23.2)
+
+    assert original[0]["fused_bev_pixel"] == [60, 20]
+    assert held[0]["held"] is True
+    assert held[0]["held_age_s"] == 0.5
+    assert held[0]["fused_bev_pixel"] == [60, 20]
+    assert expired == []
+    assert blocked_grace[0]["stability_state"] == (
+        "held_safety_grace"
+    )
+    assert blocked == []
+
+
+def test_astra_candidate_stabilizer_holds_stationary_anchor_across_long_gap():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=8.0,
+        confirm_frames=2,
+    )
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    candidate = _astra_candidate(1, 2.0, 0.0, 60, 20)
+    stabilized = stabilizer.update(
+        result,
+        [candidate],
+        allowed,
+        50.0,
+    )
+
+    held = stabilizer.update(result, [], allowed, 55.0)
+    expired = stabilizer.update(result, [], allowed, 58.1)
+
+    assert stabilized[0]["fused_bev_pixel"] == [60, 20]
+    assert held[0]["id"] == stabilized[0]["id"]
+    assert held[0]["fused_bev_pixel"] == [60, 20]
+    assert held[0]["held"] is True
+    assert expired == []
+
+
+def test_astra_candidate_stabilizer_grace_safety_but_requires_road_mask():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=8.0,
+        confirm_frames=2,
+    )
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    road = np.ones((120, 120), dtype=bool)
+    candidate = _astra_candidate(1, 2.0, 0.0, 60, 20)
+    stabilizer.update(
+        result,
+        [candidate],
+        allowed,
+        60.0,
+        required_mask=road,
+    )
+
+    allowed[20, 60] = False
+    grace = stabilizer.update(
+        result,
+        [],
+        allowed,
+        60.2,
+        required_mask=road,
+        safety_grace_frames=2,
+    )
+    grace_count = result["candidate_stability"][
+        "safety_grace_count"
+    ]
+    dropped = stabilizer.update(
+        result,
+        [],
+        allowed,
+        60.4,
+        required_mask=road,
+        safety_grace_frames=2,
+    )
+
+    assert grace[0]["stability_state"] == "held_safety_grace"
+    assert grace_count == 1
+    assert dropped == []
+
+    required_stabilizer = AstraCandidateStabilizer(
+        hold_seconds=8.0,
+    )
+    allowed[:] = True
+    required_stabilizer.update(
+        result,
+        [candidate],
+        allowed,
+        61.0,
+        required_mask=road,
+    )
+    road[20, 60] = False
+    assert required_stabilizer.update(
+        result,
+        [],
+        allowed,
+        61.1,
+        required_mask=road,
+    ) == []
+
+    longer_grace = AstraCandidateStabilizer(
+        hold_seconds=8.0,
+        confirm_frames=2,
+    )
+    allowed[:] = True
+    road[:] = True
+    longer_grace.update(
+        result,
+        [candidate],
+        allowed,
+        62.0,
+        required_mask=road,
+    )
+    allowed[20, 60] = False
+    for index in range(3):
+        assert longer_grace.update(
+            result,
+            [],
+            allowed,
+            62.2 + index * 0.2,
+            required_mask=road,
+            safety_grace_frames=4,
+        )
+    assert longer_grace.update(
+        result,
+        [],
+        allowed,
+        63.0,
+        required_mask=road,
+        safety_grace_frames=4,
+    ) == []
+
+
+def test_astra_candidate_stabilizer_holds_across_transient_raw_lidar_hazard():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=8.0,
+        confirm_frames=2,
+    )
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    stable = np.ones((120, 120), dtype=bool)
+    road = np.ones((120, 120), dtype=bool)
+    candidate = _astra_candidate(1, 2.0, 0.0, 60, 20)
+    seeded = stabilizer.update(
+        result,
+        [candidate],
+        allowed,
+        70.0,
+        required_mask=road,
+        stability_mask=stable,
+    )
+
+    # A transient raw-LiDAR return closes the strict candidate gate.  The
+    # cleaned current road/obstacle model still supports the stationary
+    # anchor, so its position and ID must not be dropped or renumbered.
+    allowed[20, 60] = False
+    held = []
+    for index in range(4):
+        held = stabilizer.update(
+            result,
+            [],
+            allowed,
+            70.2 + index * 0.2,
+            required_mask=road,
+            stability_mask=stable,
+            safety_grace_frames=2,
+        )
+
+    assert seeded[0]["id"] == held[0]["id"] == 1
+    assert held[0]["fused_bev_pixel"] == [60, 20]
+    assert held[0]["stability_state"] == "held_stable_evidence"
+    assert result["candidate_stability"][
+        "stable_safety_hold_count"
+    ] == 1
+
+    # Once the cleaned road/obstacle model also rejects the anchor, the
+    # transient grace expires and no stale candidate remains.
+    stable[20, 60] = False
+    stabilizer.update(
+        result,
+        [],
+        allowed,
+        71.1,
+        required_mask=road,
+        stability_mask=stable,
+        safety_grace_frames=2,
+    )
+    assert stabilizer.update(
+        result,
+        [],
+        allowed,
+        71.3,
+        required_mask=road,
+        stability_mask=stable,
+        safety_grace_frames=2,
+    ) == []
+
+
+def test_astra_candidate_stabilizer_snaps_road_edge_without_replacing_id():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=8.0,
+        confirm_frames=2,
+        match_radius_m=0.45,
+    )
+    result = {
+        "size": 120,
+        "range_m": 6.0,
+    }
+    allowed = np.ones((120, 120), dtype=bool)
+    road = np.ones((120, 120), dtype=bool)
+    candidate = _astra_candidate(1, 2.0, 0.0, 60, 20)
+    stabilizer.update(
+        result,
+        [candidate],
+        allowed,
+        80.0,
+        required_mask=road,
+        stability_mask=allowed,
+    )
+
+    road[20, 60] = False
+    snapped = stabilizer.update(
+        result,
+        [],
+        allowed,
+        80.2,
+        required_mask=road,
+        stability_mask=allowed,
+    )
+
+    assert len(snapped) == 1
+    assert snapped[0]["id"] == 1
+    assert snapped[0]["stability_state"] == "road_snapped"
+    assert snapped[0]["road_snapped"] is True
+    column, row = snapped[0]["fused_bev_pixel"]
+    assert road[row, column]
+    assert result["candidate_stability"]["road_snapped_count"] == 1
+    assert result["candidate_stability"][
+        "removed_off_road_count"
+    ] == 0
+
+
+def test_astra_candidate_stabilizer_confirms_new_points_and_keeps_ids():
+    stabilizer = AstraCandidateStabilizer(
+        hold_seconds=1.5,
+        confirm_frames=2,
+        match_radius_m=0.45,
+    )
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    stabilizer.update(
+        result,
+        [
+            _astra_candidate(1, 2.0, 0.0, 60, 20),
+            _astra_candidate(2, 2.0, 1.2, 36, 20),
+        ],
+        allowed,
+        30.0,
+    )
+    with_new_left_point = [
+        _astra_candidate(1, 2.0, -1.2, 84, 20),
+        _astra_candidate(2, 2.02, 0.02, 60, 20),
+        _astra_candidate(3, 2.03, 1.18, 36, 20),
+    ]
+
+    pending = stabilizer.update(
+        result,
+        with_new_left_point,
+        allowed,
+        30.1,
+    )
+    confirmed = stabilizer.update(
+        result,
+        with_new_left_point,
+        allowed,
+        30.2,
+    )
+
+    assert [item["id"] for item in pending] == [1, 2]
+    assert [item["id"] for item in confirmed] == [1, 2, 3]
+    by_id = {item["id"]: item for item in confirmed}
+    assert by_id[1]["fused_bev_pixel"] == [60, 20]
+    assert by_id[2]["fused_bev_pixel"] == [36, 20]
+    assert by_id[3]["stability_state"] == "confirmed_new"
+    assert result["candidate_stability"]["pending_count"] == 0
+
+
+def test_astra_candidate_stabilizer_resets_current_points_while_moving():
+    stabilizer = AstraCandidateStabilizer()
+    result = {"size": 120}
+    allowed = np.ones((120, 120), dtype=bool)
+    stabilizer.update(
+        result,
+        [_astra_candidate(1, 2.0, 0.0, 60, 20)],
+        allowed,
+        40.0,
+    )
+
+    moved = stabilizer.update(
+        result,
+        [_astra_candidate(4, 1.8, -0.3, 66, 24)],
+        allowed,
+        40.1,
+        moving=True,
+    )
+
+    assert len(moved) == 1
+    assert moved[0]["id"] == 1
+    assert moved[0]["label"] == "g1"
+    assert moved[0]["fused_bev_pixel"] == [66, 24]
+    assert moved[0]["held"] is False
+    assert result["candidate_stability"]["mode"] == "reset_while_moving"
+
+
 def test_panorama_and_local_bev_fill_a_sparse_lidar_corridor():
     size = 256
     result = build_fused_local_bev(
@@ -102,7 +549,7 @@ def test_panorama_and_local_bev_fill_a_sparse_lidar_corridor():
     assert result["free_mask"][v, u]
     assert result["candidates"]
     assert all(
-        item["candidate_source"] == "fused_local_bev"
+        item["candidate_source"] == "astra_kmeans"
         for item in result["candidates"]
     )
     assert all(
@@ -400,6 +847,53 @@ def test_kmeans_navigable_centers_guide_sector_radius_without_losing_directions(
     ]
 
 
+def test_fused_candidate_grid_uses_astra_120_cell_6m_geometry():
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(320),
+        _near_ground_points(),
+        size=120,
+        display_size=320,
+        range_m=6.0,
+        local_bev_range_m=9.0,
+    )
+
+    assert result["size"] == 120
+    assert result["display_size"] == 320
+    assert result["range_m"] == 6.0
+    assert result["resolution_m"] == 0.05
+    assert result["image"].shape == (320, 320, 3)
+    assert result["candidate_algorithm"] == "astra_cluster_waypoints"
+    assert 1 <= len(result["candidates"]) <= 10
+    assert np.any(
+        np.all(
+            result["image"] == np.asarray(
+                FUSION_CANDIDATE_FILL_BGR,
+                dtype=np.uint8,
+            ),
+            axis=2,
+        )
+    )
+    assert not np.any(
+        np.all(
+            result["image"] == np.asarray(
+                [255, 190, 0],
+                dtype=np.uint8,
+            ),
+            axis=2,
+        )
+    )
+    assert all(
+        item["candidate_source"] == "astra_kmeans"
+        and item["id"] == index
+        and item["label"] == "g%d" % index
+        for index, item in enumerate(
+            result["candidates"],
+            1,
+        )
+    )
+
+
 def test_single_return_rejects_candidates_without_flashing_display_obstacle():
     size = 256
     points = np.vstack(
@@ -436,6 +930,8 @@ def test_fused_candidates_project_back_to_the_calibrated_panorama():
         result["candidates"],
         image_width=960,
         image_height=480,
+        calibration=_calibrated_panorama(),
+        ground_height_m=result["lidar_ground_z"],
     )
 
     assert projected
@@ -443,11 +939,79 @@ def test_fused_candidates_project_back_to_the_calibrated_panorama():
         range(1, len(projected) + 1)
     )
     assert all(
-        item["candidate_source"] == "fused_local_bev"
+        item["candidate_source"] == "astra_kmeans"
         for item in projected
     )
     assert all(0 <= item["panorama_pixel"][0] < 960 for item in projected)
     assert all(0 <= item["panorama_pixel"][1] < 480 for item in projected)
+
+
+def test_fused_topdown_and_panorama_share_candidate_ids_and_points():
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(320),
+        _near_ground_points(),
+        size=120,
+        display_size=320,
+        range_m=6.0,
+        local_bev_range_m=9.0,
+    )
+    assert result["candidates"]
+    rotation = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[:3, :3] = rotation
+    matrix[:3, 3] = [0.050, -0.060, 0.450]
+    calibration = PanoramaCalibration(
+        width=1920,
+        height=960,
+        forward_column=960.0,
+        horizon_row=480.0,
+        horizontal_fov_deg=360.0,
+        vertical_fov_deg=180.0,
+        body_from_panorama=matrix,
+    )
+
+    projected = project_panorama_candidates(
+        result["candidates"],
+        image_width=960,
+        image_height=480,
+        calibration=calibration,
+        ground_height_m=result["lidar_ground_z"],
+        preserve_ids=True,
+    )
+
+    assert {item["id"] for item in projected} == {
+        item["id"] for item in result["candidates"]
+    }
+    by_id = {item["id"]: item for item in projected}
+    for candidate in result["candidates"]:
+        item = by_id[candidate["id"]]
+        assert item["fused_bev_pixel"] == candidate[
+            "fused_bev_pixel"
+        ]
+        assert item["label"] == candidate["label"]
+        u, v, valid = project_body_points_to_panorama(
+            calibration,
+            [[
+                candidate["forward_m"],
+                candidate["left_m"],
+                candidate["local_z_m"],
+            ]],
+            image_width=960,
+            image_height=480,
+        )
+        assert valid[0]
+        assert item["panorama_pixel"] == [
+            int(round(float(u[0]))) % 960,
+            int(round(float(v[0]))),
+        ]
 
 
 def test_fused_candidates_cover_all_reachable_surrounding_sectors():
@@ -631,7 +1195,6 @@ def test_fused_candidate_ids_and_positions_remain_stable_across_frames():
         _open_panorama(),
         _local_bev(size),
         _near_ground_points(),
-        previous_candidates=first["candidates"],
         **kwargs
     )
 
@@ -1204,7 +1767,7 @@ def test_candidate_stabilizer_locks_pixel_position_while_stationary():
     locked_target = next(
         item
         for item in locked
-        if item["sampling_sector"] == target["sampling_sector"]
+        if item["id"] == target["id"]
     )
 
     assert locked_target["id"] == target["id"]

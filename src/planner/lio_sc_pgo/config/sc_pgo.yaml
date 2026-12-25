@@ -14,6 +14,10 @@ lio_sc_pgo:
     loop_marker_topic: /LIO/pgo/loop_markers
     map_frame: camera_init
     output_child_frame: body
+    save_map_service: /lio_sc_pgo/save_map
+    persistent_map_path: /home/unitree/SCAN-Planner/maps/lio_sc_pgo_global.map
+    persistent_map_load_enabled: true
+    persistent_map_save_enabled: true
 
     # Public FAST_LIO_SLAM SC-PGO keyframe and cloud settings.
     keyframe_distance: 0.5
@@ -33,6 +37,13 @@ lio_sc_pgo:
     # Public SC-PGO ICP settings.
     loop_history_search_radius: 25
     icp_voxel_size: 0.4
+    # GICP uses local surface covariance for loop/relocalization alignment.
+    # If it cannot produce an accepted result, the verified point-to-point
+    # implementation remains available as a bounded fallback.
+    registration_method: gicp
+    icp_point_to_point_fallback: true
+    gicp_correspondence_randomness: 20
+    gicp_max_inner_iterations: 20
     # A local 0.4 m voxel map needs a local correspondence gate, not a
     # 150 m gate that pairs unrelated walls and furniture.
     icp_max_correspondence_distance: 1.0
@@ -42,6 +53,12 @@ lio_sc_pgo:
     # Mean squared nearest-neighbour error over inliers, in m^2.
     loop_fitness_score_threshold: 0.05
     loop_min_inlier_ratio: 0.45
+    # Require independent keyframes to report the same loop correction before
+    # adding a factor to GTSAM. This rejects one-frame symmetric-corridor
+    # matches while still allowing count=1 for controlled diagnostics.
+    loop_consensus_count: 2
+    loop_consensus_translation_m: 0.20
+    loop_consensus_rotation_deg: 3.0
     # Also used as the retry period while stationary relocalization is required.
     loop_detection_period_sec: 1.0
 

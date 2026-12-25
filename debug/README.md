@@ -6,9 +6,12 @@ part of the normal Go2 runtime entry points.
 ```text
 debug/
   tools/             calibration, point-cloud capture, and VLM snapshot helpers
+  maps/              small sample/debug point-cloud maps
   pointcloud_views/  on-demand camera/top-down snapshots (ignored by Git)
   calibration/       calibration reports and overlays (ignored by Git)
-  maps/              sample/debug point-cloud maps
+  geometry/          temporary BEV geometry captures (ignored by Git)
+  panorama_*_debug/  temporary panorama segmentation captures (ignored by Git)
+  vlm_*_debug/       temporary VLM input/meta captures (ignored by Git)
 ```
 
 Normal stack startup, stopping, control, networking, and ROS services remain in
@@ -16,6 +19,10 @@ Normal stack startup, stopping, control, networking, and ROS services remain in
 
 The VLM snapshot flow renders the live five-second point-cloud window on demand.
 No image sequence is written continuously.
+
+Temporary captures may be deleted at any time. They must not become runtime
+inputs, must not replace version-controlled reference maps, and must not be
+committed. Put repeatable capture code under `debug/tools/` instead.
 
 Typical commands:
 

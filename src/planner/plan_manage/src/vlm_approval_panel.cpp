@@ -5,7 +5,6 @@
 #include <sstream>
 
 #include <QHBoxLayout>
-#include <QSignalBlocker>
 #include <QStringList>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -94,24 +93,24 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addWidget(task_cancel_button_);
 
   auto * instruction_row = new QHBoxLayout();
-  auto * mode_label = new QLabel("导航模式：", this);
-  selection_mode_combo_ = new QComboBox(this);
-  selection_mode_combo_->addItem("自主导航", "agent");
-  selection_mode_combo_->addItem("前视相机", "front");
-  selection_mode_combo_->addItem(
-    "Semantic-Geometric Global BEV", "bev");
-  selection_mode_combo_->addItem("全景相机", "panorama");
-  selection_mode_combo_->addItem("融合局部 BEV", "fused");
-  selection_mode_combo_->setCurrentIndex(0);
-  selection_mode_combo_->setMaximumWidth(188);
+  auto * mode_label = new QLabel("导航模式：自主导航", this);
   instruction_input_ = new QLineEdit(this);
   instruction_input_->setPlaceholderText(
     "例如：找到白色大门，或沿走廊到编号椅子的房间门口");
   instruction_input_->setMaxLength(200);
   instruction_row->addWidget(mode_label);
-  instruction_row->addWidget(selection_mode_combo_);
   instruction_row->addWidget(instruction_input_, 1);
   layout->addLayout(instruction_row);
+
+  action_selection_strategy_button_ = new QPushButton(
+    "选点方式：几何地图点", this);
+  action_selection_strategy_button_->setStyleSheet(
+    "QPushButton { background-color: #315f7a; color: white; "
+    "font-weight: bold; padding: 5px; }");
+  action_selection_strategy_button_->setToolTip(
+    "点击切换自主导航的下一步选点方式：几何地图自由点或离散候选点。"
+    "切换后从下一轮 VLM 决策开始生效。");
+  layout->addWidget(action_selection_strategy_button_);
 
   instruction_status_label_ = new QLabel("当前指令：无", this);
   instruction_status_label_->setWordWrap(true);
@@ -137,7 +136,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addLayout(instruction_button_layout);
 
   auto * object_search_title = new QLabel(
-    "寻找物体（只检查当前全景，不会自动移动）", this);
+    "寻找物体（先检查全景，未找到时选择探索点）", this);
   QFont object_search_font = object_search_title->font();
   object_search_font.setBold(true);
   object_search_title->setFont(object_search_font);
@@ -148,7 +147,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   object_search_input_->setPlaceholderText(
     "例如：饮水机、灭火器、编号 3 的椅子");
   object_search_input_->setMaxLength(64);
-  object_search_button_ = new QPushButton("查找并标记", this);
+  object_search_button_ = new QPushButton("开始寻找", this);
   object_search_button_->setStyleSheet(
     "QPushButton { background-color: #1769aa; color: white; "
     "font-weight: bold; padding: 5px; }");
@@ -157,7 +156,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addLayout(object_search_row);
 
   object_search_result_label_ = new QLabel(
-    "输入物体名称后点击“查找并标记”。", this);
+    "输入物体名称后点击“开始寻找”。", this);
   object_search_result_label_->setWordWrap(true);
   object_search_result_label_->setStyleSheet(
     "QLabel { background-color: #343a40; color: white; "
@@ -198,7 +197,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   layout->addWidget(subtask_progress_label_);
 
   status_label_ = new QLabel(
-    "点击“VLM 选点 / 重选”按钮开始。候选生成后不会自动运动。",
+    "输入自然语言指令后点击“开始自主导航”。",
     this);
   status_label_->setWordWrap(true);
   status_label_->setMinimumHeight(64);
@@ -223,11 +222,6 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     "font-weight: bold; padding: 5px; }");
   approve_button_->setEnabled(false);
 
-  reselect_button_ = new QPushButton("VLM 选点 / 重选", this);
-  reselect_button_->setStyleSheet(
-    "QPushButton { background-color: #b35c00; color: white; "
-    "font-weight: bold; padding: 5px; }");
-
   backup_button_ = new QPushButton("后退 0.3 m", this);
   backup_button_->setStyleSheet(
     "QPushButton { background-color: #8a5a12; color: white; "
@@ -243,21 +237,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     "QPushButton { background-color: #6d4f8a; color: white; "
     "font-weight: bold; padding: 5px; }");
 
-  auto_start_button_ = new QPushButton("开始自动执行", this);
-  auto_start_button_->setStyleSheet(
-    "QPushButton { background-color: #1769aa; color: white; "
-    "font-weight: bold; padding: 5px; }");
-
-  auto_stop_button_ = new QPushButton("结束自动执行", this);
-  auto_stop_button_->setStyleSheet(
-    "QPushButton { background-color: #9b2c2c; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  auto_stop_button_->setEnabled(false);
-
-  auto * approve_row = new QHBoxLayout();
-  approve_row->addWidget(approve_button_);
-  approve_row->addWidget(reselect_button_);
-  layout->addLayout(approve_row);
+  layout->addWidget(approve_button_);
 
   auto * recovery_row = new QHBoxLayout();
   recovery_row->addWidget(backup_button_);
@@ -265,17 +245,10 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   recovery_row->addWidget(rotate_right_button_);
   layout->addLayout(recovery_row);
 
-  auto * auto_row = new QHBoxLayout();
-  auto_row->addWidget(auto_start_button_);
-  auto_row->addWidget(auto_stop_button_);
-  layout->addLayout(auto_row);
-
   layout->addStretch();
 
   connect(approve_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::approveGoal);
-  connect(reselect_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::requestReselect);
   connect(backup_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::backupDistance);
   connect(rotate_left_button_, &QPushButton::clicked,
@@ -286,19 +259,14 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::startInstructionNavigation);
   connect(instruction_decompose_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::decomposeInstruction);
-  connect(selection_mode_combo_,
-    QOverload<int>::of(&QComboBox::currentIndexChanged),
-    this, &VlmApprovalPanel::selectionModeChanged);
+  connect(action_selection_strategy_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::selectionStrategyToggled);
   connect(bev_click_clear_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::clearBevClick);
   connect(instruction_stop_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::stopInstructionNavigation);
   connect(object_search_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::findObject);
-  connect(auto_start_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::startAutoExecution);
-  connect(auto_stop_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::stopAutoExecution);
   connect(task_cancel_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::cancelAllTasks);
 
@@ -316,20 +284,17 @@ void VlmApprovalPanel::onInitialize()
     status_label_->setText("错误：RViz ROS 节点不可用。");
     task_cancel_button_->setEnabled(false);
     approve_button_->setEnabled(false);
-    reselect_button_->setEnabled(false);
     backup_button_->setEnabled(false);
     rotate_left_button_->setEnabled(false);
     rotate_right_button_->setEnabled(false);
     instruction_input_->setEnabled(false);
-    selection_mode_combo_->setEnabled(false);
+    action_selection_strategy_button_->setEnabled(false);
     instruction_start_button_->setEnabled(false);
     instruction_decompose_button_->setEnabled(false);
     instruction_stop_button_->setEnabled(false);
     object_search_input_->setEnabled(false);
     object_search_button_->setEnabled(false);
     bev_click_clear_button_->setEnabled(false);
-    auto_start_button_->setEnabled(false);
-    auto_stop_button_->setEnabled(false);
     return;
   }
 
@@ -434,14 +399,13 @@ void VlmApprovalPanel::onInitialize()
   rotate_left_button_->setEnabled(true);
   rotate_right_button_->setEnabled(true);
   instruction_input_->setEnabled(true);
-  selection_mode_combo_->setEnabled(true);
+  action_selection_strategy_button_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
   instruction_decompose_button_->setEnabled(true);
   instruction_stop_button_->setEnabled(false);
   object_search_input_->setEnabled(true);
   object_search_button_->setEnabled(true);
   bev_click_clear_button_->setEnabled(false);
-  auto_start_button_->setEnabled(true);
 }
 
 void VlmApprovalPanel::publishCommand(const std::string & command)
@@ -916,13 +880,6 @@ void VlmApprovalPanel::approveGoal()
       : "已提交批准，等待 VLM 节点发送 SCAN 目标。"));
 }
 
-void VlmApprovalPanel::requestReselect()
-{
-  publishCommand("reselect");
-  status_label_->setText(
-    "已请求 VLM 选点，正在等待新的候选点。");
-}
-
 void VlmApprovalPanel::backupDistance()
 {
   publishCommand("backup");
@@ -995,40 +952,36 @@ void VlmApprovalPanel::findObject()
   object_search_result_label_->setText(
     QString("正在检查当前全景：“%1”…").arg(object_name));
   status_label_->setText(
-    "已发送当前全景检查请求；找到目标后仍需点击批准，"
-    "机械狗不会自动移动。");
+    "先检查当前全景；找到目标或未找到后选中探索点，"
+    "都需要点击批准后才会移动。");
 }
 
-void VlmApprovalPanel::selectionModeChanged(int index)
+void VlmApprovalPanel::selectionStrategyToggled()
 {
-  if (!selection_mode_combo_ || index < 0) {
-    return;
-  }
-  const QString mode = selection_mode_combo_->itemData(index).toString();
-  if (mode.isEmpty()) {
-    return;
-  }
+  const std::string next_strategy =
+    action_selection_strategy_ == "geometric"
+    ? "candidates"
+    : "geometric";
   Json::Value payload;
-  payload["command"] = "selection_mode";
-  payload["mode"] = mode.toStdString();
+  payload["command"] = "action_selection_strategy";
+  payload["strategy"] = next_strategy;
   Json::StreamWriterBuilder builder;
   builder["indentation"] = "";
   publishCommand(Json::writeString(builder, payload));
-  if (mode == "bev") {
+
+  action_selection_strategy_ = next_strategy;
+  if (action_selection_strategy_ == "geometric") {
+    action_selection_strategy_button_->setText(
+      "选点方式：几何地图点");
     status_label_->setText(
-      "导航模式已切换为 Semantic-Geometric Global BEV。");
-  } else if (mode == "panorama") {
-    status_label_->setText("导航模式已切换为全景相机。");
-  } else if (mode == "fused") {
-    status_label_->setText(
-      "导航模式已切换为融合局部 BEV；VLM 选中的编号会同步投影到全景相机。");
-  } else if (mode == "agent") {
-    status_label_->setText(
-      "已切换为自主导航：VLM 会自动判断并分解指令，综合几何全局 "
-      "BEV、几何-语义全局 BEV 和实时全景，在几何地图可通行路面上"
-      "自由标点并执行 BEV 全局 A* 路径，也可选择候选或自主请求旋转。");
+      "已切换为几何地图选点：VLM 将在几何全局 BEV 的连通路面上"
+      "选择自由点，并把最终目标标回几何地图；下一轮决策生效。");
   } else {
-    status_label_->setText("导航模式已切换为前视相机。");
+    action_selection_strategy_button_->setText(
+      "选点方式：离散候选点");
+    status_label_->setText(
+      "已切换为离散候选点模式：VLM 只能选择图中实际存在的 H#/P#；"
+      "下一轮决策生效。");
   }
 }
 
@@ -1467,23 +1420,6 @@ void VlmApprovalPanel::stopInstructionNavigation()
   instruction_stop_button_->setEnabled(false);
 }
 
-void VlmApprovalPanel::startAutoExecution()
-{
-  instruction_display_.clear();
-  publishCommand("auto_start");
-  setTaskStatusLabel(
-    "任务状态：自动执行 · 已提交启动请求",
-    "active");
-}
-
-void VlmApprovalPanel::stopAutoExecution()
-{
-  publishCommand("auto_stop");
-  setTaskStatusLabel(
-    "任务状态：结束中 · 当前动作完成后停止",
-    "stopping");
-}
-
 void VlmApprovalPanel::cancelAllTasks()
 {
   if (task_cancel_pub_) {
@@ -1530,13 +1466,10 @@ void VlmApprovalPanel::cancelAllTasks()
 
   approve_button_->setEnabled(false);
   instruction_input_->setEnabled(true);
-  selection_mode_combo_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
   instruction_stop_button_->setEnabled(false);
   object_search_button_->setEnabled(true);
   bev_click_clear_button_->setEnabled(false);
-  auto_start_button_->setEnabled(true);
-  auto_stop_button_->setEnabled(false);
 
   instruction_display_.clear();
   instruction_status_label_->setText("当前指令：无（已结束）");
@@ -1560,8 +1493,6 @@ void VlmApprovalPanel::refreshAutoStatus()
     std::string task_style = "off";
     bevTaskDisplay(task_text, task_style);
     setTaskStatusLabel(task_text, task_style);
-    auto_start_button_->setEnabled(true);
-    auto_stop_button_->setEnabled(false);
     instruction_status_label_->setText(
       instruction_display_.empty()
       ? QString("当前指令：无")
@@ -1621,15 +1552,17 @@ void VlmApprovalPanel::refreshAutoStatus()
     root.get("front_min_safe_distance_m", 0.4).asDouble();
   const bool front_too_close =
     root.get("front_too_close", false).asBool();
-  const std::string selection_mode =
-    root.get("selection_mode", "").asString();
-  if (!selection_mode.empty()) {
-    const int mode_index = selection_mode_combo_->findData(
-      QString::fromStdString(selection_mode));
-    if (mode_index >= 0 && mode_index != selection_mode_combo_->currentIndex()) {
-      QSignalBlocker blocker(selection_mode_combo_);
-      selection_mode_combo_->setCurrentIndex(mode_index);
-    }
+  const std::string selection_strategy =
+    root.get("action_selection_strategy", "").asString();
+  if (
+    selection_strategy == "geometric" ||
+    selection_strategy == "candidates")
+  {
+    action_selection_strategy_ = selection_strategy;
+    action_selection_strategy_button_->setText(
+      selection_strategy == "geometric"
+      ? QString("选点方式：几何地图点")
+      : QString("选点方式：离散候选点"));
   }
   const std::string message =
     root.get("auto_message", "").asString();
@@ -1668,13 +1601,10 @@ void VlmApprovalPanel::refreshAutoStatus()
     } else if (!instruction.empty()) {
       task_text = QString("任务状态：自主导航 · ") + task_message;
     } else {
-      task_text = QString("任务状态：自动执行 · ") + task_message;
+      task_text = QString("任务状态：自主导航 · ") + task_message;
     }
   }
-  auto_start_button_->setEnabled(!active);
-  auto_stop_button_->setEnabled(active && !stop_requested);
   instruction_input_->setEnabled(!active);
-  selection_mode_combo_->setEnabled(!active);
   instruction_start_button_->setEnabled(!active);
   instruction_stop_button_->setEnabled(active && !stop_requested);
   if (instruction_display_.empty()) {
@@ -1838,8 +1768,7 @@ void VlmApprovalPanel::refreshVlmReasoning()
 
   std::ostringstream display;
   display << "轮次 " << root.get("auto_cycle", 0).asInt()
-          << " · 模式 "
-          << root.get("selection_mode", "").asString()
+          << " · 模式 自主导航"
           << " · 尝试 " << root.get("attempt", 1).asInt()
           << " · 耗时 "
           << root.get("elapsed_ms", 0.0).asDouble() << " ms\n";
@@ -1966,6 +1895,13 @@ void VlmApprovalPanel::refreshStatus()
     root.get("request_kind", "").asString() == "object_search" &&
     root.isMember("object_search") &&
     root["object_search"].isObject();
+  const bool object_search_exploration =
+    object_search_status &&
+    (root.get("search_kind", "").asString() == "exploration" ||
+     root["object_search"].get("search_kind", "").asString() ==
+       "exploration" ||
+     root.get("target_source", "").asString() ==
+       "object_search_exploration");
   approve_is_rotation_ = rotation_request;
   approve_is_backup_ = backup_request;
   approve_button_->setEnabled(approval_required);
@@ -1975,7 +1911,9 @@ void VlmApprovalPanel::refreshStatus()
     : (rotation_request
       ? "批准并执行旋转"
       : (object_search_status
-        ? "批准并前往观察"
+        ? (object_search_exploration
+          ? "批准并前往探索"
+          : "批准并前往观察")
         : "批准并发送到 SCAN")));
 
   if (object_search_status) {
@@ -2009,6 +1947,41 @@ void VlmApprovalPanel::refreshStatus()
           root.get("error", "未知错误").asString()));
       style =
         "QLabel { background-color: #9b2c2c; color: white; "
+        "font-weight: bold; padding: 4px; }";
+    } else if (
+      object_search_exploration &&
+      approval_required)
+    {
+      text = QString(
+        "当前全景未找到“%1”：VLM 已在几何地图选择一个"
+        "可继续寻找的安全探索点。请确认后点击“批准并前往探索”。")
+        .arg(query);
+      style =
+        "QLabel { background-color: #1769aa; color: white; "
+        "font-weight: bold; padding: 4px; }";
+    } else if (
+      object_search_exploration &&
+      root.get("goal_publishing", false).asBool())
+    {
+      text = QString(
+        "已批准：机械狗正在前往“%1”的探索点；到达停稳后"
+        "会重新检查全景。")
+        .arg(query);
+      style =
+        "QLabel { background-color: #1769aa; color: white; "
+        "font-weight: bold; padding: 4px; }";
+    } else if (
+      state == "not_found_exploration_unavailable")
+    {
+      const QString reason = QString::fromStdString(
+        root.get("exploration_error", "当前没有可用探索点")
+          .asString());
+      text = QString(
+        "当前全景未找到“%1”，且暂时无法选择继续探索点：%2。")
+        .arg(query)
+        .arg(reason);
+      style =
+        "QLabel { background-color: #8a6d1d; color: white; "
         "font-weight: bold; padding: 4px; }";
     } else if (has_exists && !exists) {
       text = QString("不存在：当前全景中没有找到“%1”。")
@@ -2071,7 +2044,9 @@ void VlmApprovalPanel::refreshStatus()
   if (object_search_status) {
     display << object_search_result_label_->text().toStdString();
     if (approval_required) {
-      display << "\n安全观察点: [";
+      display << (object_search_exploration
+        ? "\n继续探索点: ["
+        : "\n安全观察点: [");
       if (
         root.isMember("target_xyz") &&
         root["target_xyz"].isArray())
@@ -2118,7 +2093,7 @@ void VlmApprovalPanel::refreshStatus()
             << " m）。\n";
   } else if (root.isMember("backup_complete")) {
     display << (root["backup_complete"].asBool()
-      ? "后退完成，等待下一次 VLM 选点。\n"
+      ? "后退完成，等待下一次 VLM 决策。\n"
       : "后退未完成。\n");
   }
   if (approval_required) {
@@ -2210,16 +2185,12 @@ void VlmApprovalPanel::refreshStatus()
     }
   } else if (root.get("task_cancelled", false).asBool()) {
     display << "当前任务已结束，机械狗已停止；可以输入新任务。";
-  } else if (root.get("selection_waiting", false).asBool()) {
-    display << "等待点击“VLM 选点 / 重选”按钮。";
-  } else if (root.get("reselecting", false).asBool()) {
-    display << "已解除锁定，VLM 正在重新选点。";
   } else if (root.get("rotation_started", false).asBool()) {
     display << "正在原地旋转 "
             << std::abs(root.get("rotate_deg", 0.0).asFloat())
             << "°。";
   } else if (root.get("action", "").asString() == "rotate_done") {
-    display << "旋转完成，等待下一次 VLM 选点。";
+    display << "旋转完成，等待下一次 VLM 决策。";
   } else if (object_search_status) {
     // The object-search result was already rendered above.
   } else if (!root.get("ok", true).asBool()) {

@@ -38,6 +38,13 @@ if(BUILD_TESTING)
   ament_target_dependencies(
     test_bridge_core builtin_interfaces sensor_msgs tf2)
   add_test(NAME bridge_core COMMAND test_bridge_core)
+  add_test(
+    NAME bridge_configuration
+    COMMAND ${CMAKE_COMMAND}
+      -DFASTLIO_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/mid360_fastlio.yaml
+      -DBRIDGE_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/fastlio_bridge.yaml
+      -DFASTLIO_PATCH=${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/patches/fast_lio_health_gate.patch
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/test/configuration_test.cmake)
 endif()
 
 install(TARGETS lio_bridge_node DESTINATION lib/${PROJECT_NAME})

@@ -2,12 +2,10 @@
 """Low-rate indoor semantic segmentation service for the Go2 camera."""
 
 import argparse
-import json
 import os
 import time
 
 import cv2
-import numpy as np
 import torch
 from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
 

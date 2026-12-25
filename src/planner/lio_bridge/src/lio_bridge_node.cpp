@@ -78,6 +78,7 @@ public:
     drift_config.leak_time_constant_sec = declare_parameter<double>("drift_leak_time_constant_sec", 6.0);
     drift_config.confirm_distance_m = declare_parameter<double>("drift_confirm_distance_m", 0.35);
     drift_config.max_update_gap_sec = declare_parameter<double>("drift_max_update_gap_sec", 0.50);
+    drift_settle_after_reset_sec_ = declare_parameter<double>("drift_settle_after_reset_sec", 4.0);
     const auto alignment_x = declare_parameter<double>("world_alignment_x", 0.0);
     const auto alignment_y = declare_parameter<double>("world_alignment_y", 0.0);
     const auto alignment_z = declare_parameter<double>("world_alignment_z", 0.0);
@@ -99,8 +100,10 @@ public:
     }
     if (sport_velocity_max_age_sec_ <= 0.0 || drift_config.leak_time_constant_sec <= 0.0 ||
         drift_config.confirm_distance_m <= 0.0 || drift_config.max_update_gap_sec <= 0.0 ||
+        drift_settle_after_reset_sec_ < 0.0 ||
         !std::isfinite(sport_velocity_max_age_sec_) || !std::isfinite(drift_config.leak_time_constant_sec) ||
-        !std::isfinite(drift_config.confirm_distance_m) || !std::isfinite(drift_config.max_update_gap_sec)) {
+        !std::isfinite(drift_config.confirm_distance_m) || !std::isfinite(drift_config.max_update_gap_sec) ||
+        !std::isfinite(drift_settle_after_reset_sec_)) {
       throw std::invalid_argument("sport velocity and drift guard parameters must be positive");
     }
     world_alignment_ = tf2::Quaternion(alignment_x, alignment_y, alignment_z, alignment_w);
@@ -205,10 +208,12 @@ public:
       if (sportVelocitySupported()) {
         RCLCPP_INFO(get_logger(),
                     "Drift guard ready: sport velocity=%s, max age=%.2f s, "
-                    "leak tau=%.2f s, confirm displacement=%.2f m",
+                    "leak tau=%.2f s, confirm displacement=%.2f m, "
+                    "settle after reset=%.2f s",
                     sport_velocity_topic_.c_str(), sport_velocity_max_age_sec_,
                     velocity_drift_guard_.config().leak_time_constant_sec,
-                    velocity_drift_guard_.config().confirm_distance_m);
+                    velocity_drift_guard_.config().confirm_distance_m,
+                    drift_settle_after_reset_sec_);
       } else {
         RCLCPP_WARN(get_logger(), "Sport velocity drift guard disabled: this binary was built "
                                   "without unitree_go");
@@ -264,6 +269,8 @@ private:
     last_input_pose_reset_epoch_ = msg->data;
     velocity_estimator_.reset();
     velocity_drift_guard_.reset();
+    drift_settle_until_.store(now().seconds() + drift_settle_after_reset_sec_,
+                              std::memory_order_relaxed);
     clearSportVelocityHistory();
     last_accepted_pose_.reset();
     const auto output_epoch = ++output_pose_reset_epoch_;
@@ -285,16 +292,25 @@ private:
       rejected_sport_velocities_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    tf2::Quaternion base_rotation;
-    {
-      std::lock_guard<std::mutex> lock(base_alignment_mutex_);
-      if (!imu_to_base_) { return; }
-      base_rotation = latest_base_rotation_;
-    }
-    const auto world_velocity = rotateVector(base_rotation, body_velocity);
+    // SC-PGO needs the orientation-independent speed magnitude to recognize a
+    // stationary robot while it waits for relocalization. That startup path
+    // runs before any LIO pose exists, so it cannot depend on IMU alignment.
     std_msgs::msg::Float32 chassis_speed;
     chassis_speed.data = static_cast<float>(std::hypot(body_velocity[0], body_velocity[1]));
     chassis_speed_pub_->publish(chassis_speed);
+    sport_velocity_rx_.fetch_add(1, std::memory_order_relaxed);
+
+    tf2::Quaternion base_rotation;
+    bool has_base_alignment = false;
+    {
+      std::lock_guard<std::mutex> lock(base_alignment_mutex_);
+      if (imu_to_base_) {
+        base_rotation = latest_base_rotation_;
+        has_base_alignment = true;
+      }
+    }
+    if (!has_base_alignment) { return; }
+    const auto world_velocity = rotateVector(base_rotation, body_velocity);
     // The SportModeState header clock can lag the ROS wall clock. Age frames
     // by local receipt time, as with the native L1 point cloud stream.
     const double receive_sec = now().seconds();
@@ -306,7 +322,6 @@ private:
         sport_world_velocities_.pop_front();
       }
     }
-    sport_velocity_rx_.fetch_add(1, std::memory_order_relaxed);
   }
 #endif
   bool averageSportWorldVelocity(double now_sec, double window_sec, std::array<double, 3> &velocity) {
@@ -457,7 +472,13 @@ private:
         drift_sport_speed_mps_.store(0.0, std::memory_order_relaxed);
       } else {
         const auto lio_velocity_world = rotateVector(world_alignment_, velocity_estimator_.rawVelocity());
+        const bool drift_guard_settling =
+            current_receive < drift_settle_until_.load(std::memory_order_relaxed);
+        if (drift_guard_settling) {
+          velocity_drift_guard_.reset();
+        }
         const bool drift_fault =
+            !drift_guard_settling &&
             velocity_drift_guard_.update(current_receive, lio_velocity_world, sport_velocity_world);
         const double disagreement = velocity_drift_guard_.disagreement();
         const double lio_speed = std::hypot(lio_velocity_world[0], lio_velocity_world[1]);
@@ -639,6 +660,7 @@ private:
   bool sport_velocity_enabled_;
   std::string sport_velocity_topic_;
   double sport_velocity_max_age_sec_;
+  double drift_settle_after_reset_sec_{4.0};
   tf2::Quaternion world_alignment_;
   std::optional<tf2::Quaternion> fixed_imu_to_base_;
   std::optional<tf2::Quaternion> imu_to_base_;
@@ -682,6 +704,7 @@ private:
   std::atomic<double> drift_lio_speed_mps_{0.0};
   std::atomic<double> drift_sport_speed_mps_{0.0};
   std::atomic<double> last_valid_odom_receive_sec_{0.0};
+  std::atomic<double> drift_settle_until_{0.0};
   // Without an upstream health topic, the local watchdog alone gates input.
   std::atomic<bool> input_health_ok_{true};
   std::atomic<bool> pose_quality_ok_{false};

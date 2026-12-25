@@ -7,6 +7,11 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=/home/unitree/SCAN-Planner
+# The Livox user service starts quickly, but the MID-360 needs a few seconds
+# to finish its network and IMU initialization. Letting FAST-LIO consume that
+# startup burst can poison its first kd-tree and trigger repeated no-match
+# updates, so wait for the driver to settle before starting the estimator.
+ExecStartPre=/bin/sleep 5
 ExecStart=/home/unitree/SCAN-Planner/tools/go2-ros-exec.sh ros2 launch fast_lio mapping.launch.py rviz:=false config_path:=/home/unitree/SCAN-Planner/src/planner/lio_bridge/config config_file:=mid360_fastlio.yaml tf_topic:=/fastlio/tf
 Restart=always
 RestartSec=3

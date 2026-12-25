@@ -73,7 +73,7 @@ source /opt/ros/foxy/setup.bash
 source install/local_setup.bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file://$HOME/.config/ros2/cyclonedds.xml
-python3 tools/calibrate_world_alignment.py
+python3 debug/tools/calibrate_world_alignment.py
 ```
 
 Run it on a stationary robot with a fresh map. The default `1.5 m` radius and
@@ -288,33 +288,27 @@ sender uses the latency guard from
 `tools/patches/supermap_camera_queue_latency.patch`, bounding queued packets to
 500 ms or 2 MB so navigation traffic is not starved during congestion.
 
-When the panorama is no more than three seconds
-older than the current front-camera frame, the VLM can use it as either
-surrounding context or the active waypoint-selection view. The RViz
-`导航模式` selector defaults to `自主导航` and also retains manual `前视相机`,
-`Semantic-Geometric Global BEV`, `全景相机`, and `融合局部 BEV` modes for
-diagnostics.
-In panorama mode, the VLM node builds a new, stateless local BEV from the
-current panorama RGB, current dual-LiDAR cloud, and current local BEV image.
-The fused map itself never reuses a previous frame. Its sparse candidate
-overlay first samples fixed 45-degree direction sectors (eight with the
-default maximum sector width) and keeps several range-separated alternatives
-inside each reachable sector. An Astra-style deterministic K-means++ pass
-proposes ten navigable-region centers from up to 4000 currently safe pixels;
-it adjusts only the preferred radial score inside a fixed sector, so it cannot
-add a dense cluster of points or move bearing coverage away from the sampled
-directions. After stabilization, a near-robot annulus (`0.65–1.10 m`) groups
-proposals by their actual connected opening: a narrow opening keeps one
-representative, while an opening spanning at least 120 degrees preserves its
-distinct sector directions. Proposals whose bearings differ by no more than
-12 degrees are deduplicated, and `SCAN_FUSED_CANDIDATE_MAX_COUNT=12` is a
-safety cap rather than a fixed number of candidates.
-A new point needs four consecutive safe frames. While the robot is stationary,
-an established point holds its exact pixel for up to three seconds while
-clearance, connectivity, or a source briefly fluctuates; a confirmed
-obstruction (five frames and 2.8 seconds) or loss of hard-current safety still
-removes it immediately. The sparse candidate overlay therefore has bounded
-hysteresis, but the fused map underneath is rebuilt from current inputs only.
+The VLM control panel has one fixed navigation mode, `自主导航`; the former
+manual `前视相机`, `Semantic-Geometric Global BEV`, `全景相机`, and
+`融合局部 BEV` navigation-mode selector and their independent query paths
+were removed. The autonomous agent still consumes the current front camera,
+panorama, Geometric Global BEV and Semantic-Geometric Global BEV together.
+The fused local BEV remains an internal observation source for panorama
+candidates rather than a separate user-selectable mode.
+
+For autonomous navigation, the VLM node builds a new, stateless local BEV
+from the current panorama RGB, current dual-LiDAR cloud, and current local
+BEV image.
+The fused map never reuses a previous frame or a previous candidate. Its
+candidate overlay follows Astra directly: build the 120 x 120, 5 cm, 6 m
+robot-centered grid; retain the robot-connected observed component; enforce
+0.18 m clearance, 0.35–2.95 m range and 0.60 m separation; then run
+deterministic K-means++ with `K=10`, `seed=42` and at most 64 iterations on all
+navigable cells. Each cluster center is itself the `g#` candidate. Fixed
+direction sectors, branch merging and fallback candidate layers are
+intentionally absent. A separate project-specific stability layer keeps an
+already confirmed point's position and ID while the robot is stationary; it
+never changes the K-means generation.
 The map is available on
 `/vlm_pixel_shadow/fused_local_bev`. The standalone `bev_viewer.py` window
 displays it in one image canvas together with `/bev_map/hsgm_image`: it starts
@@ -380,9 +374,10 @@ The fusion combines complementary evidence conservatively:
   ground plane from nearby returns, using Astra's Go2 thresholds. This avoids
   treating the IMU/body mounting pitch as a tilted road.
 - Raw LiDAR ground returns increase candidate confidence but are prevented
-  from moving the binary road boundary from frame to frame. One farthest
-  visible return per one-degree bearing supplies an Astra-style soft
-  free-ray-observation mask; it is candidate evidence, not a hard road edge.
+  from moving the binary road boundary from frame to frame. Every unique
+  current observed cell supplies a visibility ray from the robot, matching
+  Astra's ray-closure step; the resulting observation mask remains candidate
+  evidence rather than a hard road edge.
 - The current local-BEV obstacle skeleton supplies the stable displayed
   obstacle structure.
 - Every current LiDAR obstacle return, including isolated thin returns, stays
@@ -392,112 +387,86 @@ The fusion combines complementary evidence conservatively:
   therefore cannot make the VLM overlay blink while the stable local-BEV
   obstacle and confirmed point cluster remain hard safety evidence.
 
-The fused free space is restricted to the component connected to the robot.
-The fused map samples the connected safe component in fixed 45-degree
-direction sectors (eight by default). Each sector keeps several spatially
-separated range alternatives so an adjacent direction is not lost merely
-because its single highest-scoring point is too close to another candidate.
-A greedy pass then enforces Astra's shared Go2 `0.18 m` clearance and
-`0.60 m` world-space spacing within a `2.95 m` maximum range. The K-means++
-centers described above guide the preferred radius for each sector while the
-fixed sectors retain responsibility for full bearing coverage.
+The fused free space is restricted to the robot-connected component. Candidate
+generation now follows Astra directly instead of adapting the previous local
+sector sampler:
 
-Candidate stabilization separates stable obstacles from transient road
-segmentation changes. A stable obstacle removes a point immediately. A
-confirmed point cluster, clearance dip or momentary loss of road connectivity
-must persist for five frames and 2.8 seconds, with total support grace capped
-at three seconds, before a previously supported point is removed. A new point
-must be proposed on four consecutive safe current-map frames. While the robot
-is stationary, an established candidate keeps its original pixel and metric
-position while the current map still supports it, so a one-to-two-pixel score
-fluctuation cannot move it. Motion disables this position hold and follows
-the latest frame immediately. This remains a current-frame check: no
-historical fused map is retained.
-A second world-space gate projects every candidate into Geometric Global BEV.
-Current local fusion owns the complete 0.18 m robot clearance. The global map
-is projected back into the local grid before sampling, at a default 0.10 m
-known-obstacle tolerance, and each reachable direction sector is re-sampled
-inside the local/global safe intersection. A fork therefore keeps its safe
-left and right branch even when the first local score maximum lies close to a
-historical global obstacle contour. Candidates outside the global view are
-omitted. Global unknown cells remain eligible as frontiers because
-current-frame fused evidence still establishes local reachability. A missing,
-stale or mismatched
-global image/metadata pair fails closed for primary fused candidates and
-removes them until both are available again. Because the publisher sends the
-image and metadata as two separate topics, the VLM node caches the latest pair
-whose timestamps match exactly. During the short update interval it uses that
-last synchronized pair rather than falsely clearing candidates; the pair still
-obeys the 3.0-second freshness limit. The default 2.95 m range limit keeps
-each target comfortably below SCAN's 5 m planning horizon, reducing the chance
-that a long initial A* route is aborted and reversed after a new LiDAR frame.
-To avoid an empty panorama when the road is still usable, candidate supply has
-three layers. Primary candidates come from the current fusion and global
-obstacle gate. Missing direction sectors are then filled from fresh HSGM
-Global BEV candidates, converted from world into the robot-local frame and
-checked once more against current local obstacle masks. If both sources are
-empty while the panorama is fresh, strictly thresholded panorama-ground
-candidates provide an emergency visual fallback. IDs remain tied to the fixed
-direction sector, primary points are never overwritten, and all candidates
-keep the configured spacing. Image labels and VLM prompts identify
-`SEMANTIC-GEOMETRIC GLOBAL FALLBACK` and `PANORAMA-GROUND EMERGENCY` points explicitly so
-the emergency fallback is not presented as complete geometric proof.
-Stabilization is applied to the final composed set after these three sources
-are merged, so switching between them cannot flash a missing sector.
-Geometric Global BEV screens new proposals before stabilization; it does not
-re-delete an established point because of a transient mismatch with the
-current local map. For a narrow fork, the node groups stabilized candidates by
-connected openings in a `0.65–1.10 m` annulus around the robot. A narrow
-opening keeps one highest-priority candidate, while an opening spanning at
-least `120°` is treated as open space and preserves its distinct sector
-directions. This keeps the normal five-direction scene stable while allowing
-6–12 genuinely separate branches.
-A distance transform verifies corridor width and obstacle clearance.
-Continuous reachable bearing intervals are aggregated into sparse regions
-rather than placing dense points around the robot. The candidates are then
-projected into the calibrated panorama with the same stable direction IDs.
-Each candidate retains its fused-BEV pixel, LiDAR support, local-BEV support,
-panorama-ground support, fitted local ground height, and K-means guidance
-diagnostics. The VLM returns one `candidate_id`; that point is converted from
-robot-local forward/left/height coordinates into a world goal through TF and
-still requires RViz approval and SCAN-Planner collision checking.
+1. Build a `120 x 120`, `0.05 m/cell`, `6.0 m` robot-centered grid from the
+   current fused observed and occupied masks.
+2. Close visibility from the robot to every unique observed cell, remove
+   occupied cells, and retain only the component connected to the robot.
+3. Compute obstacle clearance with a Euclidean distance transform. Astra's
+   shared Go2 values are used: required clearance `0.18 m`, candidate range
+   `0.35–2.95 m`, minimum separation `0.60 m`.
+4. Run deterministic K-means++ (`K=10`, `seed=42`, at most `64` iterations)
+   directly on all navigable cells. A cluster center that passes connectivity,
+   clearance, range and separation is itself a candidate; it is not a guide
+   for a fixed-sector sample.
+5. Order candidates by Astra's top-down left-to-right convention and label
+   them `g1`, `g2`, and so on.
 
-This is a spatial/frame-local stability scheme; it does not create a temporal
-map history. Each required source must be no older than
-`SCAN_FUSED_SOURCE_MAX_AGE` (default `0.85` s). If local BEV, LiDAR, or
-localization becomes stale, primary fused candidates are cleared and the
-fused display shows which current source is missing. A fresh panorama is
-still decoded independently so HSGM or panorama-ground fallback directions
-can remain visible. Retained primary points never reuse an old fused map:
-every point must still be safe in the current component and obstacle masks.
-The background worker republishes the fused map and annotated
-panorama as current sources change; a manual VLM request rebuilds immediately
-from the same current sources.
+The rendered raster layers and base colors match Astra's waypoint map: dark background for
+unknown, brown for observed space outside the candidate annulus, green for
+navigable candidate space, red for occupied space and a white robot marker.
+Candidate points reuse the exact Geometric Global BEV style: a small cyan
+filled circle, dark outline and dark numeric ID inside. Fixed 45-degree
+sectors, branch clustering, saved-fusion maps, HSGM fallback candidates and
+panorama-ground fallback candidates are not part of this fused view.
+
+To suppress K-means and segmentation flicker, a confirmed stationary anchor
+is matched to the current Astra point within `0.45 m`. Small center movements
+keep the original grid cell and `g#` ID, and a missing point may be held for at
+most `8.0 s`, but only while its anchor remains on the current green panorama
+road support and in the cleaned current Astra safety grid/global obstacle gate.
+Raw sparse LiDAR returns continue to constrain SCAN without flashing the VLM
+overlay. An edge anchor is moved to the nearest safe road cell within `0.45 m`
+while retaining its ID; if no nearby road exists it is removed. New candidates
+must be present for four consecutive frames before they appear. Confirmed
+motion or unavailable motion state resets tracking; a stationary robot freezes
+pose noise below `0.10 m / 3 deg` and requires consecutive motion confirmation
+before resetting. This state contains no historical fused map.
+
+The current-frame candidates are also transformed to the world frame and
+checked against known obstacles in Geometric Global BEV at the configured
+`0.10 m` tolerance. A rejected current candidate also disables its stable
+anchor immediately. Global unknown cells are not promoted to safe local road;
+the current fused map remains the evidence for local reachability.
+Missing or stale fused inputs produce no new candidates and show
+`WAITING CURRENT`; a stationary robot may re-project an existing robot-local
+anchor onto a current panorama frame across a short source gap, without
+refreshing its timestamp. The hold expires at the `8.0 s` stability deadline.
+
+Each required source must be no older than `SCAN_FUSED_SOURCE_MAX_AGE`
+(default `0.85 s`). The background worker republishes the fused map and
+annotated panorama as current sources change; a manual VLM request rebuilds
+immediately from the same snapshot.
 The overlay is 960 pixels wide by default
 (`SCAN_PANORAMA_OVERLAY_WIDTH`) and checks for updates every 0.15 s
 (`SCAN_PANORAMA_OVERLAY_INTERVAL`).
-This follows the common PIVOT/VLFM approach of giving a VLM geometry-verified
-numbered proposal instead of asking it to invent continuous ground
-coordinates. Fused candidate controls are
-`SCAN_PANORAMA_CANDIDATE_MIN_RANGE` (default `0.35` m),
-`SCAN_PANORAMA_CANDIDATE_MAX_RANGE` (default `2.95` m),
-`SCAN_PANORAMA_MAX_CANDIDATES` (default `12`),
-`SCAN_PANORAMA_CANDIDATE_CLEARANCE` (default `0.18` m, matching Astra's
-shared Go2 robot clearance), `SCAN_PANORAMA_CANDIDATE_MIN_REGION`
-(default `8°`), `SCAN_PANORAMA_CANDIDATE_MAX_REGION` (default `60°`), and
-`SCAN_PANORAMA_CANDIDATE_MIN_SPACING` (default `0.60` m). Current-frame fusion
-uses `SCAN_FUSED_LOCAL_BEV_SIZE=320`,
+The fused candidate view gives the VLM geometry-verified numbered proposals
+instead of asking it to invent approximate ground coordinates. Current-frame
+fusion uses `SCAN_FUSED_LOCAL_BEV_SIZE=120`,
+`SCAN_FUSED_LOCAL_BEV_DISPLAY_SIZE=320`,
+`SCAN_FUSED_LOCAL_BEV_RANGE=6.0`,
 `SCAN_FUSED_SOURCE_MAX_AGE=0.85`, and
 `SCAN_FUSED_CANDIDATE_CLEARANCE=0.18`,
 `SCAN_FUSED_CANDIDATE_MAX_RANGE=2.95`,
-`SCAN_FUSED_CANDIDATE_MAX_COUNT=12`,
-`SCAN_FUSED_CANDIDATE_HOLD_SECONDS=3.0`, and
+`SCAN_FUSED_CANDIDATE_MAX_COUNT=10`,
 `SCAN_FUSED_GLOBAL_MAP_MAX_AGE=3.0`; the output topic is configurable with
-`SCAN_FUSED_LOCAL_BEV_TOPIC`. K-means guidance is controlled by
+`SCAN_FUSED_LOCAL_BEV_TOPIC`. The candidate range and separation controls are
+`SCAN_PANORAMA_CANDIDATE_MIN_RANGE=0.35`,
+`SCAN_PANORAMA_CANDIDATE_MAX_RANGE=2.95`, and
+`SCAN_PANORAMA_CANDIDATE_MIN_SPACING=0.60`. Direct Astra clustering is
+controlled by
 `SCAN_FUSED_CANDIDATE_CLUSTER_COUNT=10`,
 `SCAN_FUSED_CANDIDATE_CLUSTER_ITERATIONS=64`,
-`SCAN_FUSED_CANDIDATE_CLUSTER_SEED=42`, and
-`SCAN_FUSED_CANDIDATE_CLUSTER_BONUS=0.50`. `/LIO/clouds_lidar` uses FAST-LIO
+and `SCAN_FUSED_CANDIDATE_CLUSTER_SEED=42`. Project-side stability is
+controlled by `SCAN_FUSED_STABILITY_MATCH_RADIUS=0.45`,
+`SCAN_FUSED_STABILITY_HOLD_SECONDS=8.0`, and
+`SCAN_FUSED_STABILITY_CONFIRM_FRAMES=4`. Candidate centers must additionally
+lie on the current SegFormer green road projection; the panorama and
+Geometric Global BEV receive the same filtered `P#` set.
+`/LIO/clouds_lidar` uses FAST-LIO
 `cloud_registered_body` values by default and transforms them from `body` to
 the candidate `base` frame through TF; set
 `SCAN_FUSED_CLOUD_COORDINATE_FRAME=world` only for a replay source whose point
@@ -507,12 +476,29 @@ the other Go2 project by default:
 `SCAN_PANORAMA_CALIBRATION=$HOME/SuperMap/calibration_panorama.yaml`. Candidate
 forward, left, and fitted-local-ground height coordinates are transformed by
 the calibration's optical pose and projected as full 3D points onto the
-equirectangular panorama. Markers near the horizontal wrap seam are drawn on
-both sides of the image. Only when that calibration cannot be loaded does the
-code fall back to the older height/horizon model, controlled by
-`SCAN_PANORAMA_CAMERA_HEIGHT=0.45`,
-`SCAN_PANORAMA_HORIZON_FRACTION=0.50`, and
-`SCAN_PANORAMA_FORWARD_OFFSET=0`.
+equirectangular panorama. Before display or VLM projection, the panorama is
+rotated around its seam using the calibration's body-to-panorama yaw so robot
+forward is at the image center. The projector adds the matching alignment
+shift, so the top-down and panorama markers refer to the same physical point.
+The overlay uses the same cyan numbered circle as Geometric Global BEV on both
+views; the panorama marker is enlarged slightly (filled radius `8`, outline
+`9`, label scale `0.34`) so it remains readable at the wider field of view.
+Markers near the horizontal wrap seam are drawn on both sides of
+the image. If the shared calibration cannot be loaded, fused candidates are
+not projected onto the panorama; the old height/horizon projection is not used
+as a compatibility fallback. Camera height and horizon controls remain only
+for judging panorama ground evidence in the local fusion map.
+While the robot is stationary and its motion state is valid, a stabilized
+robot-local candidate is re-projected through the shared calibration onto each
+new panorama frame during the short refresh overlap. It is a new projection
+onto the current image, not a pasted old panorama pixel. This keeps the marker
+visible and stationary between candidate updates. Reprojection stops
+immediately when the robot moves, when motion state is unavailable, when the
+candidate is older than the `8.0 s` stability window, leaves the green road
+support, or when the cleaned fused safety grid no longer confirms its anchor.
+Current `P#` anchors use that full stability window for stationary
+re-projection so a slower fusion snapshot does not make a stable panorama
+marker blink out.
 The relay retries while the A4000 reports `waiting`, so a temporarily offline
 panorama does not block the rest of the navigation stack. Configure it with
 `SCAN_PANORAMA_HOST`, `SCAN_PANORAMA_PORT`, `SCAN_PANORAMA_MAX_WIDTH`,
@@ -620,10 +606,11 @@ default so its tokens cannot crowd out the final JSON. Set
 `SCAN_VLM_ENABLE_THINKING=1` to enable it, optionally with
 `SCAN_VLM_THINKING_MAX_TOKENS` (default `1024`) to raise the shared completion
 budget.
-Selection is manual by default: startup does not call the VLM. Click
-`VLM 选点 / 重选` in the RViz approval panel to request one selection. Set
-`SCAN_VLM_AUTO_SELECT=1` only when the previous automatic query loop is
-explicitly desired.
+VLM selection is owned by the autonomous navigation Agent. Startup does not
+query the VLM; enter a natural-language instruction and click `开始自主导航`.
+The Agent requests a new decision on each navigation cycle. Set
+`SCAN_VLM_AUTO_SELECT=1` only when the legacy off-mission periodic query loop
+is explicitly desired.
 The launcher now defaults to the multimodal
 `unsloth/Qwen3.5-27B-GGUF` llama.cpp server behind an SSH tunnel to
 `YiweiShuang@10.126.62.90:127.0.0.1:8001`. The tunnel exposes it locally on
@@ -641,13 +628,11 @@ ground point rather than the farthest visible ground. Targets farther than
 `SCAN_VLM_PIXEL_MAX_DISTANCE` (default `5.5` m from robot center) are rejected
 and never locked.
 
-Navigation is approval-gated. A locked point does not publish anything to
-`/move_base_simple/goal` until `批准并发送到 SCAN` is clicked in the
-`VLM Approval` RViz panel. Approval publishes exactly one goal to SCAN;
-`让 VLM 重选` clears the locked point, marker, and approval state, then
-requests a new low-reasoning selection. SCAN still performs its normal
-planning, collision checks, and emergency stop. Set `SCAN_VLM_DRIVE=0` for
-display-only validation.
+Object-search observation points may still wait for `批准并发送到 SCAN`;
+verified autonomous-Agent goals follow the normal autonomous execution path.
+Use `停止自主导航` or `结束当前任务` to cancel the current task. SCAN still
+performs its normal planning, collision checks, and emergency stop. Set
+`SCAN_VLM_DRIVE=0` for display-only validation.
 
 Build the workstation node once:
 
@@ -790,6 +775,12 @@ running, use `save_relocalization_bundle.sh` as described above.
 `stop_scan_stack.sh` saves the raw dense map automatically before stopping
 FAST-LIO2.
 Longer scans use more RAM until the final voxel filter runs.
+
+With `--stop-go2`, the stop script also calls `/lio_sc_pgo/save_map` before
+stopping SC-PGO. That atomically writes the keyframe pose/cloud database used
+for startup Scan Context relocalization; see
+`src/planner/lio_sc_pgo/README.md`. The workstation-only default stop path
+leaves SC-PGO and this shared map untouched.
 
 Reference DDS configurations:
 

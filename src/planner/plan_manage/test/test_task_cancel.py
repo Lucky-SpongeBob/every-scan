@@ -42,9 +42,7 @@ def test_cancel_all_tasks_clears_state_and_stops_all_motion_paths():
     node.mission_completed = False
     node.mission_start_pose = (0.0, 0.0, 0.0)
     node.instruction_tasks = [{"task": "first"}]
-    node.instruction_tasks_instruction = "找到饮水机"
     node.instruction_decomposition_required = True
-    node.instruction_decomposition_reason = "multiple"
     node.instruction_decomposition_instruction = "找到饮水机"
     node.decomposition_busy = True
     node.subtask_index = 0

@@ -144,6 +144,20 @@ ros2 run scan_planner clicked_waypoint_recorder.py \
   --z 0.4
 ```
 
+## 开发与维护
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：Go2 实机、SCAN 规划、
+  双 LiDAR、BEV、全景相机与 VLM 的模块边界和数据流。
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)：离线构建、测试、启动、
+  日志、调试产物和提交前检查流程。
+- [`CURRENT_CONSTRUCTION.md`](CURRENT_CONSTRUCTION.md)：按日期记录当前
+  功能变更、参数和现场验证结果。
+- [`tools/README.md`](tools/README.md)：部署、网络桥接、常驻服务与脚本
+  排障说明。
+
+机械狗充电或关机时可以做不依赖真机的源码、文档和回归测试工作，但不要在
+没有现场验证的情况下大范围重构 `vlm_pixel_shadow.py` 的决策状态机。
+
 ## Gazebo Fortress / Go2 仿真
 
 Go2 四足机器人物理模型基于 Gazebo Fortress、`ros_gz_sim` 和 `gz_ros2_control` 构建，对外提供 12 关节的 `joint_trajectory_controller`、`/joint_states` 话题、IMU 数据、四个足端接触力话题以及 `/clock` 时钟话题：

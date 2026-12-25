@@ -72,5 +72,37 @@ int main(int argc, char **argv) {
   }
 
   require(rebuilt_window, "test did not rebuild the bounded solver window");
+
+  PoseGraphConfig short_history_config;
+  short_history_config.max_active_keyframes = 8;
+  short_history_config.max_global_keyframes = 16;
+  short_history_config.scan_context_exclude_recent = 30;
+  PoseGraph short_history_graph(short_history_config);
+  auto small_cloud = boost::make_shared<PointCloud>();
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 4; ++column) {
+      SCPointType point;
+      point.x = 0.25F * static_cast<float>(column);
+      point.y = 0.25F * static_cast<float>(row);
+      point.z = 0.2F;
+      point.intensity = 1.0F;
+      small_cloud->push_back(point);
+    }
+  }
+  small_cloud->width = small_cloud->size();
+  small_cloud->height = 1;
+  small_cloud->is_dense = true;
+  for (std::size_t index = 0; index < 3; ++index) {
+    const gtsam::Pose3 pose(
+        gtsam::Rot3::Rz(0.1 * static_cast<double>(index)),
+        gtsam::Point3(0.5 * static_cast<double>(index), 0.0, 0.0));
+    require(short_history_graph.addKeyframe(pose, small_cloud),
+            "short-history keyframe insertion should succeed");
+  }
+  const ScanCandidate recovery_candidate =
+      short_history_graph.findRelocalizationCandidate(small_cloud);
+  require(recovery_candidate.valid,
+          "recovery must retain a candidate when history is shorter than exclude_recent");
+
   return 0;
 }

@@ -197,6 +197,77 @@ gtsam::Pose3 PoseGraph::optimize() {
 void PoseGraph::commitCorrection(const gtsam::Pose3 &correction) {
   correction_.emplace(correction);
 }
+PersistentMap PoseGraph::exportPersistentMap(const std::string &map_frame) const {
+  PersistentMap output;
+  output.next_keyframe_index = next_keyframe_index_;
+  output.map_frame = map_frame;
+  output.keyframes.reserve(global_keyframes_.size());
+  for (const auto &keyframe : global_keyframes_) {
+    output.keyframes.push_back(PersistentKeyframe{keyframe.index, keyframe.pose, keyframe.cloud});
+  }
+  return output;
+}
+bool PoseGraph::importPersistentMap(const PersistentMap &map, std::string &error) {
+  error.clear();
+  if (!global_keyframes_.empty()) {
+    error = "pose graph already contains a global map";
+    return false;
+  }
+  if (map.keyframes.empty() || map.map_frame.empty()) {
+    error = "persistent map is empty or has no map frame";
+    return false;
+  }
+  if (map.version != 1) {
+    error = "persistent map version is unsupported";
+    return false;
+  }
+  std::size_t first = 0;
+  if (config_.max_global_keyframes > 0 && map.keyframes.size() > config_.max_global_keyframes) {
+    first = map.keyframes.size() - config_.max_global_keyframes;
+  }
+  std::size_t previous_index = 0;
+  bool has_previous = false;
+  auto loaded_scan_context = std::make_unique<SCManager>(
+      config_.scan_context_lidar_height, config_.scan_context_max_radius, config_.scan_context_distance_threshold,
+      config_.scan_context_exclude_recent);
+  std::deque<GlobalKeyframe> loaded_keyframes;
+  for (std::size_t offset = first; offset < map.keyframes.size(); ++offset) {
+    const auto &keyframe = map.keyframes[offset];
+    if (has_previous && keyframe.index <= previous_index) {
+      error = "persistent keyframes are not strictly ordered by index";
+      return false;
+    }
+    if (!keyframe.cloud || keyframe.cloud->empty() || !keyframe.pose.matrix().allFinite()) {
+      error = "persistent keyframe has an invalid pose or cloud";
+      return false;
+    }
+    previous_index = keyframe.index;
+    has_previous = true;
+    loaded_keyframes.push_back(GlobalKeyframe{keyframe.index, keyframe.pose, keyframe.cloud});
+    loaded_scan_context->makeAndSaveScancontextAndKeys(*keyframe.cloud);
+  }
+  if (loaded_keyframes.empty() || loaded_scan_context->size() != loaded_keyframes.size()) {
+    error = "persistent map did not produce a usable Scan Context database";
+    return false;
+  }
+  global_keyframes_ = std::move(loaded_keyframes);
+  scan_context_ = std::move(loaded_scan_context);
+  next_keyframe_index_ = std::max<std::uint64_t>(
+      map.next_keyframe_index, static_cast<std::uint64_t>(global_keyframes_.back().index) + 1);
+  keyframes_.clear();
+  optimized_poses_.clear();
+  pending_factors_ = gtsam::NonlinearFactorGraph();
+  pending_initial_.clear();
+  pending_loops_.clear();
+  current_estimate_.clear();
+  accepted_loop_pairs_.clear();
+  loop_records_.clear();
+  correction_.reset();
+  solver_ = createSolver();
+  solver_first_keyframe_ = 0;
+  solver_initialized_ = false;
+  return true;
+}
 ScanCandidate PoseGraph::findLoopCandidate() const {
   if (keyframes_.empty()) { return ScanCandidate{false, 0, 0, 0.0, "empty"}; }
   if (scan_context_->size() != global_keyframes_.size()) { return ScanCandidate{false, 0, 0, 0.0, "history-mismatch"}; }
@@ -211,7 +282,17 @@ ScanCandidate PoseGraph::findLoopCandidate() const {
 }
 ScanCandidate PoseGraph::findRelocalizationCandidate(const PointCloudPtr &query) const {
   if (scan_context_->size() != global_keyframes_.size()) { return ScanCandidate{false, 0, 0, 0.0, "history-mismatch"}; }
-  const auto result = scan_context_->detectLoopClosureIDForScan(*query);
+  // A loaded startup map has no active query keyframes to exclude. During a
+  // live recovery, keep the recent descriptors out to avoid matching locally,
+  // but never exclude the entire short map assembled during a new session.
+  const std::size_t available_history = global_keyframes_.empty() ? 0 : global_keyframes_.size() - 1;
+  const int exclude_recent =
+      keyframes_.empty()
+          ? 0
+          : static_cast<int>(std::min<std::size_t>(
+                static_cast<std::size_t>(std::max(config_.scan_context_exclude_recent, 0)),
+                available_history));
+  const auto result = scan_context_->detectLoopClosureIDForScan(*query, exclude_recent);
   if (result.first < 0) { return ScanCandidate{false, 0, 0, 0.0, "scan-not-found"}; }
   const std::size_t offset = static_cast<std::size_t>(result.first);
   if (offset >= global_keyframes_.size()) { return ScanCandidate{false, offset, 0, result.second, "out-of-window"}; }

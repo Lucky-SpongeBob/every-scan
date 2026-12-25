@@ -13,6 +13,9 @@ A4000_HOST=${SCAN_PANORAMA_DIRECT_HOST:-${SCAN_PANORAMA_HOST:-10.126.56.7}}
 A4000_PORT=${SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT:-9998}
 A4000_SSH_TARGET=${SCAN_PANORAMA_A4000_SSH_TARGET:-AnyaCoder@10.126.56.7}
 REVERSE_PORT=${SCAN_PANORAMA_INGEST_TUNNEL_PORT:-19998}
+GO2_REMOTE_ROOT=${SCAN_REMOTE_ROOT:-/home/unitree/SCAN-Planner}
+NTP_RESPONDER_SOURCE="$SCRIPT_DIR/panorama_ntp_responder.pl"
+REMOTE_NTP_RESPONDER="$GO2_REMOTE_ROOT/tools/panorama_ntp_responder.pl"
 PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 FORCE_RESTART=0
 
@@ -65,6 +68,12 @@ ssh_options=(
 )
 ssh "${ssh_options[@]}" "$GO2_HOST" true >/dev/null || \
   die "无法 SSH 登录 $GO2_HOST"
+[[ -f "$NTP_RESPONDER_SOURCE" ]] || \
+  die "缺少全景本地对时脚本: $NTP_RESPONDER_SOURCE"
+scp -q -o BatchMode=yes -o ConnectTimeout=5 \
+  "$NTP_RESPONDER_SOURCE" \
+  "$GO2_HOST:$REMOTE_NTP_RESPONDER" || \
+  die "无法同步全景本地对时脚本到 Go2"
 
 container_state=$(
   ssh "${ssh_options[@]}" "$GO2_HOST" \
@@ -145,6 +154,7 @@ backup=$(printf '%q' "$backup_name")
 image=$(printf '%q' "$IMAGE")
 new_host=$(printf '%q' "$desired_host")
 new_port=$(printf '%q' "$desired_port")
+ntp_script=$(printf '%q' "$REMOTE_NTP_RESPONDER")
 
 had_old=0
 if docker inspect "\$container" >/dev/null 2>&1; then
@@ -154,7 +164,7 @@ if docker inspect "\$container" >/dev/null 2>&1; then
   docker rename "\$container" "\$backup"
 fi
 
-if ! docker run -d --name "\$container" --restart always --privileged --network host -e CAMERA_NET_DEBUG=1 -e STITCH_HOST="\$new_host" -e STITCH_PORT="\$new_port" -e CAMERA_IN_CAMERA_STITCH=0 -v /dev:/dev -v /dev/bus/usb:/dev/bus/usb "\$image" >/dev/null; then
+if ! docker run -d --name "\$container" --restart always --privileged --network host -e CAMERA_NET_DEBUG=1 -e STITCH_HOST="\$new_host" -e STITCH_PORT="\$new_port" -e CAMERA_IN_CAMERA_STITCH=0 -v /dev:/dev -v /dev/bus/usb:/dev/bus/usb -v "\$ntp_script:/tmp/scan_ntp_responder.pl:ro" "\$image" >/dev/null; then
   if (( had_old == 1 )); then
     docker rename "\$backup" "\$container" >/dev/null 2>&1 || true
     docker update --restart=always "\$container" >/dev/null 2>&1 || true
@@ -165,11 +175,22 @@ fi
 
 for _ in {1..20}; do
   if [[ "\$(docker inspect --format '{{.State.Running}}' "\$container")" == "true" ]]; then
-    exit 0
+    break
   fi
   sleep 0.25
 done
-exit 1
+
+if [[ "\$(docker inspect --format '{{.State.Running}}' "\$container")" != "true" ]]; then
+  exit 1
+fi
+
+if [[ "\$new_host" == "127.0.0.1" ]]; then
+  docker exec "\$container" sh -c \
+    'grep -q ntp.aliyun.com /etc/hosts || echo "127.0.0.1 ntp.aliyun.com" >> /etc/hosts'
+  docker exec -d "\$container" sh -c \
+    'while true; do perl /tmp/scan_ntp_responder.pl; sleep 1; done'
+fi
+exit 0
 REMOTE
 )
 

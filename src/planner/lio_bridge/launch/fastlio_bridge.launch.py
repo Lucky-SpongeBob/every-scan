@@ -35,6 +35,7 @@ def generate_launch_description():
         "drift_leak_time_constant_sec": "6.0",
         "drift_confirm_distance_m": "0.35",
         "drift_max_update_gap_sec": "0.50",
+        "drift_settle_after_reset_sec": "4.0",
         "secondary_cloud_enabled": "true",
         "secondary_cloud_topic": "/utlidar/cloud_base",
         "secondary_cloud_max_age": "0.20",

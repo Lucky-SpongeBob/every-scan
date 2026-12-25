@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared VLM request parsing for the diagnostic shadow nodes."""
+"""Shared transport helpers for VLM request nodes."""
 
 import base64
 import json

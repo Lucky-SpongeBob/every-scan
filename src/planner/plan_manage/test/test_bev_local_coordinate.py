@@ -10,6 +10,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from bev_map_node import (  # noqa: E402
     BevMapNode,
+    build_global_safety_image,
     transform_xyz_points,
 )
 
@@ -43,6 +44,22 @@ def _odom(x, y):
             )
         )
     )
+
+
+def test_global_safety_image_preserves_occupancy_before_annotation():
+    road = np.zeros((40, 50), dtype=np.uint8)
+    obstacle = np.zeros_like(road)
+    unknown = np.zeros_like(road)
+    road[14:35, 8:45] = 255
+    obstacle[5:10, 20:25] = 255
+    unknown[:, :4] = 255
+
+    image = build_global_safety_image(road, obstacle, unknown)
+
+    assert image.shape == (40, 50, 3)
+    assert tuple(image[7, 22]) == (48, 48, 92)
+    assert tuple(image[7, 2]) == (24, 24, 26)
+    assert tuple(image[20, 30]) == (120, 170, 105)
 
 
 def test_local_bev_does_not_shift_body_points_by_world_odom():
@@ -169,3 +186,98 @@ def test_transform_xyz_points_applies_rotation_and_translation():
     transformed = transform_xyz_points([[1.0, 0.0, 0.0]], transform)
 
     assert np.allclose(transformed[0], [1.0, 3.0, 3.0])
+
+
+def test_scan_occupancy_projects_floor_and_obstacles_to_global_cells():
+    floor = np.tile(np.asarray([[1.0, 0.0, -0.2]]), (30, 1))
+    obstacle = np.tile(np.asarray([[2.0, 0.0, 0.4]]), (30, 1))
+    cloud = _pointcloud(
+        np.vstack((floor, obstacle)),
+        frame_id="world",
+    )
+    node = BevMapNode.__new__(BevMapNode)
+    node.global_ground = np.zeros((30, 30), dtype=np.float32)
+    node.global_obstacle = np.zeros_like(node.global_ground)
+    node.global_origin = (0.0, 0.0)
+    node.global_last_update_pose = None
+    node.args = SimpleNamespace(
+        global_map_size_m=30.0,
+        global_resolution_m=0.1,
+        global_update_distance_m=0.12,
+        global_update_yaw_deg=2.0,
+    )
+
+    node._update_global_map(cloud, (0.0, 0.0, 0.0))
+
+    assert node.global_ground[0, 10] == 1.0
+    assert np.isclose(node.global_obstacle[0, 10], -0.4)
+    assert node.global_obstacle[0, 20] == 1.0
+    assert np.isclose(node.global_ground[0, 20], -0.4)
+
+
+def test_global_map_uses_remote_update_distance_gate():
+    node = BevMapNode.__new__(BevMapNode)
+    node.global_ground = np.zeros((60, 60), dtype=np.float32)
+    node.global_obstacle = np.zeros_like(node.global_ground)
+    node.global_origin = (0.0, 0.0)
+    node.global_last_update_pose = None
+    node.args = SimpleNamespace(
+        global_map_size_m=60.0,
+        global_resolution_m=0.1,
+        global_update_distance_m=0.12,
+        global_update_yaw_deg=2.0,
+    )
+    cloud = _pointcloud(
+        np.vstack(
+            (
+                np.tile(np.asarray([[1.0, 0.0, 0.0]]), (30, 1)),
+                np.tile(np.asarray([[2.0, 0.0, 0.8]]), (30, 1)),
+            )
+        ),
+        frame_id="world",
+    )
+    node._update_global_map(cloud, (30.0, 30.0, 0.0))
+    assert node.global_ground[0, 10] == 1.0
+
+    node._update_global_map(cloud, (30.05, 30.0, 0.0))
+    assert node.global_ground[0, 10] == 1.0
+
+    node._update_global_map(cloud, (30.13, 30.0, 0.0))
+    assert node.global_ground[0, 10] == 2.0
+
+
+def test_global_layers_use_accumulated_scores_and_geometric_view_bounds():
+    node = BevMapNode.__new__(BevMapNode)
+    node.global_ground = np.zeros((1200, 1200), dtype=np.float32)
+    node.global_obstacle = np.zeros_like(node.global_ground)
+    node.global_origin = (-60.0, -60.0)
+    node.global_last_update_pose = (0.0, 0.0, 0.0)
+    node.args = SimpleNamespace(
+        global_map_size_m=120.0,
+        global_resolution_m=0.1,
+        global_update_distance_m=0.12,
+        global_update_yaw_deg=2.0,
+        global_ground_threshold=1.0,
+        global_obstacle_threshold=1.0,
+    )
+    node.global_ground[600:700, 600:700] = 1.0
+    node.global_obstacle[650:660, 650:660] = 1.0
+    cloud = _pointcloud(
+        np.tile([0.0, 0.0, 0.0], (30, 1)),
+        frame_id="world",
+    )
+
+    layers = node._global_layers(
+        cloud,
+        (0.0, 0.0, 0.0),
+        size=300,
+    )
+
+    assert layers is not None
+    road, obstacle, unknown, center_x, center_y, view_range = layers
+    assert np.any(road > 0)
+    assert np.any(obstacle > 0)
+    assert np.any(unknown > 0)
+    assert 4.0 < center_x < 6.0
+    assert 4.0 < center_y < 6.0
+    assert view_range == 15.0

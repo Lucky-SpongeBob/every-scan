@@ -32,6 +32,8 @@ target_link_libraries(sc_pgo_core
 
 add_executable(lio_sc_pgo_node
   src/pgo_node.cpp
+  src/loop_consistency.cpp
+  src/map_store.cpp
   src/pose_graph.cpp
   src/registration.cpp
   src/reporting.cpp)
@@ -71,8 +73,21 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME recovery COMMAND test_recovery)
 
+  add_executable(test_loop_consistency
+    test/loop_consistency_test.cpp
+    src/loop_consistency.cpp)
+  target_include_directories(test_loop_consistency PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${GTSAM_INCLUDE_DIR})
+  target_link_libraries(test_loop_consistency gtsam)
+  if(UNIX)
+    target_link_options(test_loop_consistency PRIVATE "-Wl,--disable-new-dtags")
+  endif()
+  add_test(NAME loop_consistency COMMAND test_loop_consistency)
+
   add_executable(test_pose_graph_compaction
     test/pose_graph_compaction_test.cpp
+    src/map_store.cpp
     src/pose_graph.cpp
     src/registration.cpp)
   target_include_directories(test_pose_graph_compaction PRIVATE
@@ -88,6 +103,41 @@ if(BUILD_TESTING)
     target_link_options(test_pose_graph_compaction PRIVATE "-Wl,--disable-new-dtags")
   endif()
   add_test(NAME pose_graph_compaction COMMAND test_pose_graph_compaction)
+
+  add_executable(test_registration
+    test/registration_test.cpp
+    src/registration.cpp)
+  target_include_directories(test_registration PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PCL_INCLUDE_DIRS}
+    ${GTSAM_INCLUDE_DIR})
+  target_link_libraries(test_registration
+    gtsam
+    ${PCL_LIBRARIES})
+  if(UNIX)
+    target_link_options(test_registration PRIVATE "-Wl,--disable-new-dtags")
+  endif()
+  add_test(NAME registration COMMAND test_registration)
+
+  add_executable(test_map_store
+    test/map_store_test.cpp
+    src/map_store.cpp
+    src/pose_graph.cpp
+    src/registration.cpp)
+  target_include_directories(test_map_store PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PCL_INCLUDE_DIRS}
+    ${GTSAM_INCLUDE_DIR})
+  target_link_libraries(test_map_store
+    sc_pgo_core
+    gtsam
+    ${PCL_LIBRARIES})
+  if(UNIX)
+    target_link_options(test_map_store PRIVATE "-Wl,--disable-new-dtags")
+  endif()
+  add_test(NAME map_store COMMAND test_map_store)
 endif()
 
 install(TARGETS lio_sc_pgo_node

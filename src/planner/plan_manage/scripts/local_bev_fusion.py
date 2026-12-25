@@ -21,6 +21,13 @@ import math
 import cv2
 import numpy as np
 
+from hsgm_bev import (
+    HSGM_CANDIDATE_BGR,
+    HSGM_CANDIDATE_LABEL_SCALE,
+    HSGM_CANDIDATE_OUTLINE_RADIUS,
+    HSGM_CANDIDATE_OUTLINE_THICKNESS,
+    HSGM_CANDIDATE_RADIUS,
+)
 from panorama_candidates import panorama_ground_evidence
 
 
@@ -31,9 +38,24 @@ FUSION_FREE_BGR = (112, 171, 112)
 FUSION_FREE_VISUAL_BGR = (132, 190, 121)
 FUSION_OBSTACLE_BGR = (43, 43, 186)
 FUSION_UNKNOWN_BGR = (25, 24, 27)
+FUSION_CANDIDATE_FILL_BGR = HSGM_CANDIDATE_BGR
+FUSION_CANDIDATE_OUTLINE_BGR = (18, 20, 24)
+FUSION_CANDIDATE_LABEL_BGR = (18, 20, 24)
 
 _BEARING_BINS = 180
 _UNSET = object()
+
+# Shared Go2/Insta360 values from Astra's WaypointConfig.
+ASTRA_WAYPOINT_GRID_SIZE = 120
+ASTRA_WAYPOINT_RESOLUTION_M = 0.05
+ASTRA_WAYPOINT_RANGE_M = 6.0
+ASTRA_WAYPOINT_ROBOT_RADIUS_M = 0.18
+ASTRA_WAYPOINT_MIN_RANGE_M = 0.35
+ASTRA_WAYPOINT_MAX_RANGE_M = 2.95
+ASTRA_WAYPOINT_MIN_SPACING_M = 0.60
+ASTRA_WAYPOINT_CLUSTER_COUNT = 10
+ASTRA_WAYPOINT_CLUSTER_ITERATIONS = 64
+ASTRA_WAYPOINT_CLUSTER_SEED = 42
 
 
 def fused_direction_sector_count(max_region_width_deg):
@@ -71,29 +93,6 @@ def _normalise_size(value):
     except (TypeError, ValueError):
         return None
     return value if value >= 64 else None
-
-
-def _resize_binary(mask, size):
-    if mask.shape[:2] == (size, size):
-        return mask.astype(bool, copy=False)
-    return cv2.resize(
-        mask.astype(np.uint8),
-        (size, size),
-        interpolation=cv2.INTER_NEAREST,
-    ).astype(bool)
-
-
-def square_bgr(image, size):
-    """Resize an image to a square used by the fused local BEV."""
-    if image is None or image.ndim != 3 or image.shape[2] != 3:
-        return None
-    if image.shape[:2] == (size, size):
-        return image
-    return cv2.resize(
-        image,
-        (size, size),
-        interpolation=cv2.INTER_AREA,
-    )
 
 
 def world_xyz_to_robot_local(points, robot_x, robot_y, robot_yaw):
@@ -332,6 +331,35 @@ def extract_local_bev_evidence(image, size):
         "free": free,
         "obstacle": obstacle,
     }
+
+
+def _local_bev_for_astra_range(
+    image,
+    target_range_m,
+    source_range_m,
+):
+    """Crop a wider local-BEV image to the fused map's physical extent."""
+    if image is None or image.ndim != 3 or image.shape[2] != 3:
+        return image
+    try:
+        target = float(target_range_m)
+        source = float(source_range_m)
+    except (TypeError, ValueError):
+        return image
+    if not (
+        math.isfinite(target)
+        and math.isfinite(source)
+        and target > 0.0
+        and source > target
+    ):
+        return image
+    height, width = image.shape[:2]
+    fraction = max(0.05, min(1.0, target / source))
+    crop_width = max(1, int(round(width * fraction)))
+    crop_height = max(1, int(round(height * fraction)))
+    x0 = max(0, (width - crop_width) // 2)
+    y0 = max(0, (height - crop_height) // 2)
+    return image[y0:y0 + crop_height, x0:x0 + crop_width]
 
 
 def rasterize_lidar_evidence(
@@ -751,68 +779,6 @@ def _largest_robot_component(
     return component, distance_m
 
 
-def _polar_reach(
-    component,
-    clearance_map,
-    required_clearance_m,
-    size,
-    range_m,
-    max_range_m,
-):
-    radii = np.arange(
-        0.50,
-        max_range_m + 0.31,
-        0.05,
-        dtype=np.float32,
-    )
-    bearings = np.linspace(
-        -math.pi,
-        math.pi,
-        _BEARING_BINS,
-        endpoint=False,
-        dtype=np.float32,
-    )
-    pixels_per_m = float(size) / float(range_m)
-    center = size // 2
-    u = np.rint(
-        center - np.sin(bearings)[:, None] * radii[None, :] * pixels_per_m
-    ).astype(np.int32)
-    v = np.rint(
-        center - np.cos(bearings)[:, None] * radii[None, :] * pixels_per_m
-    ).astype(np.int32)
-    valid_pixel = (u >= 0) & (u < size) & (v >= 0) & (v < size)
-    safe_distance = min(
-        0.28,
-        max(0.16, required_clearance_m * 0.62),
-    )
-    good = np.zeros((_BEARING_BINS, len(radii)), dtype=bool)
-    safe_u = u[valid_pixel]
-    safe_v = v[valid_pixel]
-    good_values = (
-        component[safe_v, safe_u]
-        & (clearance_map[safe_v, safe_u] >= safe_distance)
-    )
-    good[valid_pixel] = good_values
-
-    allowed_gap = max(1, int(round(0.08 / 0.05)))
-    reach = np.zeros(_BEARING_BINS, dtype=np.float32)
-    for bearing_index in range(_BEARING_BINS):
-        if np.count_nonzero(good[bearing_index, :5]) < 4:
-            continue
-        final_good = 0
-        missing = 0
-        for radius_index in range(len(radii)):
-            if good[bearing_index, radius_index]:
-                final_good = radius_index
-                missing = 0
-            else:
-                missing += 1
-                if missing > allowed_gap:
-                    break
-        reach[bearing_index] = radii[final_good]
-    return bearings, radii, reach
-
-
 def _kmeans_pp(
     points,
     count,
@@ -885,6 +851,100 @@ def _kmeans_pp(
         labels,
         minlength=cluster_count,
     )
+
+
+def rasterize_panorama_road_points_to_local_mask(
+    points_local,
+    *,
+    size=ASTRA_WAYPOINT_GRID_SIZE,
+    range_m=ASTRA_WAYPOINT_RANGE_M,
+    close_kernel_cells=3,
+):
+    """Rasterize robot-local panorama road points on the Astra grid.
+
+    The mask uses the same forward/left pixel convention as
+    ``build_fused_local_bev``.  It is positive visual-road evidence: a
+    candidate outside this mask is hidden even when its LiDAR/local-BEV
+    clearance remains valid.
+    """
+    grid_size = int(size)
+    if grid_size < 64:
+        raise ValueError("road support grid size must be >= 64")
+    try:
+        extent_m = float(range_m)
+        close_cells = int(close_kernel_cells)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "invalid road support raster parameters"
+        ) from exc
+    if not math.isfinite(extent_m) or extent_m <= 0.0:
+        raise ValueError(
+            "road support range must be positive"
+        )
+    close_cells = max(1, close_cells)
+    if close_cells % 2 == 0:
+        close_cells += 1
+    empty = np.zeros((grid_size, grid_size), dtype=bool)
+    summary = {
+        "input_points": 0,
+        "points_in_grid": 0,
+        "support_pixels": 0,
+        "coverage_ratio": 0.0,
+        "reason": "",
+    }
+    points = np.asarray(points_local, dtype=np.float64)
+    if (
+        points.ndim != 2
+        or points.shape[1] < 3
+        or not len(points)
+    ):
+        summary["reason"] = "no_local_road_points"
+        return empty, summary
+    finite = np.isfinite(points[:, :3]).all(axis=1)
+    local = points[finite, :3]
+    summary["input_points"] = int(len(local))
+    if not len(local):
+        summary["reason"] = "no_finite_local_road_points"
+        return empty, summary
+    pixels_per_m = float(grid_size) / extent_m
+    center = float(grid_size // 2)
+    columns = np.rint(
+        center - local[:, 1] * pixels_per_m
+    ).astype(np.int32)
+    rows = np.rint(
+        center - local[:, 0] * pixels_per_m
+    ).astype(np.int32)
+    in_bounds = (
+        (columns >= 0)
+        & (columns < grid_size)
+        & (rows >= 0)
+        & (rows < grid_size)
+    )
+    if not np.any(in_bounds):
+        summary["reason"] = "no_road_points_in_candidate_grid"
+        return empty, summary
+    summary["points_in_grid"] = int(np.count_nonzero(in_bounds))
+    mask = np.zeros((grid_size, grid_size), dtype=np.uint8)
+    mask[
+        rows[in_bounds],
+        columns[in_bounds],
+    ] = 1
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (close_cells, close_cells),
+    )
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    support = mask > 0
+    summary["support_pixels"] = int(np.count_nonzero(support))
+    summary["coverage_ratio"] = round(
+        float(summary["support_pixels"])
+        / float(grid_size * grid_size),
+        6,
+    )
+    summary["reason"] = (
+        "" if summary["support_pixels"] else "empty_road_support"
+    )
+    return support, summary
 
 
 def _navigable_cluster_centers(
@@ -1006,6 +1066,892 @@ def _navigable_cluster_centers(
             continue
         selected.append(item)
     return selected
+
+
+def build_astra_waypoint_grid(
+    observed_mask,
+    occupied_mask,
+    *,
+    size=ASTRA_WAYPOINT_GRID_SIZE,
+    range_m=ASTRA_WAYPOINT_RANGE_M,
+    robot_radius_m=ASTRA_WAYPOINT_ROBOT_RADIUS_M,
+    min_range_m=ASTRA_WAYPOINT_MIN_RANGE_M,
+    max_range_m=ASTRA_WAYPOINT_MAX_RANGE_M,
+):
+    """Build Astra's connected navigation grid from fused observations."""
+    size = int(size)
+    if (
+        size < 64
+        or observed_mask.shape[:2] != (size, size)
+        or occupied_mask.shape[:2] != (size, size)
+    ):
+        raise ValueError("Astra waypoint masks must match the grid size")
+    observed = np.asarray(observed_mask, dtype=bool).copy()
+    occupied = np.asarray(occupied_mask, dtype=bool).copy()
+    center = size // 2
+    # Astra always seeds visibility at the robot.  Fused road evidence can
+    # start at 0.35-0.50 m, so keep this seed compatible with the shared
+    # Go2 sensor placement.
+    observed[center, center] = True
+    observed &= ~occupied
+    # Astra draws one visibility ray from the robot to every unique observed
+    # return.  Apply that exact closure to the fused evidence mask so the
+    # 0.35 m panorama-road annulus connects to the robot instead of remaining
+    # an isolated ring.  Occupied cells are removed after rasterization.
+    observed_rows, observed_cols = np.nonzero(observed)
+    if len(observed_rows):
+        ray_mask = np.zeros((size, size), dtype=np.uint8)
+        ray_mask[center, center] = 1
+        endpoints = np.unique(
+            np.column_stack((observed_rows, observed_cols)),
+            axis=0,
+        )
+        for row, col in endpoints:
+            cv2.line(
+                ray_mask,
+                (center, center),
+                (int(col), int(row)),
+                1,
+                1,
+                cv2.LINE_8,
+            )
+        observed |= ray_mask.astype(bool)
+        observed &= ~occupied
+
+    resolution = float(range_m) / float(size)
+    half_range = float(range_m) / 2.0
+    if np.any(occupied):
+        clearance = (
+            cv2.distanceTransform(
+                (~occupied).astype(np.uint8),
+                cv2.DIST_L2,
+                5,
+            )
+            * resolution
+        )
+    else:
+        clearance = np.full(
+            (size, size),
+            half_range,
+            dtype=np.float32,
+        )
+
+    count, labels = cv2.connectedComponents(
+        observed.astype(np.uint8),
+        connectivity=4,
+    )
+    connected = np.zeros_like(observed, dtype=bool)
+    if count > 1:
+        component = int(labels[center, center])
+        if component <= 0:
+            y0 = max(0, center - 7)
+            y1 = min(size, center + 8)
+            x0 = max(0, center - 7)
+            x1 = min(size, center + 8)
+            nearby = labels[y0:y1, x0:x1]
+            nonzero = nearby[nearby > 0]
+            if nonzero.size:
+                component = int(
+                    np.bincount(nonzero).argmax()
+                )
+        if component > 0:
+            connected = labels == component
+
+    rows, cols = np.indices((size, size), dtype=np.float64)
+    pixels_per_m = float(size) / float(range_m)
+    forward = (float(center) - rows) / pixels_per_m
+    left = (float(center) - cols) / pixels_per_m
+    radial = np.hypot(forward, left)
+    navigable = (
+        connected
+        & (clearance >= float(robot_radius_m))
+        & (radial >= float(min_range_m))
+        & (radial <= float(max_range_m))
+    )
+    return {
+        "size": size,
+        "range_m": float(range_m),
+        "resolution_m": resolution,
+        "origin_forward_m": -half_range,
+        "origin_left_m": -half_range,
+        "observed": observed,
+        "occupied": occupied,
+        "clearance": clearance,
+        "connected": connected,
+        "navigable": navigable,
+        "center_cell": (center, center),
+        "min_range_m": float(min_range_m),
+        "max_range_m": float(max_range_m),
+        "robot_radius_m": float(robot_radius_m),
+    }
+
+
+def build_astra_cluster_candidates(
+    grid,
+    free_score,
+    source_masks,
+    *,
+    cluster_count=ASTRA_WAYPOINT_CLUSTER_COUNT,
+    cluster_iterations=ASTRA_WAYPOINT_CLUSTER_ITERATIONS,
+    cluster_seed=ASTRA_WAYPOINT_CLUSTER_SEED,
+    min_spacing_m=ASTRA_WAYPOINT_MIN_SPACING_M,
+    min_range_m=ASTRA_WAYPOINT_MIN_RANGE_M,
+    max_range_m=ASTRA_WAYPOINT_MAX_RANGE_M,
+    max_candidates=12,
+):
+    """Cluster Astra's navigable grid directly into ``g1..gN`` waypoints."""
+    size = int(grid["size"])
+    range_m = float(grid["range_m"])
+    pixels_per_m = float(size) / range_m
+    center = size // 2
+    rows, cols = np.nonzero(grid["navigable"])
+    if not len(rows) or int(cluster_count) <= 0:
+        return []
+    forward_values = (float(center) - rows.astype(np.float64)) / pixels_per_m
+    left_values = (float(center) - cols.astype(np.float64)) / pixels_per_m
+    navigable_xy = np.column_stack((forward_values, left_values))
+    centers, _, counts = _kmeans_pp(
+        navigable_xy,
+        int(cluster_count),
+        seed=int(cluster_seed),
+        iterations=int(cluster_iterations),
+    )
+    kept = []
+    for order in np.argsort(-counts, kind="stable"):
+        forward = float(centers[order, 0])
+        left = float(centers[order, 1])
+        radius = math.hypot(forward, left)
+        row = int(round(center - forward * pixels_per_m))
+        col = int(round(center - left * pixels_per_m))
+        if not (
+            float(min_range_m) <= radius <= float(max_range_m)
+            and 0 <= row < size
+            and 0 <= col < size
+            and grid["connected"][row, col]
+            and grid["clearance"][row, col]
+            >= float(grid.get(
+                "robot_radius_m",
+                ASTRA_WAYPOINT_ROBOT_RADIUS_M,
+            ))
+        ):
+            continue
+        if any(
+            math.hypot(forward - old_forward, left - old_left)
+            < float(min_spacing_m)
+            for _, _, old_forward, old_left, _, _ in kept
+        ):
+            continue
+        kept.append(
+            (
+                int(counts[order]),
+                (row, col),
+                forward,
+                left,
+                radius,
+                float(grid["clearance"][row, col]),
+            )
+        )
+        if len(kept) >= max(1, int(max_candidates)):
+            break
+    if not kept:
+        return []
+
+    # Astra orders waypoint labels by their left-to-right appearance on the
+    # top-down panel, while retaining the left-positive bearing convention.
+    ordered = []
+    for cluster_size, cell, forward, left, radius, clearance in kept:
+        bearing = math.degrees(math.atan2(left, forward))
+        ordered.append(
+            (
+                (180.0 - bearing) % 360.0,
+                cluster_size,
+                cell,
+                forward,
+                left,
+                radius,
+                clearance,
+                bearing,
+            )
+        )
+    ordered.sort(key=lambda item: item[0])
+
+    def support(mask, row, col):
+        y0 = max(0, row - 1)
+        y1 = min(size, row + 2)
+        x0 = max(0, col - 1)
+        x1 = min(size, col + 2)
+        return round(float(mask[y0:y1, x0:x1].mean()), 3)
+
+    candidates = []
+    for index, (
+        _,
+        cluster_size,
+        (row, col),
+        forward,
+        left,
+        radius,
+        clearance,
+        bearing,
+    ) in enumerate(ordered, start=1):
+        candidates.append(
+            {
+                "id": index,
+                "label": "g%d" % index,
+                "forward_m": round(forward, 3),
+                "left_m": round(left, 3),
+                "radius_m": round(radius, 3),
+                "bearing_deg": round(bearing, 2),
+                "direction": _direction_label(math.radians(bearing)),
+                "clearance_m": round(clearance, 3),
+                "fusion_confidence": round(
+                    float(np.clip(free_score[row, col], 0.0, 1.0)),
+                    3,
+                ),
+                "fused_bev_pixel": [int(col), int(row)],
+                "fused_bev_x": round(
+                    float(col) / float(size - 1),
+                    6,
+                ),
+                "fused_bev_y": round(
+                    float(row) / float(size - 1),
+                    6,
+                ),
+                "candidate_source": "astra_kmeans",
+                "astra_cluster_count": int(cluster_size),
+                "local_bev_support": support(
+                    source_masks["local_bev"],
+                    row,
+                    col,
+                ),
+                "lidar_support": support(
+                    source_masks["lidar_ground"],
+                    row,
+                    col,
+                ),
+                "panorama_visual_support": support(
+                    source_masks["panorama_visual"],
+                    row,
+                    col,
+                ),
+            }
+        )
+    return candidates
+
+
+class AstraCandidateStabilizer:
+    """Keep current-frame Astra candidates visually stable while stationary.
+
+    Candidate generation remains Astra's deterministic K-means++.  This layer
+    only protects the displayed point once it has already been generated.  A
+    held point is never trusted blindly: it must still be a navigable cell in
+    the current Astra grid (including the global-BEV obstacle gate).  Motion
+    or a safety-mask change immediately returns to the current-frame result.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_candidates=ASTRA_WAYPOINT_CLUSTER_COUNT,
+        match_radius_m=0.45,
+        hold_seconds=8.0,
+        confirm_frames=4,
+        pending_ttl_seconds=0.60,
+    ):
+        self.max_candidates = max(1, int(max_candidates))
+        self.match_radius_m = max(0.05, float(match_radius_m))
+        self.hold_seconds = max(0.0, float(hold_seconds))
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.pending_ttl_seconds = max(
+            0.10,
+            float(pending_ttl_seconds),
+        )
+        self._tracks = {}
+        self._pending = []
+        self._cold_start = True
+
+    def reset(self):
+        self._tracks = {}
+        self._pending = []
+        self._cold_start = True
+
+    @staticmethod
+    def _candidate_copy(candidate):
+        col, row = candidate["fused_bev_pixel"]
+        result = dict(candidate)
+        result["fused_bev_pixel"] = [int(col), int(row)]
+        result["forward_m"] = float(candidate["forward_m"])
+        result["left_m"] = float(candidate["left_m"])
+        result["radius_m"] = float(
+            candidate.get(
+                "radius_m",
+                math.hypot(
+                    result["forward_m"],
+                    result["left_m"],
+                ),
+            )
+        )
+        result["bearing_deg"] = float(
+            candidate.get(
+                "bearing_deg",
+                math.degrees(
+                    math.atan2(
+                        result["left_m"],
+                        result["forward_m"],
+                    )
+                ),
+            )
+        )
+        return result
+
+    @staticmethod
+    def _allowed(mask, candidate):
+        col, row = candidate["fused_bev_pixel"]
+        if mask is None:
+            return False
+        if not 0 <= row < mask.shape[0]:
+            return False
+        if not 0 <= col < mask.shape[1]:
+            return False
+        return bool(mask[row, col])
+
+    def _snap_to_road(
+        self,
+        result,
+        candidate,
+        allowed_mask,
+        required_mask,
+    ):
+        """Move an edge anchor to the nearest still-safe road cell."""
+        if allowed_mask is None or required_mask is None:
+            return None
+        try:
+            size = int(result["size"])
+            range_m = float(result["range_m"])
+            col, row = (
+                int(candidate["fused_bev_pixel"][0]),
+                int(candidate["fused_bev_pixel"][1]),
+            )
+        except (
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ):
+            return None
+        if (
+            size != allowed_mask.shape[0]
+            or size != allowed_mask.shape[1]
+            or size != required_mask.shape[0]
+            or size != required_mask.shape[1]
+            or range_m <= 0.0
+        ):
+            return None
+        pixels_per_m = float(size) / range_m
+        radius_px = max(
+            1,
+            int(math.ceil(self.match_radius_m * pixels_per_m)),
+        )
+        row0 = max(0, row - radius_px)
+        row1 = min(size, row + radius_px + 1)
+        col0 = max(0, col - radius_px)
+        col1 = min(size, col + radius_px + 1)
+        support = (
+            np.asarray(allowed_mask, dtype=bool)
+            & np.asarray(required_mask, dtype=bool)
+        )[row0:row1, col0:col1]
+        local_rows, local_columns = np.nonzero(support)
+        if not len(local_rows):
+            return None
+        rows = local_rows + row0
+        columns = local_columns + col0
+        distance_sq = (
+            (rows - row) ** 2 + (columns - col) ** 2
+        )
+        nearest = int(np.argmin(distance_sq))
+        snapped_row = int(rows[nearest])
+        snapped_col = int(columns[nearest])
+        if (
+            float(distance_sq[nearest])
+            > (radius_px * radius_px)
+        ):
+            return None
+        item = self._candidate_copy(candidate)
+        center = float(size // 2)
+        item["fused_bev_pixel"] = [snapped_col, snapped_row]
+        item["forward_m"] = round(
+            (center - float(snapped_row)) / pixels_per_m,
+            3,
+        )
+        item["left_m"] = round(
+            (center - float(snapped_col)) / pixels_per_m,
+            3,
+        )
+        item["radius_m"] = round(
+            math.hypot(item["forward_m"], item["left_m"]),
+            3,
+        )
+        item["bearing_deg"] = round(
+            math.degrees(
+                math.atan2(
+                    item["left_m"],
+                    item["forward_m"],
+                )
+            ),
+            2,
+        )
+        item["fused_bev_x"] = round(
+            float(snapped_col) / float(size - 1),
+            6,
+        )
+        item["fused_bev_y"] = round(
+            float(snapped_row) / float(size - 1),
+            6,
+        )
+        return item
+
+    def _renumber_current(self, candidates):
+        output = []
+        for index, candidate in enumerate(
+            candidates[: self.max_candidates],
+            start=1,
+        ):
+            item = self._candidate_copy(candidate)
+            item["id"] = index
+            item["label"] = "g%d" % index
+            item["candidate_source"] = "astra_kmeans"
+            output.append(item)
+        return output
+
+    def _next_free_id(self, used):
+        for candidate_id in range(1, self.max_candidates + 1):
+            if candidate_id not in used:
+                return candidate_id
+        return None
+
+    @staticmethod
+    def _set_track_metadata(
+        item,
+        *,
+        state,
+        held=False,
+        held_age_s=0.0,
+        match_distance_m=0.0,
+    ):
+        item["candidate_source"] = "astra_kmeans"
+        item["stabilized"] = True
+        item["stability_state"] = state
+        item["held"] = bool(held)
+        item["held_age_s"] = round(max(0.0, held_age_s), 3)
+        item["track_match_distance_m"] = round(
+            max(0.0, match_distance_m),
+            3,
+        )
+        return item
+
+    def update(
+        self,
+        result,
+        candidates,
+        allowed_mask,
+        now_s,
+        *,
+        moving=False,
+        required_mask=None,
+        stability_mask=None,
+        safety_grace_frames=2,
+    ):
+        """Return a stable, still-current candidate list for one frame.
+
+        ``allowed_mask`` is the strict current candidate gate.  The optional
+        ``stability_mask`` is the cleaned current road/obstacle gate used only
+        to hold an existing anchor across a transient raw-LiDAR return.  It
+        never admits a candidate outside ``required_mask`` and never creates a
+        new candidate.  Without ``stability_mask`` the strict gate is used.
+        """
+        now_s = float(now_s)
+        grace_frames = max(1, int(safety_grace_frames))
+        stability_allowed_mask = (
+            allowed_mask
+            if stability_mask is None
+            else stability_mask
+        )
+
+        def anchor_supported(candidate):
+            return bool(
+                self._allowed(allowed_mask, candidate)
+                or self._allowed(stability_allowed_mask, candidate)
+            )
+
+        current = []
+        for candidate in candidates or []:
+            try:
+                item = self._candidate_copy(candidate)
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if (
+                self._allowed(allowed_mask, item)
+                and (
+                    required_mask is None
+                    or self._allowed(required_mask, item)
+                )
+            ):
+                current.append(item)
+        current = current[: self.max_candidates]
+
+        if moving:
+            self._tracks = {}
+            self._pending = []
+            self._cold_start = True
+            output = self._renumber_current(current)
+            for index, item in enumerate(output, 1):
+                item["id"] = index
+                item["label"] = "g%d" % index
+                item["candidate_source"] = "astra_kmeans"
+                item["stabilized"] = False
+                item["stability_state"] = "moving_current_frame"
+                item["held"] = False
+            result["candidate_stability"] = {
+                "mode": "reset_while_moving",
+                "active_count": len(output),
+                "matched_count": 0,
+                "held_count": 0,
+                "new_count": 0,
+                "pending_count": 0,
+                "safety_grace_count": 0,
+                "match_radius_m": self.match_radius_m,
+                "hold_seconds": self.hold_seconds,
+                "confirm_frames": self.confirm_frames,
+            }
+            return output
+
+        if allowed_mask is None:
+            self.reset()
+            output = self._renumber_current(current)
+            for item in output:
+                item["stabilized"] = False
+                item["stability_state"] = "safety_mask_unavailable"
+                item["held"] = False
+            result["candidate_stability"] = {
+                "mode": "fail_closed_without_safety_mask",
+                "active_count": len(output),
+                "matched_count": 0,
+                "held_count": 0,
+                "new_count": 0,
+                "pending_count": 0,
+                "safety_grace_count": 0,
+                "match_radius_m": self.match_radius_m,
+                "hold_seconds": self.hold_seconds,
+                "confirm_frames": self.confirm_frames,
+            }
+            return output
+
+        if self._cold_start and not self._tracks:
+            self._pending = []
+            self._cold_start = False
+            output = self._renumber_current(current)
+            for item in output:
+                candidate_id = int(item["id"])
+                item["id"] = candidate_id
+                item["label"] = "g%d" % candidate_id
+                self._tracks[candidate_id] = {
+                    "candidate": dict(item),
+                    "last_seen_s": now_s,
+                    "miss_count": 0,
+                    "safety_miss_count": 0,
+                }
+                self._set_track_metadata(
+                    item,
+                    state="seeded",
+                )
+            result["candidate_stability"] = {
+                "mode": "stationary_anchor_tracks",
+                "active_count": len(output),
+                "matched_count": 0,
+                "held_count": 0,
+                "new_count": len(output),
+                "pending_count": 0,
+                "safety_grace_count": 0,
+                "match_radius_m": self.match_radius_m,
+                "hold_seconds": self.hold_seconds,
+                "confirm_frames": self.confirm_frames,
+            }
+            return output
+
+        pairs = []
+        for candidate_index, candidate in enumerate(current):
+            for track_id, track in self._tracks.items():
+                anchor = track["candidate"]
+                if (
+                    required_mask is not None
+                    and not self._allowed(required_mask, anchor)
+                ):
+                    continue
+                if not anchor_supported(anchor):
+                    continue
+                distance = math.hypot(
+                    candidate["forward_m"] - anchor["forward_m"],
+                    candidate["left_m"] - anchor["left_m"],
+                )
+                if distance <= self.match_radius_m:
+                    pairs.append(
+                        (
+                            distance,
+                            int(track_id),
+                            int(candidate_index),
+                        )
+                    )
+        pairs.sort()
+        matched_tracks = {}
+        matched_current = set()
+        for distance, track_id, candidate_index in pairs:
+            if track_id in matched_tracks:
+                continue
+            if candidate_index in matched_current:
+                continue
+            matched_tracks[track_id] = (
+                candidate_index,
+                distance,
+            )
+            matched_current.add(candidate_index)
+
+        output_by_id = {}
+        removed_off_road_count = 0
+        removed_safety_count = 0
+        removed_stale_count = 0
+        road_snapped_count = 0
+        for track_id, track in list(self._tracks.items()):
+            anchor = track["candidate"]
+            road_snapped = False
+            if (
+                required_mask is not None
+                and not self._allowed(required_mask, anchor)
+            ):
+                snapped = self._snap_to_road(
+                    result,
+                    anchor,
+                    allowed_mask,
+                    required_mask,
+                )
+                if snapped is None:
+                    del self._tracks[track_id]
+                    removed_off_road_count += 1
+                    continue
+                anchor = snapped
+                track["candidate"] = dict(snapped)
+                road_snapped = True
+                road_snapped_count += 1
+            safety_allowed = self._allowed(
+                allowed_mask,
+                anchor,
+            )
+            if not safety_allowed:
+                stability_allowed = self._allowed(
+                    stability_allowed_mask,
+                    anchor,
+                )
+                track["safety_miss_count"] = int(
+                    track.get("safety_miss_count", 0)
+                ) + 1
+                if stability_allowed:
+                    track["safety_miss_count"] = 0
+                elif track["safety_miss_count"] >= grace_frames:
+                    del self._tracks[track_id]
+                    removed_safety_count += 1
+                    continue
+            else:
+                stability_allowed = True
+                track["safety_miss_count"] = 0
+            match = matched_tracks.get(track_id)
+            if match is not None:
+                candidate_index, distance = match
+                current_item = current[candidate_index]
+                item = dict(anchor)
+                for key in (
+                    "fusion_confidence",
+                    "astra_cluster_count",
+                    "local_bev_support",
+                    "lidar_support",
+                    "panorama_visual_support",
+                ):
+                    if key in current_item:
+                        item[key] = current_item[key]
+                item["id"] = int(track_id)
+                item["label"] = "g%d" % int(track_id)
+                self._set_track_metadata(
+                    item,
+                    state="matched_anchor",
+                    match_distance_m=distance,
+                )
+                track["candidate"] = dict(item)
+                track["last_seen_s"] = now_s
+                track["miss_count"] = 0
+                track["safety_miss_count"] = 0
+                output_by_id[int(track_id)] = item
+                continue
+
+            age_s = max(0.0, now_s - float(track["last_seen_s"]))
+            if age_s > self.hold_seconds:
+                del self._tracks[track_id]
+                removed_stale_count += 1
+                continue
+            item = dict(anchor)
+            item["id"] = int(track_id)
+            item["label"] = "g%d" % int(track_id)
+            track["miss_count"] = int(track.get("miss_count", 0)) + 1
+            self._set_track_metadata(
+                item,
+                state=(
+                    "road_snapped"
+                    if road_snapped
+                    else (
+                        "held_current_safe"
+                        if safety_allowed
+                        else (
+                            "held_stable_evidence"
+                            if stability_allowed
+                            else "held_safety_grace"
+                        )
+                    )
+                ),
+                held=not road_snapped,
+                held_age_s=age_s,
+            )
+            if road_snapped:
+                item["road_snapped"] = True
+            track["candidate"] = dict(item)
+            output_by_id[int(track_id)] = item
+
+        # A newly introduced cluster must survive consecutive current frames
+        # before it is displayed.  This removes one-frame K-means noise while
+        # preserving real newly opened branches.
+        matched_pending = set()
+        next_pending = []
+        for candidate_index, candidate in enumerate(current):
+            if candidate_index in matched_current:
+                continue
+            if any(
+                math.hypot(
+                    candidate["forward_m"] - item["forward_m"],
+                    candidate["left_m"] - item["left_m"],
+                )
+                <= self.match_radius_m
+                for item in output_by_id.values()
+            ):
+                continue
+            best_index = None
+            best_distance = None
+            for index, record in enumerate(self._pending):
+                if index in matched_pending:
+                    continue
+                anchor = record["candidate"]
+                if (
+                    required_mask is not None
+                    and not self._allowed(required_mask, anchor)
+                ):
+                    continue
+                if not self._allowed(allowed_mask, anchor):
+                    continue
+                distance = math.hypot(
+                    candidate["forward_m"] - anchor["forward_m"],
+                    candidate["left_m"] - anchor["left_m"],
+                )
+                if distance > self.match_radius_m:
+                    continue
+                if best_distance is None or distance < best_distance:
+                    best_index = index
+                    best_distance = distance
+            if best_index is None:
+                next_pending.append(
+                    {
+                        "candidate": dict(candidate),
+                        "seen_count": 1,
+                        "last_seen_s": now_s,
+                    }
+                )
+                continue
+            matched_pending.add(best_index)
+            record = self._pending[best_index]
+            record["seen_count"] = int(record["seen_count"]) + 1
+            record["last_seen_s"] = now_s
+            promoted = False
+            if (
+                record["seen_count"] >= self.confirm_frames
+                and len(output_by_id) < self.max_candidates
+            ):
+                used_ids = set(output_by_id)
+                candidate_id = self._next_free_id(used_ids)
+                if candidate_id is not None:
+                    item = self._candidate_copy(record["candidate"])
+                    item["id"] = candidate_id
+                    item["label"] = "g%d" % candidate_id
+                    self._set_track_metadata(
+                        item,
+                        state="confirmed_new",
+                        match_distance_m=float(best_distance or 0.0),
+                    )
+                    self._tracks[candidate_id] = {
+                        "candidate": dict(item),
+                        "last_seen_s": now_s,
+                        "miss_count": 0,
+                        "safety_miss_count": 0,
+                    }
+                    output_by_id[candidate_id] = item
+                    promoted = True
+            if not promoted:
+                next_pending.append(record)
+
+        # Only consecutive fresh proposals survive.  An interrupted one-frame
+        # K-means proposal therefore cannot pop into the overlay later.
+        self._pending = [
+            record
+            for record in next_pending
+            if now_s - float(record["last_seen_s"])
+            <= self.pending_ttl_seconds
+        ]
+
+        output = [
+            output_by_id[candidate_id]
+            for candidate_id in sorted(output_by_id)
+        ]
+        held_count = sum(
+            1 for item in output if item.get("held", False)
+        )
+        safety_grace_count = sum(
+            1
+            for item in output
+            if item.get("stability_state") == "held_safety_grace"
+        )
+        stable_safety_hold_count = sum(
+            1
+            for item in output
+            if item.get("stability_state") == "held_stable_evidence"
+        )
+        result["candidate_stability"] = {
+            "mode": "stationary_anchor_tracks",
+            "active_count": len(output),
+            "matched_count": sum(
+                1
+                for item in output
+                if item.get("stability_state") == "matched_anchor"
+            ),
+            "held_count": held_count,
+            "new_count": sum(
+                1
+                for item in output
+                if item.get("stability_state") == "confirmed_new"
+            ),
+            "pending_count": len(self._pending),
+            "safety_grace_count": safety_grace_count,
+            "stable_safety_hold_count": stable_safety_hold_count,
+            "removed_off_road_count": removed_off_road_count,
+            "removed_safety_count": removed_safety_count,
+            "removed_stale_count": removed_stale_count,
+            "road_snapped_count": road_snapped_count,
+            "match_radius_m": self.match_radius_m,
+            "hold_seconds": self.hold_seconds,
+            "confirm_frames": self.confirm_frames,
+        }
+        return output
 
 
 def build_local_bev_candidates(
@@ -1173,7 +2119,6 @@ def build_local_bev_candidates(
         0.0,
         1.0,
     )
-
     # Match HSGM's high-clearance preference while also preferring a
     # useful mid-range waypoint.  Using raw clearance without a ceiling
     # would always collapse candidates toward the nearest ring and leave
@@ -2203,13 +3148,6 @@ class FusedCandidateStabilizer:
         )
         return True, current_supported, reason
 
-    def _candidate_is_safe(self, result, candidate):
-        hard_safe, _, _ = self._candidate_state(
-            result,
-            candidate,
-        )
-        return hard_safe
-
     @staticmethod
     def _position_m(candidate):
         try:
@@ -2606,141 +3544,201 @@ def _diagnostic_image(size, message):
 
 
 def render_fused_local_bev(result):
-    """Render the current fused evidence, robot pose, and sparse candidates."""
+    """Render Astra's 6 m candidate view with the same layers and markers."""
+    grid_size = int(result["size"])
+    try:
+        output_size = int(
+            result.get("display_size") or grid_size
+        )
+    except (TypeError, ValueError):
+        output_size = grid_size
+    if output_size < 64:
+        output_size = grid_size
     if not result.get("ready"):
         missing = ", ".join(result.get("missing_sources") or [])
         return _diagnostic_image(
-            int(result["size"]),
+            output_size,
             "WAITING CURRENT: %s" % (missing or "sources"),
         )
-    image = np.full(
-        (int(result["size"]), int(result["size"]), 3),
-        FUSION_UNKNOWN_BGR,
+
+    occupied = result.get("astra_occupied_mask")
+    observed = result.get("astra_observed_mask")
+    navigable = result.get("astra_navigable_mask")
+    if occupied is None:
+        occupied = result["obstacle_mask"]
+    if observed is None:
+        observed = result["free_mask"] | occupied
+    if navigable is None:
+        navigable = result["free_mask"]
+
+    # Exact Astra WaypointConfig palette and draw order.
+    panel = np.full(
+        (grid_size, grid_size, 3),
+        (32, 36, 40),
         dtype=np.uint8,
     )
-    source_masks = result["source_masks"]
-    visual_only = (
-        source_masks["panorama_visual"]
-        & ~result["free_mask"]
-        & ~result["obstacle_mask"]
+    panel[observed] = (94, 78, 58)
+    panel[navigable] = (64, 138, 82)
+    panel[occupied] = (45, 45, 215)
+    image = cv2.resize(
+        panel,
+        (output_size, output_size),
+        interpolation=cv2.INTER_NEAREST,
     )
-    image[visual_only] = (39, 54, 47)
-    image[result["free_mask"]] = FUSION_FREE_BGR
-    image[
-        result["free_mask"]
-        & source_masks["panorama_visual"]
-    ] = FUSION_FREE_VISUAL_BGR
-    image[result["obstacle_mask"]] = FUSION_OBSTACLE_BGR
 
-    size = int(result["size"])
-    center = size // 2
-    pixels_per_m = float(size) / float(result["range_m"])
-    for metres in range(
-        -int(result["range_m"] // 2),
-        int(result["range_m"] // 2) + 1,
-    ):
-        offset = int(round(metres * pixels_per_m))
-        coordinate = center - offset
-        if 0 <= coordinate < size:
-            cv2.line(
-                image,
-                (coordinate, 0),
-                (coordinate, size - 1),
-                (47, 47, 49),
-                1,
-            )
-            cv2.line(
-                image,
-                (0, coordinate),
-                (size - 1, coordinate),
-                (47, 47, 49),
-                1,
-            )
-
-    arrow_tip = (
-        center,
-        center - max(8, int(round(0.55 * pixels_per_m))),
-    )
-    cv2.arrowedLine(
-        image,
-        (center, center),
-        arrow_tip,
-        (245, 245, 245),
-        max(3, size // 80),
-        cv2.LINE_AA,
-        tipLength=0.26,
+    size = output_size
+    scale = float(size) / float(max(1, grid_size))
+    center = int(
+        round((float(grid_size // 2) + 0.5) * scale - 0.5)
     )
     cv2.circle(
         image,
         (center, center),
-        max(4, int(round(0.10 * pixels_per_m))),
-        (255, 0, 255),
+        9,
+        (255, 255, 255),
         -1,
         cv2.LINE_AA,
     )
+    cv2.circle(
+        image,
+        (center, center),
+        12,
+        (15, 15, 15),
+        2,
+        cv2.LINE_AA,
+    )
+    _draw_astra_label(
+        image,
+        "robot",
+        center,
+        center - 18,
+        (240, 240, 240),
+        scale=0.48,
+    )
 
-    candidate_radius = max(6, min(12, size // 38))
     for index, candidate in enumerate(result.get("candidates") or [], 1):
-        u, v = candidate["fused_bev_pixel"]
-        cv2.circle(
+        grid_u, grid_v = candidate["fused_bev_pixel"]
+        u = int(
+            round(
+                (float(grid_u) + 0.5)
+                * float(size)
+                / float(grid_size)
+                - 0.5
+            )
+        )
+        v = int(
+            round(
+                (float(grid_v) + 0.5)
+                * float(size)
+                / float(grid_size)
+                - 0.5
+            )
+        )
+        u = max(0, min(size - 1, u))
+        v = max(0, min(size - 1, v))
+        _draw_candidate_marker(
             image,
-            (int(u), int(v)),
-            candidate_radius + 2,
-            (17, 18, 22),
-            -1,
-            cv2.LINE_AA,
+            (u, v),
+            str(int(candidate.get("id", index))),
         )
-        cv2.circle(
-            image,
-            (int(u), int(v)),
-            candidate_radius,
-            (255, 225, 30),
-            max(2, size // 180),
-            cv2.LINE_AA,
-        )
-        # The candidate ID is the shared contract with the panorama
-        # projection.  Do not derive it from list position: both views must
-        # keep the exact same number after either image is resized.
-        text = str(candidate.get("id", index))
-        text_size, _ = cv2.getTextSize(
-            text,
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            1,
-        )
-        cv2.putText(
-            image,
-            text,
-            (
-                int(u) - text_size[0] // 2,
-                int(v) + text_size[1] // 2,
-            ),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (255, 255, 255),
-            1,
-            cv2.LINE_AA,
-        )
+    return image
 
-    bar_height = max(24, size // 13)
+
+def _draw_candidate_marker(
+    image,
+    center,
+    text,
+):
+    """Draw the same numbered cyan marker used by Geometric Global BEV."""
+    x, y = (int(center[0]), int(center[1]))
+    cv2.circle(
+        image,
+        (x, y),
+        HSGM_CANDIDATE_OUTLINE_RADIUS,
+        FUSION_CANDIDATE_OUTLINE_BGR,
+        HSGM_CANDIDATE_OUTLINE_THICKNESS,
+        cv2.LINE_AA,
+    )
+    cv2.circle(
+        image,
+        (x, y),
+        HSGM_CANDIDATE_RADIUS,
+        FUSION_CANDIDATE_FILL_BGR,
+        -1,
+        cv2.LINE_AA,
+    )
+    text_size = cv2.getTextSize(
+        text,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        HSGM_CANDIDATE_LABEL_SCALE,
+        1,
+    )[0]
+    cv2.putText(
+        image,
+        text,
+        (x - text_size[0] // 2, y + text_size[1] // 2),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        HSGM_CANDIDATE_LABEL_SCALE,
+        FUSION_CANDIDATE_LABEL_BGR,
+        1,
+        cv2.LINE_AA,
+    )
+
+
+def _draw_astra_label(
+    image,
+    text,
+    x,
+    y,
+    color,
+    *,
+    scale=0.5,
+    thickness=1,
+):
+    """Draw the same compact dark-backed label used by Astra."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    text_size, baseline = cv2.getTextSize(
+        text,
+        font,
+        scale,
+        thickness,
+    )
+    width, height = text_size
+    padding = 4
+    left = int(
+        np.clip(
+            x - width // 2 - padding,
+            2,
+            image.shape[1] - width - 2 * padding,
+        )
+    )
+    top = int(
+        np.clip(
+            y - height - baseline - padding,
+            2,
+            image.shape[0] - height - 2 * padding,
+        )
+    )
     cv2.rectangle(
         image,
-        (0, 0),
-        (size - 1, bar_height),
-        (17, 18, 21),
+        (left, top),
+        (
+            left + width + 2 * padding,
+            top + height + baseline + 2 * padding,
+        ),
+        (18, 22, 26),
         -1,
     )
     cv2.putText(
         image,
-        "FUSION | green=free red=blocked cyan#=stable candidate",
-        (6, bar_height - 7),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        max(0.30, min(0.42, size / 920.0)),
-        (235, 235, 235),
-        1,
+        text,
+        (left + padding, top + height + padding),
+        font,
+        scale,
+        color,
+        thickness,
         cv2.LINE_AA,
     )
-    return image
 
 
 def build_fused_local_bev(
@@ -2748,17 +3746,14 @@ def build_fused_local_bev(
     local_bev_image,
     lidar_points_local,
     *,
-    size=320,
-    range_m=9.0,
+    size=120,
+    display_size=None,
+    range_m=6.0,
+    local_bev_range_m=None,
     min_range_m=0.35,
     max_range_m=2.95,
-    max_candidates=12,
-    visual_margin_m=0.18,
+    max_candidates=ASTRA_WAYPOINT_CLUSTER_COUNT,
     required_clearance_m=0.18,
-    retained_clearance_m=None,
-    previous_candidates=None,
-    min_region_width_deg=8.0,
-    max_region_width_deg=60.0,
     min_spacing_m=0.60,
     camera_height_m=0.45,
     horizon_fraction=0.5,
@@ -2768,26 +3763,26 @@ def build_fused_local_bev(
     cluster_count=10,
     cluster_iterations=64,
     cluster_seed=42,
-    cluster_bonus=0.50,
 ):
     """Build one stateless fused BEV from the three current source frames."""
     size = _normalise_size(size)
-    retained_clearance = (
-        float(required_clearance_m)
-        if retained_clearance_m is None
-        else float(retained_clearance_m)
-    )
+    try:
+        display_size = (
+            size
+            if display_size is None
+            else int(display_size)
+        )
+    except (TypeError, ValueError):
+        display_size = size
+    if display_size is not None and display_size < 64:
+        display_size = size
     ranges_ok = all(
         math.isfinite(float(value))
         for value in (
             range_m,
             min_range_m,
             max_range_m,
-            visual_margin_m,
             required_clearance_m,
-            retained_clearance,
-            min_region_width_deg,
-            max_region_width_deg,
             min_spacing_m,
             camera_height_m,
             horizon_fraction,
@@ -2795,11 +3790,11 @@ def build_fused_local_bev(
             cluster_count,
             cluster_iterations,
             cluster_seed,
-            cluster_bonus,
         )
     )
     if (
         size is None
+        or display_size is None
         or not ranges_ok
         or range_m <= 0.5
         or min_range_m <= 0.0
@@ -2807,13 +3802,7 @@ def build_fused_local_bev(
         or max_candidates <= 0
         or cluster_count < 0
         or cluster_iterations <= 0
-        or cluster_bonus < 0.0
-        or visual_margin_m < 0.0
         or required_clearance_m < 0.0
-        or retained_clearance < 0.0
-        or retained_clearance > required_clearance_m
-        or min_region_width_deg <= 0.0
-        or max_region_width_deg < min_region_width_deg
         or min_spacing_m < 0.0
         or camera_height_m <= 0.0
         or not 0.1 <= horizon_fraction <= 0.9
@@ -2863,16 +3852,23 @@ def build_fused_local_bev(
         result = {
             "ready": False,
             "size": size,
+            "display_size": display_size,
             "range_m": float(range_m),
             "missing_sources": missing,
             "candidates": [],
             "source_masks": source_masks,
+            "candidate_algorithm": "astra_cluster_waypoints",
         }
         result["image"] = render_fused_local_bev(result)
         return result
 
-    local_evidence = extract_local_bev_evidence(
+    local_source_image = _local_bev_for_astra_range(
         local_bev_image,
+        float(range_m),
+        local_bev_range_m,
+    )
+    local_evidence = extract_local_bev_evidence(
+        local_source_image,
         size,
     )
     lidar_evidence = rasterize_lidar_evidence(
@@ -2967,41 +3963,75 @@ def build_fused_local_bev(
         size,
         float(range_m),
     )
-    sampling_component = stable_component
-    if sampling_allowed is not None:
-        # Re-sample inside the intersection with globally confirmed free
-        # space.  Keep local stable clearance as the robot-clearance measure,
-        # and keep the local component as the proof of current reachability.
-        # Requiring the historical global map itself to stay connected would
-        # remove a real local fork when its stale contour has a gap between
-        # the robot and one branch.
-        sampling_component = stable_component & sampling_allowed
-
-    # Sample stable proposals from the road structure that excludes only
-    # persistent obstacles.  Isolated raw returns still protect SCAN paths,
-    # but they must not erase every proposal on the alternate scan.
-    candidates = build_local_bev_candidates(
-        sampling_component,
-        stable_clearance_m,
-        free_score,
-        source_masks,
+    # The fused candidate map now follows Astra directly: mark observed road
+    # and occupied cells, retain the robot-connected component, enforce the
+    # shared 0.18 m clearance and 0.35-2.95 m annulus, then turn the K-means++
+    # cluster centers themselves into g1..gN waypoints.
+    astra_observed = (
+        free_mask
+        | source_masks["lidar_ground"]
+        | source_masks["lidar_observed"]
+    )
+    astra_grid = build_astra_waypoint_grid(
+        astra_observed,
+        safety_obstacle,
         size=size,
         range_m=float(range_m),
+        robot_radius_m=float(required_clearance_m),
         min_range_m=float(min_range_m),
         max_range_m=float(max_range_m),
-        max_candidates=int(max_candidates),
-        visual_margin_m=float(visual_margin_m),
-        min_region_width_deg=float(min_region_width_deg),
-        max_region_width_deg=float(max_region_width_deg),
-        min_spacing_m=float(min_spacing_m),
-        required_clearance_m=float(required_clearance_m),
-        retained_clearance_m=float(retained_clearance),
-        previous_candidates=previous_candidates,
+    )
+    candidates = build_astra_cluster_candidates(
+        astra_grid,
+        free_score,
+        source_masks,
         cluster_count=int(cluster_count),
         cluster_iterations=int(cluster_iterations),
         cluster_seed=int(cluster_seed),
-        cluster_bonus=float(cluster_bonus),
+        min_spacing_m=float(min_spacing_m),
+        min_range_m=float(min_range_m),
+        max_range_m=float(max_range_m),
+        max_candidates=int(max_candidates),
     )
+    if sampling_allowed is not None:
+        candidates = [
+            candidate
+            for candidate in candidates
+            if sampling_allowed[
+                int(candidate["fused_bev_pixel"][1]),
+                int(candidate["fused_bev_pixel"][0]),
+            ]
+        ]
+        for index, candidate in enumerate(candidates, 1):
+            candidate["id"] = index
+            candidate["label"] = "g%d" % index
+    candidate_allowed_mask = astra_grid["navigable"].copy()
+    if sampling_allowed is not None:
+        candidate_allowed_mask &= sampling_allowed
+    grid_rows, grid_columns = np.indices(
+        (size, size),
+        dtype=np.float64,
+    )
+    grid_center = float(size // 2)
+    grid_pixels_per_m = float(size) / float(range_m)
+    grid_forward = (
+        grid_center - grid_rows
+    ) / grid_pixels_per_m
+    grid_left = (
+        grid_center - grid_columns
+    ) / grid_pixels_per_m
+    grid_radius = np.hypot(grid_forward, grid_left)
+    candidate_stability_mask = (
+        stable_component
+        & (
+            stable_clearance_m
+            >= float(required_clearance_m)
+        )
+        & (grid_radius >= float(min_range_m))
+        & (grid_radius <= float(max_range_m))
+    )
+    if sampling_allowed is not None:
+        candidate_stability_mask &= sampling_allowed
     for candidate in candidates:
         local_z_m = ground_height_at(
             lidar_evidence.get("ground_plane"),
@@ -3025,10 +4055,24 @@ def build_fused_local_bev(
     result = {
         "ready": ready,
         "size": size,
+        "display_size": display_size,
         "range_m": float(range_m),
         "resolution_m": float(range_m) / float(size),
+        "local_bev_source_range_m": (
+            None
+            if local_bev_range_m is None
+            else float(local_bev_range_m)
+        ),
         "missing_sources": missing_evidence,
         "source_masks": source_masks,
+        "candidate_algorithm": "astra_cluster_waypoints",
+        "astra_observed_mask": astra_grid["observed"],
+        "astra_occupied_mask": astra_grid["occupied"],
+        "astra_connected_mask": astra_grid["connected"],
+        "astra_navigable_mask": astra_grid["navigable"],
+        "candidate_allowed_mask": candidate_allowed_mask,
+        "candidate_stability_mask": candidate_stability_mask,
+        "astra_clearance_m": astra_grid["clearance"],
         "free_score": free_score,
         "free_mask": free_mask,
         "candidate_free_mask": candidate_free_mask,

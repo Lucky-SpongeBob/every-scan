@@ -7,12 +7,18 @@ and adds bounded, algorithm-based recovery for global drift:
 
 1. Scan Context with 20 rings, 60 sectors, ring-key KD-tree candidates,
    sector-key alignment, and column-wise cosine distance.
-2. PCL point-to-point ICP between the current cloud and a candidate-centered
-   historical submap.
+2. PCL GICP between the current cloud and a candidate-centered historical
+   submap, with a bounded point-to-point ICP fallback when GICP cannot produce
+   an accepted transform.
 3. GTSAM ISAM2 pose-graph optimization with fixed odometry factors and a
    Cauchy robust kernel on loop factors.
 4. A live-scan relocalization gate. A large graph correction freezes output
    until the stationary live scan independently relocalizes against history.
+5. Multi-frame loop confirmation. A candidate must report a consistent
+   correction from independent keyframes before a loop factor is queued.
+6. A checksummed, atomically replaced persistent global map. On restart the
+   map is loaded for Scan Context relocalization but is never treated as a
+   trusted live pose until the stationary robot matches it.
 
 The ROS 1 reference uses keyframe-only output. This package adds the transport
 layer required by SCAN-Planner: continuous corrected odometry, input health,
@@ -30,6 +36,7 @@ FAST-LIO2
             -> /LIO/pgo/pose_reset_epoch
             -> /LIO/pgo/status
             -> /LIO/pgo/loop_markers
+            <-> /lio_sc_pgo/save_map
                  -> lio_bridge
                       -> /LIO/odom_vehicle
                       -> /LIO/odom_imu
@@ -43,6 +50,12 @@ FAST-LIO2
 `world -> base -> body` transform tree, L1 point-cloud fusion, and chassis
 velocity estimation.
 
+The SC-PGO keyframe/loop cloud input remains the Mid-360 registered body cloud
+by default. L1 continues to enrich the downstream SCAN/navigation cloud after
+the calibrated bridge transform. Promoting L1 into the Scan Context/GICP cloud
+requires separate synchronized time-offset and extrinsic validation on the live
+robot, so it is intentionally not enabled without field data.
+
 ## Algorithm
 
 - Keyframes are created when continuous translation or rotation accumulation
@@ -53,13 +66,20 @@ velocity estimation.
   the most recent `30` keyframes. The descriptor implementation and the
   `0.1` sector-key local rotation search follow the public implementation.
 - The history submap around the Scan Context candidate is transformed into the
-  candidate keyframe frame using the optimized graph poses. ICP runs in that
-  same frame, so its final transform is directly the graph measurement
+  candidate keyframe frame using the optimized graph poses. Registration runs
+  in that same frame, so its final transform is directly the graph measurement
   `T_candidate_current`.
-- ICP starts from the graph-predicted relative pose, the Scan Context yaw
-  hypothesis, and the identity-translation fallback. A candidate is accepted
-  only when ICP converges, the mean squared nearest-neighbour error over inliers
-  is below `0.05 m^2`, and the inlier ratio is at least `0.45`.
+- Registration starts from the graph-predicted relative pose, the Scan Context
+  yaw hypothesis, and the identity-translation fallback. GICP uses local
+  covariance estimates from the voxelized keyframes. A result is accepted only
+  when it converges to a valid rigid transform, the mean squared
+  nearest-neighbour error over inliers is below `0.05 m^2`, and the inlier ratio
+  is at least `0.45`. If GICP fails, point-to-point ICP is tried and the status
+  JSON records which method produced the result.
+- A geometrically accepted loop is still pending until `loop_consensus_count`
+  independent query keyframes report a similar correction (`0.20 m` and `3 deg`
+  by default). A different candidate, an inconsistent residual, an empty
+  candidate window, or a graph reset clears the pending confirmation.
 - GTSAM uses:
   - `PriorFactor` at the first keyframe;
   - `BetweenFactor` for adjacent raw keyframes, with odometry covariance that
@@ -84,6 +104,42 @@ velocity estimation.
   recreates the adjacent odometry and active loop constraints. This preserves
   the global coordinate frame while bounding CPU and memory use.
 - Smoothing runs in a worker thread. ICP never runs in the odometry callback.
+
+## Persistent global map and startup relocalization
+
+When `persistent_map_path` is non-empty, the node keeps a bounded global map of
+keyframe indices, optimized `T_world_keyframe` poses, and voxelized local
+clouds. The binary format has an explicit magic/version, finite-value and size
+checks, a trailing FNV-1a checksum, and atomic temporary-file replacement.
+Rejected/truncated files are never overwritten.
+
+On shutdown the node saves the map if new keyframes or pose-graph corrections
+changed the current revision. The normal Go2 stop script also calls
+`/lio_sc_pgo/save_map` before stopping the node so a large map has time to
+finish writing:
+
+```bash
+ros2 service call /lio_sc_pgo/save_map std_srvs/srv/Trigger {}
+```
+
+If a stored map exists at startup:
+
+1. the node loads and validates it before accepting live topics;
+2. the active pose graph remains empty and `health=false`;
+3. the live, stationary scan is matched against the stored Scan Context and
+   submap database;
+4. the existing consensus and FAST-LIO local-map reset path runs;
+5. only after the reset epoch and next valid scan is a new active session
+   anchored in the old map frame.
+
+This is a prior-map/reuse layer. Stored historical poses are not rewritten by a
+new session; the current session is anchored at the relocalized pose and
+continues its bounded active pose graph. The file contains geometry and poses,
+not the session-only BEV images or VLM visual history.
+
+Panorama frames are not sent to this C++ pose graph. A future visual place
+verification gate should use compact workstation-side descriptors or pass/fail
+results; raw panorama images must not enter the Go2 optimization path.
 
 ## Continuous correction and SCAN safety
 
@@ -168,9 +224,12 @@ and use Go2-specific integration parameters:
 - `scan_context_max_radius: 25.0` fits the Go2 indoor operating range.
 - `scan_context_distance_threshold: 0.30`.
 - `loop_history_search_radius: 25` keyframes around the candidate.
+- `registration_method: gicp` with `icp_point_to_point_fallback: true`.
 - `icp_max_correspondence_distance: 1.0` restricts local correspondences to
   the same place instead of spanning tens of metres.
 - `loop_fitness_score_threshold: 0.05` and `loop_min_inlier_ratio: 0.45`.
+- `loop_consensus_count: 2`, `loop_consensus_translation_m: 0.20`, and
+  `loop_consensus_rotation_deg: 3.0` reject isolated false loops.
 - `loop_detection_period_sec: 1.0` is also the retry period while stationary
   relocalization is required.
 - `pose_reset_translation_m: 0.25` and `pose_reset_rotation_deg: 5.0` are the
@@ -180,9 +239,25 @@ and use Go2-specific integration parameters:
   `relocalization_consensus_count: 2`.
 - `max_keyframes: 500` bounds the active fixed-lag pose-graph window.
 - `max_global_keyframes: 2000` bounds the persistent recovery map.
+- `persistent_map_path` defaults to
+  `/home/unitree/SCAN-Planner/maps/lio_sc_pgo_global.map`;
+  `persistent_map_load_enabled` and `persistent_map_save_enabled` can disable
+  loading or saving independently.
 - `relocalization_stationary_chassis_speed_mps: 0.05` and
   `chassis_speed_max_age_sec: 0.30` define the chassis stillness signal used
   before relocalization.
 
-No synthetic correctness tests are included here. Validation uses public
-LiDAR data and the real Go2 sensor stream.
+Build and run the ROS-independent tests with:
+
+```bash
+source /opt/ros/foxy/setup.bash
+colcon build --packages-select lio_sc_pgo --symlink-install \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DCMAKE_PREFIX_PATH="$HOME/.local/calib_deps"
+(cd build/lio_sc_pgo && ctest --output-on-failure)
+```
+
+The tests cover recovery state transitions, bounded graph compaction, loop
+consensus, GICP/point-to-point registration, persistent-map round trips, and
+startup relocalization database reconstruction. Real-robot validation is still
+required for final GICP and consensus thresholds.

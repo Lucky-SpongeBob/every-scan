@@ -627,19 +627,6 @@ class CartographerBEVMapper:
         ).astype(np.uint8) * 255
         return free, occupied
 
-    def global_active_bounds(self):
-        bounds = list(self.finished_submap_bounds)
-        if self._active_bounds is not None:
-            bounds.append(self._active_bounds)
-        if not bounds:
-            return None
-        return (
-            min(bound[0] for bound in bounds),
-            max(bound[1] for bound in bounds),
-            min(bound[2] for bound in bounds),
-            max(bound[3] for bound in bounds),
-        )
-
     def sample_global(self, world_x, world_y):
         if self.local_grid is None:
             return None

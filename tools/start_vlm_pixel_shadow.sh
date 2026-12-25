@@ -9,6 +9,11 @@ LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
+PYTHON_VERSION=$(
+  "$PYTHON_EXECUTABLE" -c \
+    'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null \
+    || printf '3.8'
+)
 SCRIPT=${SCAN_VLM_PIXEL_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/vlm_pixel_shadow.py}
 INTERVAL=${SCAN_VLM_PIXEL_INTERVAL:-8}
 MAX_DISTANCE=${SCAN_VLM_PIXEL_MAX_DISTANCE:-5.5}
@@ -27,34 +32,53 @@ PANORAMA_VLM_JPEG_QUALITY=${SCAN_VLM_PANORAMA_JPEG_QUALITY:-85}
 PANORAMA_OVERLAY_TOPIC=${SCAN_PANORAMA_OVERLAY_TOPIC:-/go2/panorama/vlm_candidate_overlay}
 PANORAMA_OVERLAY_WIDTH=${SCAN_PANORAMA_OVERLAY_WIDTH:-960}
 PANORAMA_OVERLAY_INTERVAL=${SCAN_PANORAMA_OVERLAY_INTERVAL:-0.25}
+PANORAMA_ROAD_ENABLE=${SCAN_PANORAMA_ROAD_SEGMENTATION:-1}
+PANORAMA_ROAD_MODEL=${SCAN_PANORAMA_ROAD_MODEL:-$LOCAL_WS/perception/models/segformer_b0_ade_512/model.onnx}
+PANORAMA_ROAD_INPUT_SIZE=${SCAN_PANORAMA_ROAD_INPUT_SIZE:-512}
+PANORAMA_ROAD_CPU_THREADS=${SCAN_PANORAMA_ROAD_CPU_THREADS:-1}
+PANORAMA_ROAD_INTERVAL=${SCAN_PANORAMA_ROAD_MIN_INTERVAL:-0.20}
+PANORAMA_ROAD_THRESHOLD=${SCAN_PANORAMA_ROAD_THRESHOLD:-0.65}
+PANORAMA_ROAD_MIN_COMPONENT_CELLS=${SCAN_PANORAMA_ROAD_MIN_COMPONENT_CELLS:-32}
+PANORAMA_ROAD_MIN_RANGE_M=${SCAN_PANORAMA_ROAD_MIN_RANGE_M:-0.35}
+PANORAMA_ROAD_MAX_AGE=${SCAN_PANORAMA_ROAD_MAX_MASK_AGE:-0.75}
+PANORAMA_ROAD_OPACITY=${SCAN_PANORAMA_ROAD_OVERLAY_OPACITY:-0.38}
+PANORAMA_ROAD_MAP_MAX_RANGE=${SCAN_PANORAMA_ROAD_MAP_MAX_RANGE:-10.0}
+PANORAMA_ROAD_MAP_SAMPLE_WIDTH=${SCAN_PANORAMA_ROAD_MAP_SAMPLE_WIDTH:-320}
+PANORAMA_ROAD_MAP_GRID_SIZE=${SCAN_PANORAMA_ROAD_MAP_GRID_SIZE:-320}
+PANORAMA_ROAD_MAP_OPACITY=${SCAN_PANORAMA_ROAD_MAP_OPACITY:-0.38}
+PANORAMA_ROAD_PYTHON_DIR=${SCAN_PANORAMA_ROAD_PYTHON_DIR:-$LOCAL_WS/perception/.venv/lib/python$PYTHON_VERSION/site-packages}
 FUSED_LOCAL_BEV_TOPIC=${SCAN_FUSED_LOCAL_BEV_TOPIC:-/vlm_pixel_shadow/fused_local_bev}
-FUSED_LOCAL_BEV_SIZE=${SCAN_FUSED_LOCAL_BEV_SIZE:-320}
+FUSED_LOCAL_BEV_SIZE=${SCAN_FUSED_LOCAL_BEV_SIZE:-120}
+FUSED_LOCAL_BEV_DISPLAY_SIZE=${SCAN_FUSED_LOCAL_BEV_DISPLAY_SIZE:-320}
+FUSED_LOCAL_BEV_RANGE=${SCAN_FUSED_LOCAL_BEV_RANGE:-6.0}
 FUSED_SOURCE_MAX_AGE=${SCAN_FUSED_SOURCE_MAX_AGE:-0.85}
 FUSED_CANDIDATE_CLEARANCE=${SCAN_FUSED_CANDIDATE_CLEARANCE:-0.18}
 FUSED_CANDIDATE_MAX_RANGE=${SCAN_FUSED_CANDIDATE_MAX_RANGE:-2.95}
-FUSED_CANDIDATE_MAX_COUNT=${SCAN_FUSED_CANDIDATE_MAX_COUNT:-12}
+FUSED_CANDIDATE_MAX_COUNT=${SCAN_FUSED_CANDIDATE_MAX_COUNT:-10}
 FUSED_CANDIDATE_CLUSTER_COUNT=${SCAN_FUSED_CANDIDATE_CLUSTER_COUNT:-10}
 FUSED_CANDIDATE_CLUSTER_ITERATIONS=${SCAN_FUSED_CANDIDATE_CLUSTER_ITERATIONS:-64}
 FUSED_CANDIDATE_CLUSTER_SEED=${SCAN_FUSED_CANDIDATE_CLUSTER_SEED:-42}
-FUSED_CANDIDATE_CLUSTER_BONUS=${SCAN_FUSED_CANDIDATE_CLUSTER_BONUS:-0.50}
+FUSED_STABILITY_HOLD_SECONDS=${SCAN_FUSED_STABILITY_HOLD_SECONDS:-8.0}
+FUSED_STABILITY_CONFIRM_FRAMES=${SCAN_FUSED_STABILITY_CONFIRM_FRAMES:-4}
+FUSED_STABILITY_MATCH_RADIUS=${SCAN_FUSED_STABILITY_MATCH_RADIUS:-0.45}
 FUSED_GLOBAL_OBSTACLE_CLEARANCE=${SCAN_FUSED_GLOBAL_OBSTACLE_CLEARANCE:-0.10}
 FUSED_GLOBAL_MAP_MAX_AGE=${SCAN_FUSED_GLOBAL_MAP_MAX_AGE:-3.0}
-FUSED_CANDIDATE_HOLD_SECONDS=${SCAN_FUSED_CANDIDATE_HOLD_SECONDS:-3.0}
 AGENT_HISTORY_WINDOW=${SCAN_AGENT_HISTORY_WINDOW:-8}
 AGENT_HISTORY_REPEAT_RADIUS=${SCAN_AGENT_HISTORY_REPEAT_RADIUS:-1.0}
 AGENT_GOAL_REACHED_RADIUS=${SCAN_AGENT_GOAL_REACHED_RADIUS:-0.75}
+AGENT_STALL_REPLAN_SECONDS=${SCAN_AGENT_STALL_REPLAN_SECONDS:-12.0}
+AGENT_MAX_CONSECUTIVE_ROTATIONS=${SCAN_AGENT_MAX_CONSECUTIVE_ROTATIONS:-1}
+AGENT_MAX_CONSECUTIVE_ROTATION_DEG=${SCAN_AGENT_MAX_CONSECUTIVE_ROTATION_DEG:-120}
+GLOBAL_PLAN_ROBOT_RADIUS=${SCAN_GLOBAL_PLAN_ROBOT_RADIUS:-0.12}
 GEOMETRIC_CLICK_MIN_RANGE=${SCAN_GEOMETRIC_CLICK_MIN_RANGE:-0.35}
 GEOMETRIC_CLICK_MAX_RANGE=${SCAN_GEOMETRIC_CLICK_MAX_RANGE:-5.5}
 GEOMETRIC_CLICK_CLEARANCE=${SCAN_GEOMETRIC_CLICK_CLEARANCE:-0.28}
 GEOMETRIC_CLICK_SEMANTIC_CLEARANCE=${SCAN_GEOMETRIC_CLICK_SEMANTIC_CLEARANCE:-0.50}
+GEOMETRIC_CLICK_SNAP_MAX=${SCAN_GEOMETRIC_CLICK_SNAP_MAX_M:-1.25}
 FUSED_CLOUD_COORDINATE_FRAME=${SCAN_FUSED_CLOUD_COORDINATE_FRAME:-body}
 PANORAMA_CALIBRATION=${SCAN_PANORAMA_CALIBRATION:-$HOME/SuperMap/calibration_panorama.yaml}
 PANORAMA_CANDIDATE_MIN_RANGE=${SCAN_PANORAMA_CANDIDATE_MIN_RANGE:-0.35}
 PANORAMA_CANDIDATE_MAX_RANGE=${SCAN_PANORAMA_CANDIDATE_MAX_RANGE:-2.95}
-PANORAMA_MAX_CANDIDATES=${SCAN_PANORAMA_MAX_CANDIDATES:-12}
-PANORAMA_CANDIDATE_CLEARANCE=${SCAN_PANORAMA_CANDIDATE_CLEARANCE:-0.18}
-PANORAMA_CANDIDATE_MIN_REGION=${SCAN_PANORAMA_CANDIDATE_MIN_REGION:-8.0}
-PANORAMA_CANDIDATE_MAX_REGION=${SCAN_PANORAMA_CANDIDATE_MAX_REGION:-60.0}
 PANORAMA_CANDIDATE_MIN_SPACING=${SCAN_PANORAMA_CANDIDATE_MIN_SPACING:-0.60}
 PANORAMA_CAMERA_HEIGHT=${SCAN_PANORAMA_CAMERA_HEIGHT:-0.45}
 PANORAMA_HORIZON_FRACTION=${SCAN_PANORAMA_HORIZON_FRACTION:-0.50}
@@ -111,7 +135,7 @@ case "$API_BACKEND" in
         done
       fi
       if ! llama_health; then
-        printf '警告: llama.cpp 当前不可用；仍启动 VLM/相机叠加节点，前置相机正常显示，VLM 选点会在模型恢复后可用。\n' >&2
+        printf '警告: llama.cpp 当前不可用；仍启动 VLM/相机叠加节点，前置相机正常显示，VLM 决策会在模型恢复后可用。\n' >&2
       fi
     fi
     export VLM_API_KEY=local-llama-cpp
@@ -143,6 +167,12 @@ set -u
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file://$LOCAL_DDS_CONFIG
 export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
+if [[ -d "$PANORAMA_ROAD_PYTHON_DIR" ]]; then
+  export PYTHONPATH="$PANORAMA_ROAD_PYTHON_DIR${PYTHONPATH:+:$PYTHONPATH}"
+fi
 
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py' quiet
 launcher=(
@@ -157,7 +187,6 @@ launcher=(
   --semantic-object-max-distance "$SEMANTIC_MAX_DISTANCE"
   --display-image-width "$DISPLAY_IMAGE_WIDTH"
   --semantic-projection-interval "$SEMANTIC_PROJECTION_INTERVAL"
-  --panorama-image-topic "$PANORAMA_TOPIC"
   --panorama-compressed-topic "$PANORAMA_COMPRESSED_TOPIC"
   --panorama-max-age "$PANORAMA_MAX_AGE"
   --panorama-vlm-image-width "$PANORAMA_VLM_WIDTH"
@@ -165,6 +194,19 @@ launcher=(
   --panorama-candidate-overlay-topic "$PANORAMA_OVERLAY_TOPIC"
   --panorama-candidate-overlay-width "$PANORAMA_OVERLAY_WIDTH"
   --panorama-candidate-overlay-interval "$PANORAMA_OVERLAY_INTERVAL"
+  --panorama-road-model "$PANORAMA_ROAD_MODEL"
+  --panorama-road-input-size "$PANORAMA_ROAD_INPUT_SIZE"
+  --panorama-road-cpu-threads "$PANORAMA_ROAD_CPU_THREADS"
+  --panorama-road-min-interval "$PANORAMA_ROAD_INTERVAL"
+  --panorama-road-threshold "$PANORAMA_ROAD_THRESHOLD"
+  --panorama-road-min-component-cells "$PANORAMA_ROAD_MIN_COMPONENT_CELLS"
+  --panorama-road-min-range-m "$PANORAMA_ROAD_MIN_RANGE_M"
+  --panorama-road-max-mask-age "$PANORAMA_ROAD_MAX_AGE"
+  --panorama-road-overlay-opacity "$PANORAMA_ROAD_OPACITY"
+  --panorama-road-map-max-range-m "$PANORAMA_ROAD_MAP_MAX_RANGE"
+  --panorama-road-map-sample-width "$PANORAMA_ROAD_MAP_SAMPLE_WIDTH"
+  --panorama-road-map-grid-size "$PANORAMA_ROAD_MAP_GRID_SIZE"
+  --panorama-road-map-opacity "$PANORAMA_ROAD_MAP_OPACITY"
   --panorama-calibration-file "$PANORAMA_CALIBRATION"
   --panorama-target-min-confidence "$PANORAMA_TARGET_MIN_CONFIDENCE"
   --panorama-target-max-range-m "$PANORAMA_TARGET_MAX_RANGE"
@@ -173,6 +215,8 @@ launcher=(
   --panorama-target-min-clearance-m "$PANORAMA_TARGET_MIN_CLEARANCE"
   --fused-local-bev-topic "$FUSED_LOCAL_BEV_TOPIC"
   --fused-local-bev-size "$FUSED_LOCAL_BEV_SIZE"
+  --fused-local-bev-display-size "$FUSED_LOCAL_BEV_DISPLAY_SIZE"
+  --fused-local-bev-range-m "$FUSED_LOCAL_BEV_RANGE"
   --fused-source-max-age "$FUSED_SOURCE_MAX_AGE"
   --fused-candidate-clearance-m "$FUSED_CANDIDATE_CLEARANCE"
   --fused-candidate-max-range-m "$FUSED_CANDIDATE_MAX_RANGE"
@@ -180,24 +224,26 @@ launcher=(
   --fused-candidate-cluster-count "$FUSED_CANDIDATE_CLUSTER_COUNT"
   --fused-candidate-cluster-iterations "$FUSED_CANDIDATE_CLUSTER_ITERATIONS"
   --fused-candidate-cluster-seed "$FUSED_CANDIDATE_CLUSTER_SEED"
-  --fused-candidate-cluster-bonus "$FUSED_CANDIDATE_CLUSTER_BONUS"
+  --fused-stability-hold-seconds "$FUSED_STABILITY_HOLD_SECONDS"
+  --fused-stability-confirm-frames "$FUSED_STABILITY_CONFIRM_FRAMES"
+  --fused-stability-match-radius-m "$FUSED_STABILITY_MATCH_RADIUS"
   --fused-global-obstacle-clearance-m "$FUSED_GLOBAL_OBSTACLE_CLEARANCE"
   --fused-global-map-max-age "$FUSED_GLOBAL_MAP_MAX_AGE"
-  --fused-candidate-hold-seconds "$FUSED_CANDIDATE_HOLD_SECONDS"
   --agent-history-window "$AGENT_HISTORY_WINDOW"
   --agent-history-repeat-radius-m "$AGENT_HISTORY_REPEAT_RADIUS"
   --agent-goal-reached-radius-m "$AGENT_GOAL_REACHED_RADIUS"
+  --agent-stall-replan-seconds "$AGENT_STALL_REPLAN_SECONDS"
+  --agent-max-consecutive-rotations "$AGENT_MAX_CONSECUTIVE_ROTATIONS"
+  --agent-max-consecutive-rotation-deg "$AGENT_MAX_CONSECUTIVE_ROTATION_DEG"
+  --global-plan-robot-radius-m "$GLOBAL_PLAN_ROBOT_RADIUS"
   --geometric-click-min-range-m "$GEOMETRIC_CLICK_MIN_RANGE"
   --geometric-click-max-range-m "$GEOMETRIC_CLICK_MAX_RANGE"
   --geometric-click-clearance-m "$GEOMETRIC_CLICK_CLEARANCE"
   --geometric-click-semantic-clearance-m "$GEOMETRIC_CLICK_SEMANTIC_CLEARANCE"
+  --geometric-click-snap-max-m "$GEOMETRIC_CLICK_SNAP_MAX"
   --fused-cloud-coordinate-frame "$FUSED_CLOUD_COORDINATE_FRAME"
   --panorama-candidate-min-range-m "$PANORAMA_CANDIDATE_MIN_RANGE"
   --panorama-candidate-max-range-m "$PANORAMA_CANDIDATE_MAX_RANGE"
-  --panorama-max-candidates "$PANORAMA_MAX_CANDIDATES"
-  --panorama-candidate-clearance-m "$PANORAMA_CANDIDATE_CLEARANCE"
-  --panorama-candidate-min-region-deg "$PANORAMA_CANDIDATE_MIN_REGION"
-  --panorama-candidate-max-region-deg "$PANORAMA_CANDIDATE_MAX_REGION"
   --panorama-candidate-min-spacing-m "$PANORAMA_CANDIDATE_MIN_SPACING"
   --panorama-camera-height-m "$PANORAMA_CAMERA_HEIGHT"
   --panorama-horizon-fraction "$PANORAMA_HORIZON_FRACTION"
@@ -207,6 +253,11 @@ if [[ "$ENABLE_THINKING" == "1" ]]; then
   launcher+=(--enable-thinking)
 else
   launcher+=(--disable-thinking)
+fi
+if [[ "$PANORAMA_ROAD_ENABLE" == "1" ]]; then
+  launcher+=(--panorama-road-segmentation)
+else
+  launcher+=(--no-panorama-road-segmentation)
 fi
 launcher+=(--reasoning-effort "$REASONING_EFFORT")
 launcher+=(--thinking-max-tokens "$THINKING_MAX_TOKENS")
@@ -237,17 +288,34 @@ printf '自动选点: %s\n' "$AUTO_SELECT"
 printf '地图标记: /vlm_pixel_shadow\n'
 printf '像素标注图: /go2/front_camera/vlm_point_overlay\n'
 printf '实时全景候选图: %s\n' "$PANORAMA_OVERLAY_TOPIC"
-printf '当前帧融合局部 BEV: %s（%s px，源最大帧龄 %s 秒）\n' \
-  "$FUSED_LOCAL_BEV_TOPIC" "$FUSED_LOCAL_BEV_SIZE" "$FUSED_SOURCE_MAX_AGE"
-printf '融合候选: 最多保留 %s 个稳定分支，最大 %s 米，局部净空 %s 米，全局障碍确认 %s 米，Geometric Global BEV 最大帧龄 %s 秒；固定方向采样后按当前连通分支聚类\n' \
+ROAD_SEGMENTATION_LABEL=关闭
+if [[ "$PANORAMA_ROAD_ENABLE" == "1" ]]; then
+  ROAD_SEGMENTATION_LABEL=开启
+fi
+printf '全景路面分割: %s（%s px，%s CPU 线程，最短间隔 %s 秒）\n' \
+  "$ROAD_SEGMENTATION_LABEL" "$PANORAMA_ROAD_INPUT_SIZE" \
+  "$PANORAMA_ROAD_CPU_THREADS" "$PANORAMA_ROAD_INTERVAL"
+printf '当前帧融合局部 BEV: %s（栅格 %s×%s / %s m，显示 %s px，源最大帧龄 %s 秒）\n' \
+  "$FUSED_LOCAL_BEV_TOPIC" "$FUSED_LOCAL_BEV_SIZE" \
+  "$FUSED_LOCAL_BEV_SIZE" "$FUSED_LOCAL_BEV_RANGE" \
+  "$FUSED_LOCAL_BEV_DISPLAY_SIZE" "$FUSED_SOURCE_MAX_AGE"
+printf 'Astra 融合候选: K-means++ 最多 %s 个，最大 %s 米，局部净空 %s 米，全局障碍确认 %s 米，Geometric Global BEV 最大帧龄 %s 秒\n' \
   "$FUSED_CANDIDATE_MAX_COUNT" "$FUSED_CANDIDATE_MAX_RANGE" \
   "$FUSED_CANDIDATE_CLEARANCE" \
   "$FUSED_GLOBAL_OBSTACLE_CLEARANCE" "$FUSED_GLOBAL_MAP_MAX_AGE"
-printf 'Astra 可通行聚类: K=%s，迭代=%s，随机种子=%s；候选中心权重=%s\n' \
+printf 'Astra 可通行聚类: K=%s，迭代=%s，随机种子=%s\n' \
   "$FUSED_CANDIDATE_CLUSTER_COUNT" \
   "$FUSED_CANDIDATE_CLUSTER_ITERATIONS" \
-  "$FUSED_CANDIDATE_CLUSTER_SEED" \
-  "$FUSED_CANDIDATE_CLUSTER_BONUS"
+  "$FUSED_CANDIDATE_CLUSTER_SEED"
+printf '候选稳定跟踪: 当前安全栅格确认时可保持 %s 秒；新候选连续确认 %s 帧；匹配半径 %s 米\n' \
+  "$FUSED_STABILITY_HOLD_SECONDS" \
+  "$FUSED_STABILITY_CONFIRM_FRAMES" \
+  "$FUSED_STABILITY_MATCH_RADIUS"
+printf '自主探索旋转预算: 同位置最多连续旋转 %s 次、累计 %s 度；超限后强制选择安全探索路线\n' \
+  "$AGENT_MAX_CONSECUTIVE_ROTATIONS" \
+  "$AGENT_MAX_CONSECUTIVE_ROTATION_DEG"
+printf '全局 BEV A* 机器人半径: %s 米（候选和自由点使用同一连通性检查）\n' \
+  "$GLOBAL_PLAN_ROBOT_RADIUS"
 printf '物体检测数据: %s\n' "$DETECTION_URL"
 printf 'BEV 语义置信度阈值: %s\n' "$SEMANTIC_MIN_CONFIDENCE"
 printf '相机显示宽度: %s px\n' "$DISPLAY_IMAGE_WIDTH"

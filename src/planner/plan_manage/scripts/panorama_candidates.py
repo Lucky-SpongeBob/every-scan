@@ -16,8 +16,21 @@ import cv2
 import numpy as np
 import yaml
 
+from hsgm_bev import (
+    HSGM_CANDIDATE_BGR,
+    HSGM_CANDIDATE_OUTLINE_RADIUS,
+    HSGM_CANDIDATE_OUTLINE_THICKNESS,
+    HSGM_CANDIDATE_RADIUS,
+)
 
-CANDIDATE_BGR = (255, 225, 30)
+CANDIDATE_BGR = HSGM_CANDIDATE_BGR
+CANDIDATE_OUTLINE_BGR = (18, 20, 24)
+CANDIDATE_LABEL_BGR = (18, 20, 24)
+PANORAMA_CANDIDATE_RADIUS = HSGM_CANDIDATE_RADIUS + 2
+PANORAMA_CANDIDATE_OUTLINE_RADIUS = (
+    HSGM_CANDIDATE_OUTLINE_RADIUS + 2
+)
+PANORAMA_CANDIDATE_LABEL_SCALE = 0.34
 _BEARING_BINS = 180
 _RADIUS_BINS = 96
 _ANALYSIS_WIDTH = 960
@@ -139,6 +152,57 @@ def panorama_alignment(calibration):
             shift / calibration.width * 360.0
         ),
     }
+
+
+def align_panorama_to_body_forward(image, calibration):
+    """Shift an equirectangular panorama so body forward is image center.
+
+    Astra uses the same convention: candidate projection adds ``shift_px``
+    and the displayed panorama is remapped by the opposite pixel shift.  A
+    boolean road mask is aligned with nearest-neighbour interpolation so it
+    remains pixel-aligned with the image before VLM overlays are drawn.
+    """
+    if image is None or calibration is None:
+        return image, panorama_alignment(calibration)
+    array = np.asarray(image)
+    if array.ndim not in (2, 3):
+        return image, panorama_alignment(calibration)
+    height, width = array.shape[:2]
+    alignment = panorama_alignment(calibration)
+    calibration_width = float(max(1, int(calibration.width)))
+    shift_px = (
+        float(alignment["shift_px"])
+        * float(width)
+        / calibration_width
+    )
+    scaled_alignment = {
+        "shift_px": shift_px,
+        "yaw_shift_deg": float(
+            shift_px / float(max(1, width)) * 360.0
+        ),
+    }
+    if abs(shift_px) < 1e-6:
+        return array.copy(), scaled_alignment
+    columns = np.arange(width, dtype=np.float32)[None, :]
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    map_x = np.broadcast_to(
+        (columns - shift_px) % width,
+        (height, width),
+    ).copy()
+    map_y = np.broadcast_to(rows, (height, width)).copy()
+    interpolation = (
+        cv2.INTER_NEAREST
+        if array.ndim == 2
+        else cv2.INTER_LINEAR
+    )
+    aligned = cv2.remap(
+        array,
+        map_x,
+        map_y,
+        interpolation=interpolation,
+        borderMode=cv2.BORDER_WRAP,
+    )
+    return aligned, scaled_alignment
 
 
 def project_body_points_to_panorama(
@@ -279,6 +343,290 @@ def panorama_pixel_to_body_ray(
         np.asarray(calibration.translation, dtype=np.float64).copy(),
         ray_body / norm,
     )
+
+
+def panorama_road_mask_to_local_points(
+    road_mask,
+    calibration,
+    ground_height_m,
+    *,
+    min_range_m=0.35,
+    max_range_m=10.0,
+    sample_width=320,
+):
+    """Project marked panorama road pixels onto the local ground plane.
+
+    The calibration must be expressed in the same frame as ``road_mask``'s
+    camera rays and ``ground_height_m``.  Every sampled road pixel is
+    converted to a calibrated equirectangular ray and intersected with the
+    horizontal ground plane.  Upward rays and intersections beyond the
+    requested range are rejected.
+    """
+    summary = {
+        "projection_model": "calibrated_equirectangular_ground",
+        "input_road_pixels": 0,
+        "sample_road_pixels": 0,
+        "mapped_points": 0,
+        "rejected_upward": 0,
+        "rejected_out_of_range": 0,
+        "ground_z_m": None,
+        "range_m": [float(min_range_m), float(max_range_m)],
+    }
+    if (
+        road_mask is None
+        or calibration is None
+        or not isinstance(road_mask, np.ndarray)
+    ):
+        summary["reason"] = "road_mask_or_calibration_unavailable"
+        return np.empty((0, 3), dtype=np.float64), summary
+    mask = np.asarray(road_mask, dtype=bool)
+    if (
+        mask.ndim != 2
+        or mask.shape[0] < 16
+        or mask.shape[1] < 16
+    ):
+        summary["reason"] = "invalid_road_mask"
+        return np.empty((0, 3), dtype=np.float64), summary
+    try:
+        ground_z = float(ground_height_m)
+        minimum = float(min_range_m)
+        maximum = float(max_range_m)
+        desired_width = int(sample_width)
+    except (TypeError, ValueError):
+        summary["reason"] = "invalid_projection_parameters"
+        return np.empty((0, 3), dtype=np.float64), summary
+    if (
+        not math.isfinite(ground_z)
+        or not math.isfinite(minimum)
+        or not math.isfinite(maximum)
+        or minimum <= 0.0
+        or maximum <= minimum
+        or desired_width < 16
+    ):
+        summary["reason"] = "invalid_projection_parameters"
+        return np.empty((0, 3), dtype=np.float64), summary
+
+    height, width = mask.shape
+    summary["input_road_pixels"] = int(np.count_nonzero(mask))
+    if summary["input_road_pixels"] == 0:
+        summary["reason"] = "empty_road_mask"
+        return np.empty((0, 3), dtype=np.float64), summary
+    scale = min(1.0, float(desired_width) / float(width))
+    sample_width_px = max(16, int(round(width * scale)))
+    sample_height_px = max(
+        16,
+        int(round(height * scale)),
+    )
+    sampled = cv2.resize(
+        mask.astype(np.uint8),
+        (sample_width_px, sample_height_px),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    kernel3 = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (3, 3),
+    )
+    sampled = cv2.morphologyEx(sampled, cv2.MORPH_CLOSE, kernel3)
+    sampled = cv2.morphologyEx(sampled, cv2.MORPH_OPEN, kernel3)
+    rows, columns = np.nonzero(sampled)
+    summary["sample_road_pixels"] = int(len(rows))
+    summary["ground_z_m"] = round(ground_z, 4)
+    if not len(rows):
+        summary["reason"] = "road_pixels_removed_by_smoothing"
+        return np.empty((0, 3), dtype=np.float64), summary
+
+    u_norm = (columns.astype(np.float64) + 0.5) / float(
+        sample_width_px
+    )
+    v_norm = (rows.astype(np.float64) + 0.5) / float(
+        sample_height_px
+    )
+    alignment = panorama_alignment(calibration)
+    panorama_column = (
+        u_norm * float(calibration.width)
+        - float(alignment["shift_px"])
+    )
+    azimuth = (
+        (
+            panorama_column
+            - float(calibration.forward_column)
+        )
+        / float(calibration.width)
+        * math.radians(float(calibration.horizontal_fov_deg))
+    )
+    azimuth = (azimuth + math.pi) % (2.0 * math.pi) - math.pi
+    panorama_row = v_norm * float(calibration.height)
+    elevation = (
+        (
+            float(calibration.horizon_row)
+            - panorama_row
+        )
+        / float(calibration.height)
+        * math.radians(float(calibration.vertical_fov_deg))
+    )
+    cos_elevation = np.cos(elevation)
+    rays_panorama = np.column_stack(
+        (
+            np.sin(azimuth) * cos_elevation,
+            -np.sin(elevation),
+            np.cos(azimuth) * cos_elevation,
+        )
+    )
+    rays_local = (
+        rays_panorama @ np.asarray(
+            calibration.rotation,
+            dtype=np.float64,
+        ).T
+    )
+    origin = np.asarray(
+        calibration.translation,
+        dtype=np.float64,
+    )
+    vertical_delta = float(ground_z - origin[2])
+    downward = -rays_local[:, 2]
+    downward_valid = downward > 1e-5
+    summary["rejected_upward"] = int(
+        len(downward_valid) - np.count_nonzero(downward_valid)
+    )
+    if vertical_delta >= 0.0 or not np.any(downward_valid):
+        summary["reason"] = "no_downward_ground_ray"
+        return np.empty((0, 3), dtype=np.float64), summary
+
+    indices = np.flatnonzero(downward_valid)
+    distance = vertical_delta / (downward[indices] * -1.0)
+    candidates = (
+        origin[None, :]
+        + distance[:, None] * rays_local[indices]
+    )
+    horizontal_range = distance * np.hypot(
+        rays_local[indices, 0],
+        rays_local[indices, 1],
+    )
+    in_range = (
+        (distance > 0.0)
+        & (horizontal_range >= minimum)
+        & (horizontal_range <= maximum)
+    )
+    summary["rejected_out_of_range"] = int(
+        len(indices) - np.count_nonzero(in_range)
+    )
+    points = candidates[in_range]
+    if not len(points):
+        summary["reason"] = "no_point_inside_range"
+        return np.empty((0, 3), dtype=np.float64), summary
+    summary["mapped_points"] = int(len(points))
+    summary["reason"] = ""
+    return points, summary
+
+
+def rasterize_panorama_road_points_to_geometric_mask(
+    points_local,
+    geometric_meta,
+    *,
+    grid_size=320,
+):
+    """Rasterize local ground points into the global geometric-map grid."""
+    summary = {
+        "input_points": 0,
+        "points_in_map": 0,
+        "coverage_ratio": 0.0,
+        "grid_size": int(grid_size),
+        "reason": "",
+    }
+    if not isinstance(geometric_meta, dict):
+        summary["reason"] = "geometric_meta_unavailable"
+        return np.zeros((max(1, int(grid_size)),) * 2, dtype=bool), summary
+    size = max(32, min(1024, int(grid_size)))
+    empty = np.zeros((size, size), dtype=bool)
+    summary["grid_size"] = size
+    points = np.asarray(points_local, dtype=np.float64)
+    if (
+        points.ndim != 2
+        or points.shape[1] < 3
+        or not len(points)
+    ):
+        summary["reason"] = "no_local_points"
+        return empty, summary
+    summary["input_points"] = int(len(points))
+    try:
+        robot_x = float(geometric_meta["robot_x"])
+        robot_y = float(geometric_meta["robot_y"])
+        robot_yaw = float(geometric_meta.get("robot_yaw", 0.0))
+        center_x = float(geometric_meta["center_x"])
+        center_y = float(geometric_meta["center_y"])
+        view_range = float(geometric_meta["view_range_m"])
+    except (KeyError, TypeError, ValueError):
+        summary["reason"] = "invalid_geometric_meta"
+        return empty, summary
+    if not (
+        math.isfinite(robot_x)
+        and math.isfinite(robot_y)
+        and math.isfinite(robot_yaw)
+        and math.isfinite(center_x)
+        and math.isfinite(center_y)
+        and math.isfinite(view_range)
+        and view_range > 0.0
+    ):
+        summary["reason"] = "invalid_geometric_meta"
+        return empty, summary
+
+    finite = np.isfinite(points[:, :3]).all(axis=1)
+    local = points[finite, :3]
+    cos_yaw = math.cos(robot_yaw)
+    sin_yaw = math.sin(robot_yaw)
+    world_x = (
+        robot_x
+        + cos_yaw * local[:, 0]
+        - sin_yaw * local[:, 1]
+    )
+    world_y = (
+        robot_y
+        + sin_yaw * local[:, 0]
+        + cos_yaw * local[:, 1]
+    )
+    normalized_x = 0.5 + (world_x - center_x) / view_range
+    normalized_y = 0.5 - (world_y - center_y) / view_range
+    in_map = (
+        (normalized_x >= 0.0)
+        & (normalized_x <= 1.0)
+        & (normalized_y >= 0.0)
+        & (normalized_y <= 1.0)
+    )
+    if not np.any(in_map):
+        summary["reason"] = "no_projected_point_inside_geometry_map"
+        return empty, summary
+    columns = np.rint(
+        normalized_x[in_map] * float(size - 1)
+    ).astype(np.int32)
+    rows = np.rint(
+        normalized_y[in_map] * float(size - 1)
+    ).astype(np.int32)
+    mask = np.zeros((size, size), dtype=np.uint8)
+    mask[rows, columns] = 1
+    mask = cv2.dilate(
+        mask,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    )
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+    result = mask > 0
+    summary["points_in_map"] = int(np.count_nonzero(in_map))
+    summary["coverage_ratio"] = round(
+        float(np.count_nonzero(result))
+        / float(size * size),
+        6,
+    )
+    if not np.any(result):
+        summary["reason"] = "projected_points_removed_by_smoothing"
+    return result, summary
 
 
 def panorama_bbox_to_local_ground(
@@ -1296,9 +1644,6 @@ def build_panorama_candidates(
             selected,
             int(width),
             int(height),
-            camera_height_m=camera_height_m,
-            horizon_fraction=horizon_fraction,
-            forward_offset_deg=forward_offset_deg,
             calibration=calibration,
             ground_height_m=ground_height_m,
             preserve_ids=False,
@@ -1316,27 +1661,19 @@ def project_panorama_candidates(
     candidates,
     image_width,
     image_height,
-    camera_height_m=0.45,
-    horizon_fraction=0.5,
-    forward_offset_deg=0.0,
+    calibration,
     preserve_ids=False,
-    calibration=None,
     ground_height_m=None,
 ):
-    """Project candidate ground points into the calibrated panorama."""
-    if (
-        image_width < 16
-        or image_height < 16
-        or not math.isfinite(camera_height_m)
-        or camera_height_m <= 0.0
-        or not 0.1 <= horizon_fraction <= 0.9
-    ):
+    """Project candidate ground points through Astra's shared calibration."""
+    if image_width < 16 or image_height < 16:
+        return []
+    if calibration is None:
         return []
 
-    offset = math.radians(float(forward_offset_deg))
     alignment = panorama_alignment(calibration)
     default_ground_z = (
-        -abs(float(camera_height_m))
+        -abs(float(calibration.translation[2]))
         if ground_height_m is None
         else float(ground_height_m)
     )
@@ -1350,65 +1687,44 @@ def project_panorama_candidates(
             continue
         if radius_m <= 1e-6:
             continue
-        if calibration is not None:
-            try:
-                local_z = float(candidate["local_z_m"])
-            except (KeyError, TypeError, ValueError):
-                local_z = default_ground_z
-            if not math.isfinite(local_z):
-                local_z = default_ground_z
-            u_array, v_array, valid_array = (
-                project_body_points_to_panorama(
-                    calibration,
-                    [[forward, left, local_z]],
-                    image_width,
-                    image_height,
-                )
+        try:
+            local_z = float(candidate["local_z_m"])
+        except (KeyError, TypeError, ValueError):
+            local_z = default_ground_z
+        if not math.isfinite(local_z):
+            local_z = default_ground_z
+        u_array, v_array, valid_array = (
+            project_body_points_to_panorama(
+                calibration,
+                [[forward, left, local_z]],
+                image_width,
+                image_height,
             )
-            if not bool(valid_array[0]):
-                continue
-            u = float(u_array[0])
-            v = float(v_array[0])
-            u_norm = u / float(image_width)
-            v_norm = v / float(image_height - 1)
-        else:
-            bearing = _wrap_angle(math.atan2(left, forward) - offset)
-            u_norm = (0.5 - bearing / (2.0 * math.pi)) % 1.0
-            elevation = math.atan2(-float(camera_height_m), radius_m)
-            v_norm = min(
-                0.95,
-                max(
-                    0.05,
-                    float(horizon_fraction) - elevation / math.pi,
-                ),
-            )
+        )
+        if not bool(valid_array[0]):
+            continue
+        u = float(u_array[0])
+        v = float(v_array[0])
+        u_norm = u / float(image_width)
+        v_norm = v / float(image_height - 1)
         item = dict(candidate)
-        if calibration is not None:
-            item["panorama_pixel"] = [
-                int(round(u)) % int(image_width),
-                int(round(v_norm * (image_height - 1))),
-            ]
-        else:
-            item["panorama_pixel"] = [
-                int(round(u_norm * (image_width - 1))),
-                int(round(v_norm * (image_height - 1))),
-            ]
+        item["panorama_pixel"] = [
+            int(round(u)) % int(image_width),
+            int(round(v_norm * (image_height - 1))),
+        ]
         item["panorama_x"] = round(u_norm, 6)
         item["panorama_y"] = round(v_norm, 6)
         item["panorama_projection_model"] = (
             "calibrated_equirectangular"
-            if calibration is not None
-            else "height_horizon_equirectangular"
         )
-        if calibration is not None:
-            item["panorama_alignment_shift_px"] = round(
-                alignment["shift_px"],
-                3,
-            )
-            item["panorama_alignment_yaw_deg"] = round(
-                alignment["yaw_shift_deg"],
-                3,
-            )
+        item["panorama_alignment_shift_px"] = round(
+            alignment["shift_px"],
+            3,
+        )
+        item["panorama_alignment_yaw_deg"] = round(
+            alignment["yaw_shift_deg"],
+            3,
+        )
         projected.append(item)
 
     projected.sort(
@@ -1487,6 +1803,114 @@ def _draw_wrapped_circle(
         )
 
 
+def _draw_wrapped_candidate_marker(
+    image,
+    center,
+    text,
+):
+    """Draw the geometry-map marker style, slightly enlarged for panorama."""
+    width = image.shape[1]
+    x = int(round(float(center[0]))) % width
+    y = int(round(float(center[1])))
+    positions = [x]
+    if x - PANORAMA_CANDIDATE_OUTLINE_RADIUS < 0:
+        positions.append(x + width)
+    elif x + PANORAMA_CANDIDATE_OUTLINE_RADIUS >= width:
+        positions.append(x - width)
+    for position in positions:
+        cv2.circle(
+            image,
+            (position, y),
+            PANORAMA_CANDIDATE_OUTLINE_RADIUS,
+            CANDIDATE_OUTLINE_BGR,
+            HSGM_CANDIDATE_OUTLINE_THICKNESS,
+            cv2.LINE_AA,
+        )
+        cv2.circle(
+            image,
+            (position, y),
+            PANORAMA_CANDIDATE_RADIUS,
+            CANDIDATE_BGR,
+            -1,
+            cv2.LINE_AA,
+        )
+        text_size = cv2.getTextSize(
+            text,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            PANORAMA_CANDIDATE_LABEL_SCALE,
+            1,
+        )[0]
+        cv2.putText(
+            image,
+            text,
+            (
+                position - text_size[0] // 2,
+                y + text_size[1] // 2,
+            ),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            PANORAMA_CANDIDATE_LABEL_SCALE,
+            CANDIDATE_LABEL_BGR,
+            1,
+            cv2.LINE_AA,
+        )
+
+
+def _draw_wrapped_label(
+    image,
+    text,
+    x,
+    y,
+    color,
+    *,
+    scale=0.5,
+    thickness=1,
+):
+    """Draw Astra's dark-backed label without crossing the panorama seam."""
+    height, width = image.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (text_width, text_height), baseline = cv2.getTextSize(
+        text,
+        font,
+        scale,
+        thickness,
+    )
+    padding = 4
+    left = int(
+        np.clip(
+            x - text_width // 2 - padding,
+            padding,
+            width - text_width - 3 * padding,
+        )
+    )
+    top = int(
+        np.clip(
+            y - text_height - baseline - padding,
+            padding,
+            height - text_height - 3 * padding,
+        )
+    )
+    cv2.rectangle(
+        image,
+        (left, top),
+        (
+            left + text_width + 2 * padding,
+            top + text_height + baseline + 2 * padding,
+        ),
+        (18, 22, 26),
+        -1,
+    )
+    cv2.putText(
+        image,
+        text,
+        (left + padding, top + text_height + padding),
+        font,
+        scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
 def annotate_panorama_candidates(
     image,
     candidates,
@@ -1498,51 +1922,19 @@ def annotate_panorama_candidates(
         return image.copy() if image is not None else image
     annotated = image.copy()
     height, width = annotated.shape[:2]
-    radius = max(8, min(18, int(round(width / 64.0))))
-    font_scale = max(0.42, min(0.68, width / 1150.0))
     for candidate in candidates or []:
         try:
             u = int(candidate["panorama_pixel"][0])
             v = int(candidate["panorama_pixel"][1])
         except (KeyError, TypeError, ValueError, IndexError):
             continue
-        v = min(height - radius - 4, max(radius + 4, v))
-        _draw_wrapped_circle(
+        v = min(height - 1, max(0, v))
+        _draw_wrapped_candidate_marker(
             annotated,
             (u, v),
-            radius + 4,
-            (16, 18, 22),
-        )
-        _draw_wrapped_circle(
-            annotated,
-            (u, v),
-            radius,
-            CANDIDATE_BGR,
-            3,
-        )
-        label_u = min(width - radius - 4, max(radius + 4, u))
-        text = "%s%s" % (label_prefix, candidate["id"])
-        size, _ = cv2.getTextSize(
-            text,
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale,
-            2,
-        )
-        cv2.putText(
-            annotated,
-            text,
-            (
-                label_u - size[0] // 2,
-                v + size[1] // 2,
-            ),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
+            str(int(candidate["id"])),
         )
 
-    selected_label = None
     if selected_candidate:
         try:
             u = int(selected_candidate["panorama_pixel"][0])
@@ -1629,39 +2021,4 @@ def annotate_panorama_candidates(
                 cv2.LINE_AA,
             )
 
-    marker_name = (
-        "%s#" % label_prefix if label_prefix else "#"
-    )
-    legend = (
-        "CYAN %s = STABLE FUSED-BEV DIRECTION CANDIDATE"
-        % marker_name
-    )
-    if selected_label:
-        legend += " | ORANGE = %s" % selected_label
-    scale = max(0.36, min(0.52, width / 1500.0))
-    size, baseline = cv2.getTextSize(
-        legend,
-        cv2.FONT_HERSHEY_SIMPLEX,
-        scale,
-        1,
-    )
-    left = max(8, width - size[0] - 24)
-    top = max(42, int(height * 0.055))
-    cv2.rectangle(
-        annotated,
-        (left, top),
-        (left + size[0] + 16, top + size[1] + baseline + 12),
-        (16, 18, 22),
-        -1,
-    )
-    cv2.putText(
-        annotated,
-        legend,
-        (left + 8, top + size[1] + 5),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        scale,
-        (255, 225, 30) if not selected_label else (0, 165, 255),
-        1,
-        cv2.LINE_AA,
-    )
     return annotated

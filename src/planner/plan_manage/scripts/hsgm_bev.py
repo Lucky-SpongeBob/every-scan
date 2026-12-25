@@ -1,5 +1,6 @@
 """Semantic-geometric global BEV rendering for the VLM."""
 
+from collections import deque
 import math
 import os
 
@@ -19,6 +20,8 @@ HSGM_DETECTED_TARGET_BGR = (45, 65, 235)
 HSGM_OBSERVATION_BGR = (55, 220, 65)
 HSGM_HISTORY_OLD_BGR = (184, 130, 214)
 HSGM_HISTORY_NEW_BGR = (186, 54, 230)
+HSGM_PANORAMA_ROAD_BGR = (70, 215, 95)
+HSGM_PANORAMA_ROAD_BORDER_BGR = (35, 145, 55)
 HSGM_CANDIDATE_RADIUS = 6
 HSGM_CANDIDATE_OUTLINE_RADIUS = 7
 HSGM_CANDIDATE_OUTLINE_THICKNESS = 2
@@ -446,13 +449,18 @@ def validate_hsgm_free_point(
     clearance_m=0.28,
     semantic_clearance_m=0.5,
     robot_link_radius_m=0.5,
+    snap_max_distance_m=0.0,
 ):
     """Validate one free-form point normalized inside the BEV map rectangle.
 
     The point does not need to belong to the sparse ``build_hsgm_candidates``
     set.  It does, however, have to be confirmed walkable, connected to the
     robot's global free-space component, clear of mapped obstacles, and within
-    the accepted navigation horizon.  Returning a candidate-shaped dictionary
+    the accepted navigation horizon.  When ``snap_max_distance_m`` is positive,
+    an otherwise valid click that is merely too close to the road edge may
+    move along the same connected component to the nearest point satisfying
+    the clearance requirement.  It never jumps to a disconnected component or
+    crosses an obstacle/unknown gap.  Returning a candidate-shaped dictionary
     keeps the later world-coordinate path identical to selected H candidates.
     """
     if masks is None or not isinstance(layout, dict):
@@ -557,20 +565,101 @@ def validate_hsgm_free_point(
         return None, "clicked_point_disconnected_from_robot"
 
     reachable = (labels == robot_label).astype(np.uint8) * 255
-    distance = cv2.distanceTransform(reachable, cv2.DIST_L2, 5)
+    # Pad with a non-walkable border so the map rectangle boundary also
+    # counts as a clearance limit when a connected road fills the whole map.
+    padded_reachable = np.pad(
+        reachable,
+        1,
+        mode="constant",
+        constant_values=0,
+    )
+    distance = cv2.distanceTransform(
+        padded_reachable,
+        cv2.DIST_L2,
+        5,
+    )[1:-1, 1:-1]
     pixels_per_m = float(map_size - 1) / max(
         float(layout["view_range_m"]),
         1e-6,
     )
     point_clearance_m = float(distance[click_y, click_x]) / pixels_per_m
+    snap_distance_m = 0.0
     if point_clearance_m < float(clearance_m):
-        return None, "geometric_point_clearance_too_small"
+        max_snap_distance = max(0.0, float(snap_max_distance_m))
+        max_snap_pixels = int(
+            math.ceil(max_snap_distance * pixels_per_m)
+        )
+        snapped = None
+        if max_snap_pixels > 0:
+            required_clearance_px = (
+                float(clearance_m) * pixels_per_m
+            )
+            visited = np.zeros((height, width), dtype=np.uint8)
+            visited[click_y, click_x] = 1
+            queue = deque([(click_x, click_y, 0)])
+            while queue:
+                current_x, current_y, steps = queue.popleft()
+                if (
+                    float(distance[current_y, current_x])
+                    >= required_clearance_px
+                ):
+                    snapped = (
+                        current_x,
+                        current_y,
+                        steps,
+                    )
+                    break
+                if steps >= max_snap_pixels:
+                    continue
+                for delta_x, delta_y in (
+                    (1, 0),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                ):
+                    next_x = current_x + delta_x
+                    next_y = current_y + delta_y
+                    if (
+                        0 <= next_x < width
+                        and 0 <= next_y < height
+                        and not visited[next_y, next_x]
+                        and int(reachable[next_y, next_x]) > 0
+                    ):
+                        visited[next_y, next_x] = 1
+                        queue.append(
+                            (
+                                next_x,
+                                next_y,
+                                steps + 1,
+                            )
+                        )
+        if snapped is None:
+            return None, "geometric_point_clearance_too_small"
+        click_x, click_y, snap_steps = snapped
+        point_clearance_m = (
+            float(distance[click_y, click_x]) / pixels_per_m
+        )
+        snap_distance_m = float(snap_steps) / pixels_per_m
 
+    snapped_norm_x = float(click_x) / max(
+        1.0,
+        float(width - 1),
+    )
+    snapped_norm_y = float(click_y) / max(
+        1.0,
+        float(height - 1),
+    )
+    effective_norm_x = (
+        snapped_norm_x if snap_distance_m > 0.0 else norm_x
+    )
+    effective_norm_y = (
+        snapped_norm_y if snap_distance_m > 0.0 else norm_y
+    )
     world_x = float(layout["center_x"]) + (
-        norm_x - 0.5
+        effective_norm_x - 0.5
     ) * float(layout["view_range_m"])
     world_y = float(layout["center_y"]) + (
-        0.5 - norm_y
+        0.5 - effective_norm_y
     ) * float(layout["view_range_m"])
     forward, left, radius_m = _relative_position(
         (
@@ -606,8 +695,17 @@ def validate_hsgm_free_point(
             "geometric_clicked": True,
             "canvas_u": int(map_left + click_x),
             "canvas_v": int(map_top + click_y),
-            "bev_x": round(norm_x, 6),
-            "bev_y": round(norm_y, 6),
+            "bev_x": round(effective_norm_x, 6),
+            "bev_y": round(effective_norm_y, 6),
+            "requested_bev_x": round(norm_x, 6),
+            "requested_bev_y": round(norm_y, 6),
+            "geometric_clearance_snapped": bool(
+                snap_distance_m > 0.0
+            ),
+            "geometric_clearance_snap_distance_m": round(
+                snap_distance_m,
+                3,
+            ),
             "world_x": round(world_x, 4),
             "world_y": round(world_y, 4),
             "world_z": round(float(layout.get("robot_z", 0.0)), 4),
@@ -615,6 +713,324 @@ def validate_hsgm_free_point(
             "left_m": round(left, 3),
             "radius_m": round(radius_m, 3),
             "clearance_m": round(point_clearance_m, 3),
+            "robot_connected": True,
+        },
+        "",
+    )
+
+
+def global_bev_reachable_mask(
+    masks,
+    layout,
+    *,
+    robot_radius_m=0.12,
+    robot_link_radius_m=0.5,
+):
+    """Return cells connected to the robot under BEV A* clearance rules.
+
+    ``build_hsgm_candidates`` and free-point validation previously used the
+    raw walkable component.  The global A* planner then inflated obstacles by
+    the robot radius, so a narrow-looking road could be displayed as valid
+    while no executable route existed.  This helper mirrors that inflation
+    and returns the connected component reachable from the robot's current
+    free-space anchor.
+    """
+    if (
+        not isinstance(masks, dict)
+        or not isinstance(layout, dict)
+    ):
+        return None, "geometric_global_bev_unavailable"
+    try:
+        walkable = np.asarray(masks["walkable"], dtype=np.float32) > 0
+        obstacle = np.asarray(
+            masks.get(
+                "obstacle",
+                np.zeros_like(walkable, dtype=bool),
+            ),
+            dtype=np.float32,
+        ) > 0
+        map_left, map_top, map_size, _ = layout["map_rect"]
+        view_range_m = float(layout["view_range_m"])
+        robot_x = float(layout["robot_x"])
+        robot_y = float(layout["robot_y"])
+        center_x = float(layout["center_x"])
+        center_y = float(layout["center_y"])
+        radius_m = max(0.0, float(robot_radius_m))
+        link_radius_m = max(0.0, float(robot_link_radius_m))
+    except (KeyError, TypeError, ValueError):
+        return None, "geometric_navigation_parameters_invalid"
+    if (
+        walkable.ndim != 2
+        or walkable.shape[0] != int(map_size)
+        or walkable.shape[1] != int(map_size)
+        or obstacle.shape != walkable.shape
+        or view_range_m <= 1e-6
+    ):
+        return None, "geometric_navigation_mask_invalid"
+    known_free = walkable & ~obstacle
+    blocked = (~known_free).astype(np.uint8)
+    resolution = view_range_m / max(1.0, float(map_size))
+    radius_cells = max(
+        1,
+        int(math.ceil(radius_m / max(resolution, 1e-9))),
+    )
+    kernel_size = radius_cells * 2 + 1
+    inflated = cv2.dilate(
+        blocked,
+        cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (kernel_size, kernel_size),
+        ),
+    )
+    free = inflated == 0
+    if not np.any(free):
+        return None, "geometric_navigation_space_unavailable"
+
+    norm_x = 0.5 + (robot_x - center_x) / view_range_m
+    norm_y = 0.5 - (robot_y - center_y) / view_range_m
+    robot_x_px = int(
+        round(norm_x * float(int(map_size) - 1))
+    )
+    robot_y_px = int(
+        round(norm_y * float(int(map_size) - 1))
+    )
+    robot_x_px = max(0, min(int(map_size) - 1, robot_x_px))
+    robot_y_px = max(0, min(int(map_size) - 1, robot_y_px))
+    start_cell = None
+    if free[robot_y_px, robot_x_px]:
+        start_cell = (robot_x_px, robot_y_px)
+    else:
+        search_radius = max(
+            2,
+            int(math.ceil(link_radius_m / max(resolution, 1e-9))),
+        )
+        best_distance = float("inf")
+        for delta_y in range(-search_radius, search_radius + 1):
+            candidate_y = robot_y_px + delta_y
+            if not 0 <= candidate_y < int(map_size):
+                continue
+            for delta_x in range(
+                -search_radius,
+                search_radius + 1,
+            ):
+                candidate_x = robot_x_px + delta_x
+                if not 0 <= candidate_x < int(map_size):
+                    continue
+                if not free[candidate_y, candidate_x]:
+                    continue
+                distance = math.hypot(delta_x, delta_y)
+                if distance < best_distance:
+                    best_distance = distance
+                    start_cell = (candidate_x, candidate_y)
+    if start_cell is None:
+        return None, "robot_not_connected_to_navigation_space"
+
+    count, labels, _, _ = cv2.connectedComponentsWithStats(
+        free.astype(np.uint8),
+        8,
+    )
+    if count <= 1:
+        return None, "no_robot_connected_navigation_space"
+    start_label = int(labels[start_cell[1], start_cell[0]])
+    if start_label <= 0:
+        return None, "robot_navigation_component_unavailable"
+    reachable = labels == start_label
+    return reachable, ""
+
+
+def refine_geometric_point_to_road_center(
+    masks,
+    layout,
+    bev_x,
+    bev_y,
+    *,
+    panorama_road_mask=None,
+    snap_max_distance_m=1.25,
+    robot_radius_m=0.12,
+    min_clearance_m=0.28,
+    center_distance_bias=0.12,
+):
+    """Move a VLM point onto a reachable road and toward its center.
+
+    Known obstacles and unknown cells are rejected by construction.  When a
+    fresh panorama-road mask is available and overlaps the local road, it is
+    used as the preferred destination mask.  Within the bounded correction
+    radius, road clearance is maximized with a small distance penalty so the
+    point moves toward the local road center without jumping to an unrelated
+    corridor.
+    """
+    try:
+        norm_x = float(bev_x)
+        norm_y = float(bev_y)
+        snap_max = max(0.0, float(snap_max_distance_m))
+        robot_radius = max(0.0, float(robot_radius_m))
+        minimum_clearance = max(0.0, float(min_clearance_m))
+        distance_bias = max(0.0, float(center_distance_bias))
+    except (TypeError, ValueError):
+        return None, "invalid_road_center_parameters"
+    if not (
+        math.isfinite(norm_x)
+        and math.isfinite(norm_y)
+        and 0.0 <= norm_x <= 1.0
+        and 0.0 <= norm_y <= 1.0
+    ):
+        return None, "geometric_coordinates_out_of_map"
+    reachable, reachable_error = global_bev_reachable_mask(
+        masks,
+        layout,
+        robot_radius_m=robot_radius,
+    )
+    if reachable is None:
+        return None, reachable_error
+    height, width = reachable.shape[:2]
+    clicked_x = max(
+        0,
+        min(
+            width - 1,
+            int(round(norm_x * float(width - 1))),
+        ),
+    )
+    clicked_y = max(
+        0,
+        min(
+            height - 1,
+            int(round(norm_y * float(height - 1))),
+        ),
+    )
+    view_range = float(layout["view_range_m"])
+    pixels_per_m = max(1.0, float(width - 1)) / max(
+        view_range,
+        1e-6,
+    )
+    radius_px = max(
+        1,
+        int(math.ceil(snap_max * pixels_per_m)),
+    )
+    x0 = max(0, clicked_x - radius_px)
+    x1 = min(width, clicked_x + radius_px + 1)
+    y0 = max(0, clicked_y - radius_px)
+    y1 = min(height, clicked_y + radius_px + 1)
+
+    preferred = None
+    panorama_aligned = False
+    if (
+        isinstance(panorama_road_mask, np.ndarray)
+        and panorama_road_mask.ndim == 2
+        and panorama_road_mask.size > 0
+    ):
+        panorama_resized = (
+            cv2.resize(
+                panorama_road_mask.astype(np.uint8),
+                (width, height),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        )
+        candidate_preferred = reachable & panorama_resized
+        if np.any(candidate_preferred[y0:y1, x0:x1]):
+            preferred = candidate_preferred
+            panorama_aligned = True
+
+    candidates_mask = (
+        preferred if preferred is not None else reachable
+    )
+    local_y, local_x = np.nonzero(
+        candidates_mask[y0:y1, x0:x1]
+    )
+    if not len(local_y):
+        return None, "no_reachable_road_near_clicked_point"
+    candidate_x = local_x + x0
+    candidate_y = local_y + y0
+    distance_to_click = np.hypot(
+        candidate_x.astype(np.float32) - float(clicked_x),
+        candidate_y.astype(np.float32) - float(clicked_y),
+    )
+    maximum_pixel_distance = snap_max * pixels_per_m + 0.75
+    within_snap = distance_to_click <= maximum_pixel_distance
+    if not np.any(within_snap):
+        return None, "clicked_road_outside_correction_radius"
+    candidate_x = candidate_x[within_snap]
+    candidate_y = candidate_y[within_snap]
+    distance_to_click = distance_to_click[within_snap]
+    seed_index = int(np.argmin(distance_to_click))
+    seed_x = int(candidate_x[seed_index])
+    seed_y = int(candidate_y[seed_index])
+    component_count, component_labels = cv2.connectedComponents(
+        candidates_mask.astype(np.uint8),
+        connectivity=8,
+    )
+    if component_count <= 1:
+        return None, "no_connected_road_component"
+    seed_component = int(component_labels[seed_y, seed_x])
+    if seed_component <= 0:
+        return None, "road_correction_seed_not_walkable"
+    same_component = (
+        component_labels[candidate_y, candidate_x]
+        == seed_component
+    )
+    candidate_x = candidate_x[same_component]
+    candidate_y = candidate_y[same_component]
+    distance_to_click = distance_to_click[same_component]
+    if not len(candidate_x):
+        return None, "road_correction_component_unavailable"
+
+    clearance_px = cv2.distanceTransform(
+        reachable.astype(np.uint8),
+        cv2.DIST_L2,
+        5,
+    )
+    clearance_candidates = (
+        clearance_px[candidate_y, candidate_x]
+        / pixels_per_m
+    )
+    distance_candidates = distance_to_click / pixels_per_m
+    score = (
+        clearance_candidates
+        - distance_bias * distance_candidates
+    )
+    chosen_index = int(np.argmax(score))
+    chosen_x = int(candidate_x[chosen_index])
+    chosen_y = int(candidate_y[chosen_index])
+    clearance_m = float(clearance_candidates[chosen_index])
+    if clearance_m + 1e-6 < minimum_clearance:
+        return None, "no_safe_road_center_within_correction_radius"
+
+    effective_norm_x = float(chosen_x) / max(
+        1.0,
+        float(width - 1),
+    )
+    effective_norm_y = float(chosen_y) / max(
+        1.0,
+        float(height - 1),
+    )
+    world_x = float(layout["center_x"]) + (
+        effective_norm_x - 0.5
+    ) * view_range
+    world_y = float(layout["center_y"]) + (
+        0.5 - effective_norm_y
+    ) * view_range
+    correction_m = math.hypot(
+        effective_norm_x - norm_x,
+        effective_norm_y - norm_y,
+    ) * view_range
+    return (
+        {
+            "candidate_source": (
+                "panorama_road_centerline"
+                if panorama_aligned
+                else "geometric_road_centerline"
+            ),
+            "bev_x": round(effective_norm_x, 6),
+            "bev_y": round(effective_norm_y, 6),
+            "world_x": round(world_x, 4),
+            "world_y": round(world_y, 4),
+            "world_z": round(
+                float(layout.get("robot_z", 0.0)),
+                4,
+            ),
+            "clearance_m": round(clearance_m, 3),
+            "correction_distance_m": round(correction_m, 3),
+            "panorama_road_aligned": bool(panorama_aligned),
             "robot_connected": True,
         },
         "",
@@ -690,6 +1106,86 @@ def _draw_text_box(image, text, origin, color, scale=0.38):
         thickness,
         cv2.LINE_AA,
     )
+
+
+def _panorama_road_overlay_pixels(image, layout, road_mask):
+    if road_mask is None:
+        return None
+    mask = np.asarray(road_mask)
+    if mask.ndim != 2:
+        return None
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    selected = cv2.resize(
+        mask.astype(np.uint8),
+        (int(map_size), int(map_size)),
+        interpolation=cv2.INTER_NEAREST,
+    ) > 0
+    if not np.any(selected):
+        return selected
+    roi = image[
+        map_top:map_top + map_size,
+        map_left:map_left + map_size,
+    ]
+    # A panorama segmentation miss must never visually cover a confirmed
+    # geometry obstacle.  Keep black obstacle pixels visible.
+    confirmed_obstacle = np.max(roi, axis=2) <= 70
+    selected &= ~confirmed_obstacle
+    return selected
+
+
+def apply_panorama_road_overlay(
+    image,
+    layout,
+    road_mask,
+    *,
+    opacity=0.38,
+):
+    """Draw projected panorama road pixels as a visual-only map overlay."""
+    annotated = image.copy()
+    alpha = max(0.0, min(1.0, float(opacity)))
+    if alpha <= 0.0:
+        return annotated
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    selected = _panorama_road_overlay_pixels(
+        image,
+        layout,
+        road_mask,
+    )
+    if selected is None or not np.any(selected):
+        return annotated
+    roi = annotated[
+        map_top:map_top + map_size,
+        map_left:map_left + map_size,
+    ]
+    color = np.asarray(HSGM_PANORAMA_ROAD_BGR, dtype=np.float32)
+    pixels = roi[selected].astype(np.float32)
+    roi[selected] = np.clip(
+        pixels * (1.0 - alpha) + color * alpha,
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    contours, _ = cv2.findContours(
+        selected.astype(np.uint8),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if contours:
+        cv2.drawContours(
+            roi,
+            contours,
+            -1,
+            HSGM_PANORAMA_ROAD_BORDER_BGR,
+            2,
+            cv2.LINE_AA,
+        )
+    _draw_text_box(
+        annotated,
+        "PANORAMA ROAD PROJECTION",
+        (map_left + 8, map_top + 8),
+        HSGM_PANORAMA_ROAD_BORDER_BGR,
+        scale=0.34,
+    )
+    return annotated
 
 
 def _candidate_canvas_center(candidate, layout):
@@ -852,8 +1348,15 @@ def annotate_hsgm(
     trajectory=None,
     detected_target=None,
     target_label="TARGET",
+    panorama_road_mask=None,
+    panorama_road_opacity=0.38,
 ):
-    annotated = image.copy()
+    annotated = apply_panorama_road_overlay(
+        image,
+        layout,
+        panorama_road_mask,
+        opacity=panorama_road_opacity,
+    )
     map_left, map_top, map_size, _ = layout["map_rect"]
     object_rows = []
     trajectory_points = [
@@ -1292,6 +1795,8 @@ def render_hsgm_bev(
     trajectory=None,
     detected_target=None,
     target_label="TARGET",
+    panorama_road_mask=None,
+    panorama_road_opacity=0.38,
 ):
     semantic_objects = (
         filter_hsgm_semantic_objects(semantic_objects)
@@ -1342,6 +1847,8 @@ def render_hsgm_bev(
         trajectory=trajectory_points,
         detected_target=detected_target,
         target_label=target_label,
+        panorama_road_mask=panorama_road_mask,
+        panorama_road_opacity=panorama_road_opacity,
     )
     meta = {
         "size": int(layout["canvas_size"]),
@@ -1383,6 +1890,26 @@ def render_hsgm_bev(
             for value in list(target_world)[:3]
         ]
         meta["target_label"] = str(target_label)
+    if panorama_road_mask is not None:
+        selected = _panorama_road_overlay_pixels(
+            base,
+            layout,
+            panorama_road_mask,
+        )
+        overlay_pixels = (
+            0
+            if selected is None
+            else int(np.count_nonzero(selected))
+        )
+        meta["panorama_road_overlay"] = {
+            "available": overlay_pixels > 0,
+            "map_pixels": overlay_pixels,
+            "opacity": round(
+                max(0.0, min(1.0, float(panorama_road_opacity))),
+                3,
+            ),
+            "visual_overlay_only": True,
+        }
     if isinstance(detected_target, dict):
         detected_world = _semantic_world_xyz(detected_target)
         meta["detected_target"] = {
@@ -1416,16 +1943,3 @@ def render_hsgm_bev(
             _trajectory_segment_count(trajectory_points)
         )
     return image, meta, masks
-
-
-def hsgm_road_support(image, bev_x, bev_y):
-    height, width = image.shape[:2]
-    u = int(round(min(1.0, max(0.0, float(bev_x))) * (width - 1)))
-    v = int(round(min(1.0, max(0.0, float(bev_y))) * (height - 1)))
-    patch = image[max(0, v - 5):min(height, v + 6), max(0, u - 5):min(width, u + 6)]
-    if patch.size == 0:
-        return 0.0, (u, v)
-    target = np.array(HSGM_WALKABLE_BGR, dtype=np.float32)
-    distance = np.linalg.norm(patch.astype(np.float32) - target, axis=2)
-    fraction = float(np.count_nonzero(distance < 70.0)) / float(distance.size)
-    return fraction, (u, v)

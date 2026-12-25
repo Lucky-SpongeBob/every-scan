@@ -15,7 +15,9 @@ from hsgm_bev import (  # noqa: E402
     SEMANTIC_GEOMETRIC_BEV_TITLE,
     annotate_hsgm,
     build_hsgm_candidates,
+    global_bev_reachable_mask,
     hsgm_pixel_to_world,
+    refine_geometric_point_to_road_center,
     render_hsgm_base,
     render_hsgm_bev,
     validate_hsgm_free_point,
@@ -67,6 +69,152 @@ def test_hsgm_renderer_separates_geometry_and_unknown():
     assert np.any(
         np.all(canvas == np.asarray(HSGM_OBSTACLE_BGR), axis=2)
     )
+
+
+def test_panorama_road_overlay_is_visual_and_preserves_safety_masks():
+    image, meta = _synthetic_global_bev()
+    without, _, masks_without = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        output_size=768,
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+    )
+    road_mask = np.zeros((600, 600), dtype=bool)
+    road_mask[70:190, 130:250] = True
+    rendered, output_meta, masks_with = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        output_size=768,
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+        panorama_road_mask=road_mask,
+        panorama_road_opacity=0.38,
+    )
+
+    assert np.array_equal(
+        masks_with["walkable"],
+        masks_without["walkable"],
+    )
+    assert np.array_equal(
+        masks_with["obstacle"],
+        masks_without["obstacle"],
+    )
+    assert np.array_equal(
+        masks_with["unknown"],
+        masks_without["unknown"],
+    )
+    assert output_meta["panorama_road_overlay"] == {
+        "available": True,
+        "map_pixels": 120 * 120,
+        "opacity": 0.38,
+        "visual_overlay_only": True,
+    }
+    # The overlay changes the map pixels but not the underlying safety masks.
+    map_left, map_top, map_size, _ = output_meta["map_rect"]
+    sample_v = map_top + 130
+    sample_u = map_left + 190
+    sample = rendered[sample_v, sample_u]
+    baseline = without[sample_v, sample_u]
+    assert not np.array_equal(sample, baseline)
+    obstacle_u = map_left + map_size // 2
+    obstacle_v = map_top + map_size // 2
+    assert np.array_equal(
+        rendered[obstacle_v, obstacle_u],
+        without[obstacle_v, obstacle_u],
+    )
+    obstacle_only = np.zeros((600, 600), dtype=bool)
+    obstacle_only[300, 300] = True
+    obstacle_rendered, obstacle_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        output_size=768,
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+        panorama_road_mask=obstacle_only,
+    )
+    assert np.array_equal(obstacle_rendered, without)
+    assert obstacle_meta["panorama_road_overlay"]["available"] is False
+    assert obstacle_meta["panorama_road_overlay"]["map_pixels"] == 0
+
+
+def test_global_reachability_excludes_branch_behind_narrow_gap():
+    masks = {
+        "walkable": np.full((100, 100), 255, dtype=np.uint8),
+        "obstacle": np.zeros((100, 100), dtype=np.uint8),
+        "unknown": np.zeros((100, 100), dtype=np.uint8),
+    }
+    masks["walkable"][:, 50] = 0
+    masks["obstacle"][:, 50] = 255
+    masks["walkable"][49:51, 50] = 255
+    masks["obstacle"][49:51, 50] = 0
+    layout = {
+        "map_rect": [0, 0, 100, 100],
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": -4.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+    }
+
+    reachable, reason = global_bev_reachable_mask(
+        masks,
+        layout,
+        robot_radius_m=0.12,
+    )
+
+    assert reason == ""
+    assert reachable[50, 20]
+    assert not reachable[50, 80]
+
+
+def test_vlm_road_refinement_rejects_unknown_and_moves_to_center():
+    masks = {
+        "walkable": np.zeros((101, 101), dtype=np.uint8),
+        "obstacle": np.zeros((101, 101), dtype=np.uint8),
+        "unknown": np.full((101, 101), 255, dtype=np.uint8),
+    }
+    masks["walkable"][:, 40:61] = 255
+    masks["unknown"][:, 40:61] = 0
+    masks["obstacle"][:, :40] = 255
+    masks["obstacle"][:, 61:] = 255
+    layout = {
+        "map_rect": [0, 0, 101, 101],
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": 0.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+    }
+    panorama_road = np.zeros((101, 101), dtype=bool)
+    panorama_road[:, 44:57] = True
+
+    refined, reason = refine_geometric_point_to_road_center(
+        masks,
+        layout,
+        0.39,
+        0.50,
+        panorama_road_mask=panorama_road,
+        snap_max_distance_m=1.25,
+        min_clearance_m=0.28,
+    )
+
+    assert reason == ""
+    assert refined is not None
+    assert refined["bev_x"] == 0.50
+    assert refined["bev_y"] == 0.50
+    assert refined["panorama_road_aligned"] is True
+    assert refined["candidate_source"] == "panorama_road_centerline"
+    assert refined["clearance_m"] >= 0.6
+    assert refined["correction_distance_m"] > 1.0
 
 
 def test_hsgm_world_roundtrip_and_semantic_candidates():
@@ -162,6 +310,30 @@ def test_hsgm_free_point_accepts_connected_road_and_rejects_unsafe_cells():
     )
     assert selected is None
     assert reason == "geometric_point_too_close_to_semantic_object"
+
+
+def test_hsgm_free_point_snaps_edge_click_along_connected_road():
+    image, meta = _synthetic_global_bev()
+    _, layout, masks = render_hsgm_base(image, meta)
+
+    selected, reason = validate_hsgm_free_point(
+        masks,
+        layout,
+        0.20,
+        0.50,
+        clearance_m=0.28,
+        snap_max_distance_m=1.5,
+    )
+
+    assert reason == ""
+    assert selected is not None
+    assert selected["geometric_clearance_snapped"] is True
+    assert selected["geometric_clearance_snap_distance_m"] > 0.0
+    assert selected["clearance_m"] >= 0.28
+    assert selected["requested_bev_x"] == 0.2
+    assert selected["requested_bev_y"] == 0.5
+    assert selected["bev_x"] != selected["requested_bev_x"]
+    assert selected["robot_connected"] is True
 
 
 def test_hsgm_free_point_rejects_disconnected_road_component():
@@ -347,6 +519,35 @@ def test_geometry_render_marks_detected_target_and_safe_observation():
     assert output_meta["target_world_xyz"] == [-3.6, 0.0]
     assert output_meta["target_label"] == "OBSERVE"
     assert "detected_target" not in empty_meta
+
+
+def test_geometry_render_marks_vlm_point_without_detected_object():
+    image, meta = _synthetic_global_bev()
+    target_world = [-3.2, 1.4]
+
+    rendered, output_meta, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        target_world=target_world,
+        build_candidates=False,
+        include_semantics=False,
+        target_label="VLM TARGET",
+    )
+    empty, _, _ = render_hsgm_bev(
+        image,
+        meta,
+        [],
+        candidates=[],
+        build_candidates=False,
+        include_semantics=False,
+    )
+
+    assert not np.array_equal(rendered, empty)
+    assert output_meta["target_world_xyz"] == target_world
+    assert output_meta["target_label"] == "VLM TARGET"
+    assert "detected_target" not in output_meta
 
 
 def test_global_candidate_markers_are_compact_numbered_points():

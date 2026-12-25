@@ -15,6 +15,7 @@ lio_bridge:
     secondary_cloud_enabled: true
     secondary_cloud_topic: /utlidar/cloud_base
     secondary_cloud_max_age: 0.20
+    drift_settle_after_reset_sec: 4.0
     # T_body_base: raw /utlidar/cloud_base is already in Go2 base_link.
     # Translation is the base_link origin in the FAST-LIO body frame, derived
     # from the calibrated body-in-base position and the leveling rotation below.

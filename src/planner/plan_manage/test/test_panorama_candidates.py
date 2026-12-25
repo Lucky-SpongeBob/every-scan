@@ -2,7 +2,6 @@ import math
 from pathlib import Path
 import sys
 
-import cv2
 import numpy as np
 import pytest
 import yaml
@@ -13,14 +12,17 @@ sys.path.insert(0, str(SCRIPTS))
 
 from panorama_candidates import (  # noqa: E402
     PanoramaCalibration,
+    align_panorama_to_body_forward,
     annotate_panorama_candidates,
     build_panorama_candidates,
     estimate_panorama_bbox_lidar_range,
     load_panorama_calibration,
     panorama_bbox_to_local_at_range,
     panorama_bbox_to_local_ground,
+    panorama_road_mask_to_local_points,
     project_panorama_candidates,
     project_body_points_to_panorama,
+    rasterize_panorama_road_points_to_geometric_mask,
     transform_panorama_calibration,
 )
 
@@ -294,7 +296,8 @@ def test_panorama_projection_maps_directions_and_numbers():
         local,
         image_width=360,
         image_height=180,
-        camera_height_m=0.3,
+        calibration=_aligned_test_calibration(),
+        ground_height_m=-0.45,
     )
 
     by_x = {
@@ -321,12 +324,22 @@ def test_panorama_annotation_preserves_shape():
         ],
         image_width=240,
         image_height=120,
+        calibration=_aligned_test_calibration(),
     )
 
     annotated = annotate_panorama_candidates(image, candidates)
 
     assert annotated.shape == image.shape
     assert np.any(annotated != image)
+    assert np.any(
+        np.all(
+            annotated == np.asarray(
+                [255, 225, 30],
+                dtype=np.uint8,
+            ),
+            axis=2,
+        )
+    )
 
 
 def test_projection_preserves_fused_bev_candidate_ids():
@@ -349,6 +362,7 @@ def test_projection_preserves_fused_bev_candidate_ids():
         candidates,
         image_width=360,
         image_height=180,
+        calibration=_aligned_test_calibration(),
         preserve_ids=True,
     )
 
@@ -370,6 +384,7 @@ def test_selected_candidate_gets_distinct_panorama_marker():
         ],
         image_width=480,
         image_height=160,
+        calibration=_aligned_test_calibration(),
         preserve_ids=True,
     )
 
@@ -384,7 +399,7 @@ def test_selected_candidate_gets_distinct_panorama_marker():
     assert np.any(np.all(annotated == orange, axis=2))
 
 
-def test_panorama_agent_alias_prefix_changes_only_vlm_label():
+def test_panorama_marker_style_stays_identical_to_geometric_map():
     image = np.zeros((160, 480, 3), dtype=np.uint8)
     candidates = project_panorama_candidates(
         [
@@ -397,6 +412,7 @@ def test_panorama_agent_alias_prefix_changes_only_vlm_label():
         ],
         image_width=480,
         image_height=160,
+        calibration=_aligned_test_calibration(),
         preserve_ids=True,
     )
 
@@ -409,9 +425,7 @@ def test_panorama_agent_alias_prefix_changes_only_vlm_label():
 
     assert [item["id"] for item in candidates] == [5]
     assert prefixed.shape == plain.shape
-    assert np.count_nonzero(
-        np.any(prefixed != plain, axis=2)
-    ) > 0
+    assert np.array_equal(prefixed, plain)
 
 
 def test_calibrated_ground_projection_uses_body_extrinsics():
@@ -439,6 +453,30 @@ def test_calibrated_ground_projection_uses_body_extrinsics():
     )
     assert np.all(v > calibration.horizon_row)
     assert v[0] == np.min(v)
+
+
+def test_panorama_image_is_aligned_with_candidate_projection_coordinates():
+    matrix = np.eye(4, dtype=np.float64)
+    calibration = PanoramaCalibration(
+        width=360,
+        height=180,
+        forward_column=180.0,
+        horizon_row=90.0,
+        horizontal_fov_deg=360.0,
+        vertical_fov_deg=180.0,
+        body_from_panorama=matrix,
+    )
+    image = np.zeros((180, 360, 3), dtype=np.uint8)
+    image[40:50, 268:273] = 255
+
+    aligned, alignment = align_panorama_to_body_forward(
+        image,
+        calibration,
+    )
+
+    assert alignment["shift_px"] == pytest.approx(-90.0)
+    assert not np.any(aligned[40:50, 268:273])
+    assert np.all(aligned[40:50, 178:183] == 255)
 
 
 def test_calibrated_candidate_projection_preserves_ids_and_metadata():
@@ -649,3 +687,91 @@ def test_panorama_marker_wraps_across_horizontal_seam():
 
     # The right-edge circle also draws its wrapped part at the left edge.
     assert np.any(annotated[:, :8] != 0)
+
+
+def test_panorama_road_mask_projects_to_global_geometric_grid():
+    calibration = _aligned_test_calibration()
+    expected_local = np.asarray(
+        [2.0, 0.0, -0.45],
+        dtype=np.float64,
+    )
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        [expected_local],
+    )
+    assert valid[0]
+    road_mask = np.zeros(
+        (calibration.height, calibration.width),
+        dtype=bool,
+    )
+    center_u = int(round(float(u[0])))
+    center_v = int(round(float(v[0])))
+    road_mask[
+        center_v - 2:center_v + 3,
+        center_u - 2:center_u + 3,
+    ] = True
+
+    points, projection = panorama_road_mask_to_local_points(
+        road_mask,
+        calibration,
+        -0.45,
+        max_range_m=8.0,
+        sample_width=320,
+    )
+
+    assert projection["mapped_points"] == len(points)
+    assert len(points) > 0
+    assert np.allclose(points[:, 2], -0.45)
+    nearest = np.argmin(
+        np.hypot(
+            points[:, 0] - expected_local[0],
+            points[:, 1] - expected_local[1],
+        )
+    )
+    assert math.hypot(
+        points[nearest, 0] - expected_local[0],
+        points[nearest, 1] - expected_local[1],
+    ) < 0.25
+
+    geometric_meta = {
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": 0.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+    }
+    geometric_mask, raster = (
+        rasterize_panorama_road_points_to_geometric_mask(
+            points,
+            geometric_meta,
+            grid_size=101,
+        )
+    )
+
+    assert raster["points_in_map"] > 0
+    assert geometric_mask[50, 70]
+    assert raster["coverage_ratio"] > 0.0
+
+
+def test_panorama_road_projection_rejects_upward_ray_pixels():
+    calibration = _aligned_test_calibration()
+    road_mask = np.zeros(
+        (calibration.height, calibration.width),
+        dtype=bool,
+    )
+    # The top rows look above the horizon and cannot intersect the floor.
+    road_mask[0:20, :] = True
+
+    points, projection = panorama_road_mask_to_local_points(
+        road_mask,
+        calibration,
+        -0.45,
+    )
+
+    assert len(points) == 0
+    assert projection["mapped_points"] == 0
+    assert projection["rejected_out_of_range"] + (
+        projection["rejected_upward"]
+    ) > 0
+    assert projection["reason"]

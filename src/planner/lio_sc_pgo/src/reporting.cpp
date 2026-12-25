@@ -18,6 +18,7 @@ std::string formatPgoStatus(const PgoStatusSnapshot &status) {
           << ",\"accepted_loops\":" << status.accepted_loops
           << ",\"active_loop_records\":" << status.active_loop_records << ",\"reset_epoch\":" << status.reset_epoch
           << ",\"sc_candidates\":" << status.sc_candidates << ",\"icp_attempts\":" << status.icp_attempts
+          << ",\"loop_consensus_pending\":" << status.loop_consensus_pending
           << ",\"last_sc_candidate\":" << status.last_sc_candidate
           << ",\"last_sc_yaw_deg\":" << jsonMetric(status.last_sc_yaw_deg)
           << ",\"last_icp_fitness\":" << jsonMetric(status.last_icp_fitness)
@@ -25,6 +26,7 @@ std::string formatPgoStatus(const PgoStatusSnapshot &status) {
           << ",\"last_loop_residual_translation_m\":" << jsonMetric(status.last_loop_residual_translation_m)
           << ",\"last_loop_residual_rotation_deg\":" << jsonMetric(status.last_loop_residual_rotation_deg)
           << ",\"last_loop_decision\":\"" << status.last_loop_decision << "\""
+          << ",\"last_loop_registration_method\":\"" << status.last_loop_registration_method << "\""
           << ",\"last_loop_yaw_deg\":" << jsonMetric(status.last_loop_yaw_deg)
           << ",\"correction_translation_m\":" << jsonMetric(status.correction_translation_m)
           << ",\"correction_rotation_deg\":" << jsonMetric(status.correction_rotation_deg)
@@ -39,7 +41,9 @@ std::string formatPgoStatus(const PgoStatusSnapshot &status) {
           << ",\"last_relocalization_inlier_ratio\":" << jsonMetric(status.last_relocalization_inlier_ratio)
           << ",\"last_relocalization_translation_m\":" << jsonMetric(status.last_relocalization_translation_m)
           << ",\"last_relocalization_rotation_deg\":" << jsonMetric(status.last_relocalization_rotation_deg)
-          << ",\"last_relocalization_decision\":\"" << status.last_relocalization_decision << "\"}";
+          << ",\"last_relocalization_decision\":\"" << status.last_relocalization_decision << "\""
+          << ",\"last_relocalization_registration_method\":\""
+          << status.last_relocalization_registration_method << "\"}";
   return payload.str();
 }
 visualization_msgs::msg::Marker buildLoopMarker(const std::vector<std::pair<gtsam::Pose3, gtsam::Pose3>> &segments,

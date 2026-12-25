@@ -1,4 +1,5 @@
 #pragma once
+#include "map_store.hpp"
 #include "registration.hpp"
 #include <cstddef>
 #include <deque>
@@ -50,6 +51,8 @@ public:
   bool hasPendingUpdate() const;
   gtsam::Pose3 optimize();
   void commitCorrection(const gtsam::Pose3 &correction);
+  PersistentMap exportPersistentMap(const std::string &map_frame) const;
+  bool importPersistentMap(const PersistentMap &map, std::string &error);
   ScanCandidate findLoopCandidate() const;
   ScanCandidate findRelocalizationCandidate(const PointCloudPtr &query) const;
   bool snapshotLoop(std::size_t candidate_index, std::size_t query_index, gtsam::Pose3 &predicted_relative,

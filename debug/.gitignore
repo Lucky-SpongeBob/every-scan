@@ -1,0 +1,7 @@
+# Temporary field captures and calibration artifacts are intentionally local.
+# Keep documentation, source tools, and small reference maps tracked.
+/calibration/
+/geometry/
+/panorama_*_debug/
+/pointcloud_views/
+/vlm_*_debug/

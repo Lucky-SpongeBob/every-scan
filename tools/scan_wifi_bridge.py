@@ -1076,10 +1076,6 @@ class ClientNode(Node):
         )
         queue.put(frame)
 
-    def clear_queues(self):
-        self._fast_queue.clear()
-        self._heavy_queue.clear()
-
     def clear_fast_queue(self):
         self._fast_queue.clear()
 

@@ -80,6 +80,30 @@ def transform_xyz_points(points, transform):
     return values @ rotation.T + translation
 
 
+def build_global_safety_image(
+    road_mask,
+    obstacle_mask,
+    unknown_mask,
+):
+    """Build an overlay-free colour image for safety-mask extraction.
+
+    The human-facing global BEV draws the robot arrow, path, waypoints and
+    contours onto the same bitmap.  Recovering occupancy by colour from that
+    annotated bitmap corrupts the robot's own free-space seed and can cut
+    valid roads into disconnected components.  This clean companion image
+    preserves the exact occupancy layers before any visualization is added.
+    """
+    image = np.full(
+        (int(road_mask.shape[0]), int(road_mask.shape[1]), 3),
+        (24, 24, 26),
+        dtype=np.uint8,
+    )
+    image[unknown_mask > 0] = (24, 24, 26)
+    image[obstacle_mask > 0] = (48, 48, 92)
+    image[road_mask > 0] = (120, 170, 105)
+    return image
+
+
 class BevMapNode(Node):
     def __init__(self, args):
         super().__init__("bev_map_node")
@@ -88,7 +112,6 @@ class BevMapNode(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.latest_cloud = None
-        self.latest_inflated = None
         self.latest_odom = None
         self.range_m = args.range_m
         self.stable_image = None
@@ -111,12 +134,6 @@ class BevMapNode(Node):
             PointCloud2,
             args.cloud_topic,
             self.cloud_callback,
-            qos_profile_sensor_data,
-        )
-        self.create_subscription(
-            PointCloud2,
-            args.inflate_topic,
-            self.inflate_callback,
             qos_profile_sensor_data,
         )
         self.create_subscription(
@@ -149,6 +166,11 @@ class BevMapNode(Node):
         )
         self.global_image_pub = self.create_publisher(
             Image, args.global_image_topic, image_qos
+        )
+        self.global_safety_image_pub = self.create_publisher(
+            Image,
+            args.global_safety_image_topic,
+            image_qos,
         )
         self.global_meta_pub = self.create_publisher(
             String, args.global_meta_topic, 10
@@ -189,10 +211,6 @@ class BevMapNode(Node):
     def cloud_callback(self, message):
         with self.lock:
             self.latest_cloud = message
-
-    def inflate_callback(self, message):
-        with self.lock:
-            self.latest_inflated = message
 
     def odom_callback(self, message):
         with self.lock:
@@ -868,6 +886,11 @@ class BevMapNode(Node):
             )
 
         image = np.full((size, size, 3), (24, 24, 26), dtype=np.uint8)
+        safety_image = build_global_safety_image(
+            road_mask,
+            obstacle_mask,
+            unknown_mask,
+        )
         image[obstacle_mask > 0] = (48, 48, 92)
         image[road_mask > 0] = (120, 170, 105)
         for contour in cv2.findContours(
@@ -996,8 +1019,20 @@ class BevMapNode(Node):
                     cv2.LINE_AA,
                 )
 
+        stamp = self.get_clock().now().to_msg()
+        safety_message = Image()
+        safety_message.header.stamp = stamp
+        safety_message.header.frame_id = "world"
+        safety_message.height = size
+        safety_message.width = size
+        safety_message.encoding = "bgr8"
+        safety_message.is_bigendian = 0
+        safety_message.step = size * 3
+        safety_message._data = safety_image.tobytes()
+        self.global_safety_image_pub.publish(safety_message)
+
         message = Image()
-        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.stamp = stamp
         message.header.frame_id = "world"
         message.height = size
         message.width = size
@@ -1287,14 +1322,19 @@ class BevMapNode(Node):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cloud-topic", default="/grid_map/occupancy")
-    parser.add_argument(
-        "--inflate-topic", default="/grid_map/occupancy_inflate"
-    )
     parser.add_argument("--odom-topic", default="/LIO/odom_vehicle")
     parser.add_argument("--image-topic", default="/bev_map/image")
     parser.add_argument(
         "--global-image-topic",
         default="/bev_map/global_image",
+    )
+    parser.add_argument(
+        "--global-safety-image-topic",
+        default="/bev_map/global_safety_image",
+        help=(
+            "overlay-free global occupancy image used for geometric "
+            "BEV safety masks and BEV A* validation"
+        ),
     )
     parser.add_argument(
         "--global-meta-topic",

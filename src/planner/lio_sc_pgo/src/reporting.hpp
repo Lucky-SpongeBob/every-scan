@@ -23,6 +23,7 @@ struct PgoStatusSnapshot {
   std::uint64_t reset_epoch{0};
   std::size_t sc_candidates{0};
   std::size_t icp_attempts{0};
+  std::size_t loop_consensus_pending{0};
   std::int64_t last_sc_candidate{-1};
   double last_sc_yaw_deg{0.0};
   double last_icp_fitness{0.0};
@@ -30,6 +31,7 @@ struct PgoStatusSnapshot {
   double last_loop_residual_translation_m{0.0};
   double last_loop_residual_rotation_deg{0.0};
   std::string last_loop_decision;
+  std::string last_loop_registration_method{"none"};
   double last_loop_yaw_deg{0.0};
   double correction_translation_m{0.0};
   double correction_rotation_deg{0.0};
@@ -45,6 +47,7 @@ struct PgoStatusSnapshot {
   double last_relocalization_translation_m{0.0};
   double last_relocalization_rotation_deg{0.0};
   std::string last_relocalization_decision;
+  std::string last_relocalization_registration_method{"none"};
 };
 std::string formatPgoStatus(const PgoStatusSnapshot &status);
 visualization_msgs::msg::Marker buildLoopMarker(const std::vector<std::pair<gtsam::Pose3, gtsam::Pose3>> &segments,

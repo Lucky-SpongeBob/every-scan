@@ -96,7 +96,55 @@ if ! pgrep -f 'fastlio_mapping|fast_lio mapping\.launch\.py' >/dev/null 2>&1; th
   exit 0
 fi
 mkdir -p "$REMOTE_ROOT/maps"
-timeout 60 ros2 service call /map_save std_srvs/srv/Trigger {}
+response=\$(timeout 60 ros2 service call /map_save std_srvs/srv/Trigger {})
+status=\$?
+printf '%s\n' "\$response"
+if ((status != 0)); then
+  exit "\$status"
+fi
+if [[ "\$response" != *"success=True"* && "\$response" != *"success=true"* ]]; then
+  printf '/map_save reported failure\n' >&2
+  exit 1
+fi
+REMOTE
+)
+  ssh "$GO2_HOST" bash -s <<<"$script"
+}
+
+remote_save_pgo_map() {
+  local save_service=${SCAN_REMOTE_PGO_SAVE_SERVICE:-/lio_sc_pgo/save_map}
+  local save_service_arg
+  save_service_arg=$(printf '%q' "$save_service")
+  local script
+  script=$(cat <<REMOTE
+set +u
+source /opt/ros/foxy/setup.bash
+source "$REMOTE_GRAPH_WS/install/local_setup.bash" 2>/dev/null || true
+source "$REMOTE_FASTLIO_WS/install/local_setup.bash" 2>/dev/null || true
+source "$REMOTE_ROOT/install/local_setup.bash" 2>/dev/null || true
+set -u
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export ROS_DOMAIN_ID=0
+export CYCLONEDDS_URI=file://$REMOTE_DDS_CONFIG
+export LD_LIBRARY_PATH=/usr/local/lib:\${LD_LIBRARY_PATH:-}
+if ! pgrep -f 'lio_sc_pgo_node|lio_sc_pgo sc_pgo\.launch\.py' >/dev/null 2>&1; then
+  exit 0
+fi
+if ! timeout 8 ros2 service list --no-daemon --spin-time 2 2>/dev/null |
+  grep -Fxq -- $save_service_arg; then
+  printf 'SC-PGO save service is not advertised; skipping live map save\n'
+  exit 0
+fi
+response=\$(timeout 45 ros2 service call $save_service_arg std_srvs/srv/Trigger {})
+status=\$?
+printf '%s\n' "\$response"
+if ((status != 0)); then
+  exit "\$status"
+fi
+if [[ "\$response" != *"success=True"* && "\$response" != *"success=true"* ]]; then
+  printf 'SC-PGO save service reported failure\n' >&2
+  exit 1
+fi
 REMOTE
 )
   ssh "$GO2_HOST" bash -s <<<"$script"
@@ -152,6 +200,14 @@ if ! ssh -o ConnectTimeout=5 "$GO2_HOST" true; then
   exit 1
 fi
 
+# Save both persistent maps while the resident services are still alive.
+# Stopping the systemd units first would prevent the services from receiving
+# these calls and could let Restart=always restart a process before cleanup.
+printf '保存 SC-PGO 全局回环地图...\n'
+remote_save_pgo_map || printf '  警告: SC-PGO 全局地图保存失败\n' >&2
+printf '保存 FAST-LIO2 全局点云...\n'
+remote_save_map || printf '  警告: /map_save 调用失败\n' >&2
+
 # Stop the resident units first so Restart=always cannot bring a killed
 # process back while the legacy processes are being cleaned up.
 ssh "$GO2_HOST" '
@@ -182,8 +238,6 @@ remote_stop_group "lio_bridge" \
   'lio_bridge_node|lio_bridge fastlio_bridge\.launch\.py'
 remote_stop_group "SC-PGO" \
   'lio_sc_pgo_node|lio_sc_pgo sc_pgo\.launch\.py'
-printf '保存 FAST-LIO2 全局点云...\n'
-remote_save_map || printf '  警告: /map_save 调用失败\n' >&2
 remote_stop_group "FAST-LIO2" \
   'fastlio_mapping|fast_lio mapping\.launch\.py'
 remote_stop_group "Livox driver" \

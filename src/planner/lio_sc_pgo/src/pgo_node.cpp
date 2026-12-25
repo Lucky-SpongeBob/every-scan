@@ -1,4 +1,6 @@
 #include "lio_sc_pgo/scancontext/Scancontext.h"
+#include "loop_consistency.hpp"
+#include "map_store.hpp"
 #include "pose_geometry.hpp"
 #include "pose_graph.hpp"
 #include "recovery.hpp"
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <gtsam/geometry/Pose3.h>
 #include <iterator>
@@ -139,13 +142,23 @@ public:
     loadParameters(graph_config);
     validateParameters(graph_config);
     initializeGraph(std::move(graph_config));
+    loadPersistentMapAtStartup();
     initializeRosInterfaces();
+    if (startup_relocalization_required_) {
+      recovery_.requestRelocalization();
+      RCLCPP_WARN(get_logger(),
+                  "Loaded persistent global map with %zu keyframes; waiting for "
+                  "stationary live-scan relocalization",
+                  graph_->globalCount());
+    }
     initializeWorkers();
     RCLCPP_INFO(get_logger(),
                 "SC-PGO ready: keyframe %.2f m / %.1f deg, voxel %.2f m, "
-                "SC threshold %.3f, exclude_recent %d, GTSAM ISAM2",
+                "SC threshold %.3f, exclude_recent %d, registration %s, "
+                "loop consensus %zu, GTSAM ISAM2",
                 keyframe_distance_, keyframe_angle_deg_, keyframe_voxel_size_,
-                graph_->config().scan_context_distance_threshold, graph_->config().scan_context_exclude_recent);
+                graph_->config().scan_context_distance_threshold, graph_->config().scan_context_exclude_recent,
+                registrationMethodName(icp_config_.method), loop_consensus_.config().confirmations);
   }
   ~LioScPgoNode() override {
     stop_.store(true, std::memory_order_release);
@@ -153,6 +166,7 @@ public:
     optimization_cv_.notify_all();
     if (loop_thread_.joinable()) { loop_thread_.join(); }
     if (optimization_thread_.joinable()) { optimization_thread_.join(); }
+    savePersistentMapIfDirty("shutdown");
   }
 
 private:
@@ -169,6 +183,15 @@ private:
     health_topic_ = declare_parameter<std::string>("health_topic", "/LIO/pgo/health");
     status_topic_ = declare_parameter<std::string>("status_topic", "/LIO/pgo/status");
     loop_marker_topic_ = declare_parameter<std::string>("loop_marker_topic", "/LIO/pgo/loop_markers");
+    save_map_service_ = declare_parameter<std::string>("save_map_service", "/lio_sc_pgo/save_map");
+    persistent_map_path_ = declare_parameter<std::string>(
+        "persistent_map_path", "/home/unitree/SCAN-Planner/maps/lio_sc_pgo_global.map");
+    const bool persistent_map_load_enabled =
+        declare_parameter<bool>("persistent_map_load_enabled", true);
+    const bool persistent_map_save_enabled =
+        declare_parameter<bool>("persistent_map_save_enabled", true);
+    persistent_map_load_enabled_ = persistent_map_load_enabled && !persistent_map_path_.empty();
+    persistent_map_save_enabled_ = persistent_map_save_enabled && !persistent_map_path_.empty();
     map_frame_ = declare_parameter<std::string>("map_frame", "camera_init");
     output_child_frame_ = declare_parameter<std::string>("output_child_frame", "body");
     keyframe_distance_ = declare_parameter<double>("keyframe_distance", 0.5);
@@ -185,13 +208,32 @@ private:
     graph_config.scan_context_exclude_recent = declare_parameter<int>("scan_context_exclude_recent", 30);
     graph_config.loop_history_search_radius = declare_parameter<int>("loop_history_search_radius", 25);
     icp_voxel_size_ = declare_parameter<double>("icp_voxel_size", 0.4);
+    const std::string registration_method = declare_parameter<std::string>("registration_method", "gicp");
+    if (!parseRegistrationMethod(registration_method, icp_config_.method)) {
+      throw std::invalid_argument("unsupported registration_method: " + registration_method);
+    }
+    icp_config_.point_to_point_fallback =
+        declare_parameter<bool>("icp_point_to_point_fallback", true);
     icp_config_.max_correspondence_distance = declare_parameter<double>("icp_max_correspondence_distance", 1.0);
     icp_config_.max_iterations = declare_parameter<int>("icp_max_iterations", 100);
     icp_config_.transformation_epsilon = declare_parameter<double>("icp_transformation_epsilon", 1e-6);
     icp_config_.euclidean_fitness_epsilon = declare_parameter<double>("icp_euclidean_fitness_epsilon", 1e-6);
+    icp_config_.gicp_correspondence_randomness =
+        declare_parameter<int>("gicp_correspondence_randomness", 20);
+    icp_config_.gicp_max_inner_iterations =
+        declare_parameter<int>("gicp_max_inner_iterations", 20);
     loop_fitness_score_threshold_ = declare_parameter<double>("loop_fitness_score_threshold", 0.05);
     loop_min_inlier_ratio_ = declare_parameter<double>("loop_min_inlier_ratio", 0.45);
     loop_detection_period_sec_ = declare_parameter<double>("loop_detection_period_sec", 1.0);
+    LoopConsensusConfig loop_consensus_config;
+    const int loop_consensus_count = declare_parameter<int>("loop_consensus_count", 2);
+    loop_consensus_config.confirmations =
+        loop_consensus_count > 0 ? static_cast<std::size_t>(loop_consensus_count) : 0;
+    loop_consensus_config.max_translation_m =
+        declare_parameter<double>("loop_consensus_translation_m", 0.20);
+    loop_consensus_config.max_rotation_rad =
+        declare_parameter<double>("loop_consensus_rotation_deg", 3.0) * kPi / 180.0;
+    loop_consensus_.configure(loop_consensus_config);
     graph_config.prior_variance = declare_parameter<double>("prior_variance", 1e-12);
     graph_config.odom_translation_variance = declare_parameter<double>("odom_translation_variance", 1e-4);
     graph_config.odom_rotation_variance = declare_parameter<double>("odom_rotation_variance", 1e-4);
@@ -238,6 +280,7 @@ private:
     if (graph_config.loop_history_search_radius < 0 || icp_voxel_size_ <= 0.0 ||
         icp_config_.max_correspondence_distance <= 0.0 || icp_config_.max_iterations <= 0 ||
         icp_config_.transformation_epsilon <= 0.0 || icp_config_.euclidean_fitness_epsilon <= 0.0 ||
+        icp_config_.gicp_correspondence_randomness < 2 || icp_config_.gicp_max_inner_iterations <= 0 ||
         loop_fitness_score_threshold_ <= 0.0 || loop_min_inlier_ratio_ < 0.0 || loop_min_inlier_ratio_ > 1.0 ||
         loop_detection_period_sec_ <= 0.0) {
       throw std::invalid_argument("invalid ICP or loop parameters");
@@ -265,6 +308,118 @@ private:
     }
   }
   void initializeGraph(PoseGraphConfig graph_config) { graph_ = std::make_unique<PoseGraph>(std::move(graph_config)); }
+  void loadPersistentMapAtStartup() {
+    if (!persistent_map_load_enabled_) { return; }
+    std::error_code filesystem_error;
+    const bool path_exists = std::filesystem::exists(persistent_map_path_, filesystem_error);
+    if (filesystem_error) {
+      RCLCPP_ERROR(get_logger(), "Cannot inspect persistent SC-PGO map %s: %s; map saving disabled",
+                   persistent_map_path_.c_str(), filesystem_error.message().c_str());
+      persistent_map_save_enabled_ = false;
+      return;
+    }
+    if (!path_exists) {
+      RCLCPP_INFO(get_logger(), "No persistent SC-PGO map at %s; starting a new map",
+                  persistent_map_path_.c_str());
+      return;
+    }
+    PersistentMap map;
+    std::string error;
+    if (!loadPersistentMap(persistent_map_path_, map, error)) {
+      RCLCPP_ERROR(get_logger(), "Rejected persistent SC-PGO map %s: %s; "
+                                 "the existing file will be preserved",
+                   persistent_map_path_.c_str(), error.c_str());
+      persistent_map_save_enabled_ = false;
+      return;
+    }
+    if (map.map_frame != map_frame_) {
+      RCLCPP_ERROR(get_logger(), "Rejected persistent SC-PGO map %s: stored frame '%s' "
+                                 "does not match configured frame '%s'",
+                   persistent_map_path_.c_str(), map.map_frame.c_str(), map_frame_.c_str());
+      persistent_map_save_enabled_ = false;
+      return;
+    }
+    if (!graph_->importPersistentMap(map, error)) {
+      RCLCPP_ERROR(get_logger(), "Failed to import persistent SC-PGO map %s: %s; "
+                                 "the existing file will be preserved",
+                   persistent_map_path_.c_str(), error.c_str());
+      persistent_map_save_enabled_ = false;
+      return;
+    }
+    startup_relocalization_required_ = true;
+    map_revision_ = 0;
+    saved_map_revision_ = 0;
+    RCLCPP_INFO(get_logger(),
+                "Loaded persistent SC-PGO map %s: %zu keyframes, next index %zu",
+                persistent_map_path_.c_str(), graph_->globalCount(), graph_->keyframeTotal());
+  }
+  bool savePersistentMapIfDirty(const char *reason) {
+    PersistentMap map;
+    std::uint64_t revision = 0;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (!persistent_map_save_enabled_ || !graph_ || graph_->empty() ||
+          map_revision_ <= saved_map_revision_) {
+        return true;
+      }
+      if (!inputHealthyLocked(steadySeconds())) {
+        RCLCPP_WARN(get_logger(),
+                    "Skipping persistent SC-PGO map save during %s: localization is not healthy",
+                    reason);
+        return true;
+      }
+      revision = map_revision_;
+      map = graph_->exportPersistentMap(map_frame_);
+    }
+    std::string error;
+    if (!savePersistentMap(persistent_map_path_, map, error)) {
+      RCLCPP_ERROR(get_logger(), "Failed to save persistent SC-PGO map during %s: %s", reason, error.c_str());
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    saved_map_revision_ = std::max(saved_map_revision_, revision);
+    RCLCPP_INFO(get_logger(), "Saved persistent SC-PGO map during %s: %zu keyframes, revision %llu",
+                reason, map.keyframes.size(), static_cast<unsigned long long>(revision));
+    return true;
+  }
+  void saveMapService(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+                      std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+    (void)request;
+    if (!persistent_map_save_enabled_ || persistent_map_path_.empty()) {
+      response->success = false;
+      response->message = "persistent SC-PGO map saving is disabled or the loaded file was rejected";
+      return;
+    }
+    PersistentMap map;
+    std::uint64_t revision = 0;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (!graph_ || graph_->empty()) {
+        response->success = false;
+        response->message = "SC-PGO global map is empty";
+        return;
+      }
+      if (!inputHealthyLocked(steadySeconds())) {
+        response->success = false;
+        response->message = "SC-PGO localization is not healthy; refusing to overwrite persistent map";
+        return;
+      }
+      revision = map_revision_;
+      map = graph_->exportPersistentMap(map_frame_);
+    }
+    std::string error;
+    response->success = savePersistentMap(persistent_map_path_, map, error);
+    if (!response->success) {
+      response->message = "failed to save SC-PGO global map: " + error;
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      saved_map_revision_ = std::max(saved_map_revision_, revision);
+    }
+    response->message = "saved " + std::to_string(map.keyframes.size()) + " keyframes to " +
+                        persistent_map_path_;
+  }
   void initializeRosInterfaces() {
     const auto sync_qos = rclcpp::QoS(20).best_effort();
     const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
@@ -295,6 +450,12 @@ private:
     health_pub_ = create_publisher<std_msgs::msg::Bool>(health_topic_, latched_qos);
     status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_, rclcpp::QoS(5).reliable());
     loop_marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(loop_marker_topic_, latched_qos);
+    if (!save_map_service_.empty()) {
+      save_map_service_server_ = create_service<std_srvs::srv::Trigger>(
+          save_map_service_,
+          std::bind(&LioScPgoNode::saveMapService, this, std::placeholders::_1,
+                    std::placeholders::_2));
+    }
     std_msgs::msg::Bool initial_health;
     initial_health.data = false;
     health_pub_->publish(initial_health);
@@ -361,10 +522,13 @@ private:
   }
   bool addKeyframeLocked(const gtsam::Pose3 &raw_pose, const PointCloud::Ptr &cloud,
                          const gtsam::Pose3 *map_pose = nullptr) {
-    return graph_->addKeyframe(raw_pose, cloud, map_pose);
+    const bool added = graph_->addKeyframe(raw_pose, cloud, map_pose);
+    if (added) { ++map_revision_; }
+    return added;
   }
   void invalidateTrackingLocked(bool clear_recovery_hypotheses = true) {
     ++graph_generation_;
+    loop_consensus_.reset();
     motion_samples_.clear();
     if (clear_recovery_hypotheses) { recovery_.clearHypotheses(); }
   }
@@ -374,8 +538,6 @@ private:
     publishLoopMarkersLocked();
     recovery_.markRunning();
     // Keep the last trusted correction for recovery against the global map.
-    accumulated_translation_ = 0.0;
-    accumulated_rotation_ = 0.0;
     last_observation_.reset();
     RCLCPP_WARN(get_logger(), "Reset SC-PGO active graph (global keyframes preserved: %zu): %s", graph_->globalCount(),
                 reason.c_str());
@@ -571,20 +733,17 @@ private:
               }
             }
           } else if (recovery_.isRunning() && !should_make_keyframe) {
-            accumulated_translation_ += step.translation;
-            accumulated_rotation_ += step.rotation;
-            should_make_keyframe = accumulated_translation_ >= keyframe_distance_ ||
-                                   accumulated_rotation_ >= keyframe_angle_deg_ * kPi / 180.0;
+            const PoseDelta from_last_keyframe =
+                poseDelta(graph_->newestRawPose(), raw_pose);
+            should_make_keyframe =
+                from_last_keyframe.translation >= keyframe_distance_ ||
+                from_last_keyframe.rotation >= keyframe_angle_deg_ * kPi / 180.0;
           }
         }
         if (recovery_.isRunning()) {
           if (should_make_keyframe) {
             const PointCloud::Ptr keyframe_cloud = voxelFilter(parsed, keyframe_voxel_size_);
             keyframe_added = addKeyframeLocked(raw_pose, keyframe_cloud);
-            if (keyframe_added) {
-              accumulated_translation_ = 0.0;
-              accumulated_rotation_ = 0.0;
-            }
           }
         }
       }
@@ -661,6 +820,7 @@ private:
       status.reset_epoch = reset_epoch_;
       status.sc_candidates = scan_context_candidates_;
       status.icp_attempts = icp_attempts_;
+      status.loop_consensus_pending = loop_consensus_.pendingCount();
       status.last_sc_candidate = last_scan_candidate_;
       status.last_sc_yaw_deg = last_scan_yaw_deg_;
       status.last_icp_fitness = last_loop_fitness_;
@@ -668,6 +828,7 @@ private:
       status.last_loop_residual_translation_m = last_loop_residual_translation_m_;
       status.last_loop_residual_rotation_deg = last_loop_residual_rotation_deg_;
       status.last_loop_decision = last_loop_decision_;
+      status.last_loop_registration_method = last_loop_registration_method_;
       status.last_loop_yaw_deg = last_loop_yaw_deg_;
       if (!graph_->activeEmpty()) {
         const gtsam::Pose3 raw = graph_->newestRawPose();
@@ -690,6 +851,8 @@ private:
       status.last_relocalization_translation_m = last_relocalization_translation_m_;
       status.last_relocalization_rotation_deg = last_relocalization_rotation_deg_;
       status.last_relocalization_decision = recovery_.lastDecision();
+      status.last_relocalization_registration_method =
+          last_relocalization_registration_method_;
       payload = formatPgoStatus(status);
     }
     std_msgs::msg::String message;
@@ -767,11 +930,15 @@ private:
         return;
       }
       if (candidate.failure == "scan-not-found") {
+        loop_consensus_.reset();
         last_scan_candidate_ = -1;
         last_loop_decision_ = "scan-not-found";
         return;
       }
-      if (!candidate.valid) { return; }
+      if (!candidate.valid) {
+        loop_consensus_.reset();
+        return;
+      }
       candidate_index = candidate.keyframe_index;
       yaw_radians = candidate.yaw_radians;
       ++scan_context_candidates_;
@@ -822,6 +989,8 @@ private:
                                                   icp_config_, loop_fitness_score_threshold_, loop_min_inlier_ratio_);
     const PoseDelta residual =
         alignment.accepted ? poseDelta(predicted_relative, alignment.relative_pose) : PoseDelta{};
+    const gtsam::Pose3 consensus_residual =
+        alignment.accepted ? predicted_relative.between(alignment.relative_pose) : gtsam::Pose3();
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       if (!recovery_.isRunning() || generation != graph_generation_ ||
@@ -831,11 +1000,26 @@ private:
       last_loop_fitness_ = alignment.fitness;
       last_loop_inlier_ratio_ = alignment.inlier_ratio;
       last_loop_decision_ = alignment.decision;
+      last_loop_registration_method_ = registrationMethodName(alignment.method);
       if (!alignment.accepted) {
+        loop_consensus_.reset();
         RCLCPP_DEBUG(get_logger(), "Rejected SC loop %zu <-> %zu: %s, fitness %.4f, inliers %.3f", candidate_index,
                      query_index, alignment.decision.c_str(), alignment.fitness, alignment.inlier_ratio);
         return;
       }
+      const LoopConsensusResult consensus =
+          loop_consensus_.observe(candidate_index, query_index, consensus_residual);
+      last_loop_decision_ = consensus.decision;
+      if (!consensus.confirmed) {
+        RCLCPP_DEBUG(get_logger(),
+                     "Loop candidate %zu <-> %zu awaits consensus: %zu/%zu, "
+                     "%s fitness %.4f, inliers %.3f",
+                     candidate_index, query_index, consensus.observations,
+                     loop_consensus_.config().confirmations, last_loop_registration_method_.c_str(),
+                     alignment.fitness, alignment.inlier_ratio);
+        return;
+      }
+      loop_consensus_.reset();
       graph_->queueLoop(candidate_index, query_index, alignment.relative_pose, alignment.covariance);
       ++accepted_loops_total_;
       last_loop_yaw_deg_ = yaw_radians * 180.0 / kPi;
@@ -843,9 +1027,10 @@ private:
       last_loop_residual_rotation_deg_ = residual.rotation * 180.0 / kPi;
     }
     RCLCPP_INFO(get_logger(),
-                "Accepted SC loop %zu <-> %zu: yaw shift %.1f deg, "
-                "ICP fitness %.4f, inliers %.3f, graph residual %.3f m / %.1f deg",
-                candidate_index, query_index, yaw_radians * 180.0 / kPi, alignment.fitness, alignment.inlier_ratio,
+                "Accepted confirmed SC loop %zu <-> %zu: yaw shift %.1f deg, "
+                "%s fitness %.4f, inliers %.3f, graph residual %.3f m / %.1f deg",
+                candidate_index, query_index, yaw_radians * 180.0 / kPi,
+                registrationMethodName(alignment.method), alignment.fitness, alignment.inlier_ratio,
                 residual.translation, residual.rotation * 180.0 / kPi);
     requestOptimization();
   }
@@ -921,6 +1106,7 @@ private:
       if (!recovery_.needsRelocalization() || generation != graph_generation_) { return; }
       last_relocalization_fitness_ = alignment.fitness;
       last_relocalization_inlier_ratio_ = alignment.inlier_ratio;
+      last_relocalization_registration_method_ = registrationMethodName(alignment.method);
       if (!alignment.accepted) {
         recovery_.reject(alignment.decision);
         return;
@@ -1007,6 +1193,7 @@ private:
       if (!recovery_.isRunning()) { return; }
       if (!graph_->hasPendingUpdate()) { return; }
       const gtsam::Pose3 new_correction = graph_->optimize();
+      ++map_revision_;
       publishLoopMarkersLocked();
       const auto &previous_correction = graph_->correction();
       if (previous_correction) {
@@ -1053,6 +1240,8 @@ private:
   std::string health_topic_;
   std::string status_topic_;
   std::string loop_marker_topic_;
+  std::string save_map_service_;
+  std::string persistent_map_path_;
   std::string map_frame_;
   std::string output_child_frame_;
   double keyframe_distance_{0.5};
@@ -1064,6 +1253,10 @@ private:
   double loop_fitness_score_threshold_{0.05};
   double loop_min_inlier_ratio_{0.45};
   double loop_detection_period_sec_{1.0};
+  LoopConsensusGate loop_consensus_;
+  bool persistent_map_load_enabled_{false};
+  bool persistent_map_save_enabled_{false};
+  bool startup_relocalization_required_{false};
   double input_timeout_sec_{0.6};
   double max_input_position_m_{1000.0};
   double max_input_step_m_{3.0};
@@ -1093,9 +1286,9 @@ private:
   std::unique_ptr<PoseGraph> graph_;
   bool loop_marker_visible_{false};
   std::size_t accepted_loops_total_{0};
+  std::uint64_t map_revision_{0};
+  std::uint64_t saved_map_revision_{0};
   std::uint64_t graph_generation_{0};
-  double accumulated_translation_{0.0};
-  double accumulated_rotation_{0.0};
   std::optional<RawObservation> last_observation_;
   std::deque<MotionSample> motion_samples_;
   std::deque<ChassisSpeedSample> chassis_speed_samples_;
@@ -1119,12 +1312,14 @@ private:
   double last_loop_residual_translation_m_{0.0};
   double last_loop_residual_rotation_deg_{0.0};
   std::string last_loop_decision_{"waiting"};
+  std::string last_loop_registration_method_{"none"};
   double last_correction_change_translation_m_{0.0};
   double last_correction_change_rotation_deg_{0.0};
   double last_relocalization_fitness_{0.0};
   double last_relocalization_inlier_ratio_{0.0};
   double last_relocalization_translation_m_{0.0};
   double last_relocalization_rotation_deg_{0.0};
+  std::string last_relocalization_registration_method_{"none"};
   message_filters::Subscriber<nav_msgs::msg::Odometry> odom_sub_;
   message_filters::Subscriber<sensor_msgs::msg::PointCloud2> cloud_sub_;
   std::shared_ptr<message_filters::Synchronizer<ApproximateTimePolicy>> synchronizer_;
@@ -1133,6 +1328,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr chassis_speed_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr fastlio_reset_epoch_sub_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr fastlio_reset_client_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_service_server_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr reset_epoch_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr health_pub_;
