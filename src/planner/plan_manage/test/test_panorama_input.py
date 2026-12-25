@@ -1381,6 +1381,115 @@ def test_live_overlay_marks_selected_fused_candidate_in_panorama():
     assert np.any(np.all(after == selected_bgr, axis=2))
 
 
+def test_live_overlay_publishes_each_panorama_stamp_at_most_twice():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_candidate_overlay_width=256,
+        panorama_camera_height_m=0.45,
+        panorama_horizon_fraction=0.5,
+        panorama_forward_offset_deg=0.0,
+    )
+    source = np.zeros((160, 320, 3), dtype=np.uint8)
+    ok, encoded = cv2.imencode(".jpg", source)
+    assert ok
+    node.latest_panorama_compressed = encoded.tobytes()
+    node.latest_panorama_compressed_header = Header(
+        frame_id="go2_panorama_optical_frame",
+        stamp=Time(sec=100, nanosec=0),
+    )
+    node.latest_panorama_candidates = []
+    node.panorama_candidate_revision = ("test", 1)
+    node.selected_panorama_target = None
+    node.detected_target_revision = 0
+    node.detected_target_boxes_for_panorama = lambda *args, **kwargs: []
+    published = []
+    node.panorama_candidate_overlay_pub = SimpleNamespace(
+        publish=published.append
+    )
+
+    assert node.publish_panorama_candidate_overlay() is True
+    node.detected_target_revision = 1
+    assert node.publish_panorama_candidate_overlay() is True
+    node.detected_target_revision = 2
+    assert node.publish_panorama_candidate_overlay() is False
+    assert node.publish_panorama_candidate_overlay(force=True) is True
+    assert len(published) == 3
+
+
+def test_panorama_overlay_worker_only_repaints_cached_state():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(
+        panorama_candidate_overlay_interval=0.05,
+    )
+    node.panorama_overlay_stop_event = threading.Event()
+    node.panorama_overlay_wake_event = threading.Event()
+    node.panorama_overlay_wake_event.set()
+    calls = []
+
+    def publish_overlay():
+        calls.append("overlay")
+        node.panorama_overlay_stop_event.set()
+        return True
+
+    node.publish_panorama_candidate_overlay = publish_overlay
+    node.refresh_panorama_candidates = lambda: calls.append("fusion")
+    node.publish_fused_local_bev = lambda: calls.append("fused_bev")
+    node.render_hsgm_view = lambda: calls.append("hsgm")
+
+    node.panorama_overlay_worker()
+
+    assert calls == ["overlay"]
+
+
+def test_panorama_fusion_worker_is_separate_from_display_publish():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(
+        panorama_fusion_refresh_interval=0.05,
+    )
+    node.panorama_overlay_stop_event = threading.Event()
+    node.panorama_overlay_wake_event = threading.Event()
+    calls = []
+    node.refresh_panorama_candidates = (
+        lambda: calls.append("refresh")
+    )
+    node.publish_fused_local_bev = (
+        lambda: calls.append("fused_bev")
+    )
+
+    def render_hsgm():
+        calls.append("hsgm")
+        node.panorama_overlay_stop_event.set()
+
+    node.render_hsgm_view = render_hsgm
+    node.publish_panorama_candidate_overlay = (
+        lambda: calls.append("overlay")
+    )
+
+    node.panorama_fusion_worker()
+
+    assert calls == ["refresh", "fused_bev", "hsgm"]
+    assert node.panorama_overlay_wake_event.is_set()
+
+
+def test_panorama_compressed_callback_wakes_display_worker():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.panorama_overlay_wake_event = threading.Event()
+    header = Header(
+        frame_id="go2_panorama_optical_frame",
+        stamp=Time(sec=100, nanosec=0),
+    )
+
+    node.panorama_compressed_callback(
+        SimpleNamespace(data=b"jpeg", header=header)
+    )
+
+    assert node.latest_panorama_compressed == b"jpeg"
+    assert node.latest_panorama_compressed_header is header
+    assert node.panorama_overlay_wake_event.is_set()
+
+
 def test_live_overlay_reprojects_stationary_anchor_for_stability_window():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.lock = threading.Lock()
@@ -3547,6 +3656,67 @@ def test_hsgm_agent_candidate_gets_global_bev_a_star_plan():
     assert validated["candidate"]["global_plan_waypoints"]
 
 
+def test_candidate_validation_uses_scan_fallback_when_global_map_is_incomplete():
+    walkable = np.zeros((100, 100), dtype=np.uint8)
+    walkable[:, :40] = 255
+    walkable[:, 55:] = 255
+    masks = {
+        "walkable": walkable,
+        "obstacle": np.zeros_like(walkable),
+        "unknown": np.where(walkable > 0, 0, 255).astype(np.uint8),
+    }
+    layout = {
+        "map_rect": [0, 0, 100, 100],
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": -4.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+    }
+    candidate = {
+        "id": 4,
+        "world_x": 2.0,
+        "world_y": 0.0,
+        "world_z": 0.0,
+    }
+    decision = {
+        "route_source": "panorama",
+        "candidate_id": 4,
+    }
+
+    accepted = validate_agent_selection_decision(
+        decision,
+        [],
+        [candidate],
+        masks,
+        layout,
+        [],
+        allow_global_route_fallback=True,
+    )
+    strict = validate_agent_selection_decision(
+        decision,
+        [],
+        [candidate],
+        masks,
+        layout,
+        [],
+        allow_global_route_fallback=False,
+    )
+
+    assert accepted["error"] == ""
+    assert accepted["candidate"]["global_route_fallback"] is True
+    assert (
+        accepted["candidate"]["global_plan_source"]
+        == "scan_local_planner_fallback"
+    )
+    assert accepted["candidate"]["global_plan_waypoints"] == [
+        [2.0, 0.0]
+    ]
+    assert strict["candidate"] is None
+    assert strict["error"].startswith("bev_global_astar_failed:")
+
+
 def test_global_bev_snapshot_rejects_stale_or_mismatched_metadata():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.lock = threading.Lock()
@@ -4851,6 +5021,57 @@ def test_query_worker_retries_transient_observation_instead_of_stopping_auto():
     assert node.last_query_at == 94.0
     assert "自动重试" in node.auto_message
     node.publish_auto_status.assert_called_once_with(force=True)
+    assert node.busy is False
+
+
+def test_query_worker_keeps_task_active_when_current_selection_cannot_run():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.task_generation = 1
+    node.busy = True
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.navigation_instruction = "找到饮水机"
+    node.selection_requested = False
+    node.last_query_at = 0.0
+    node.auto_message = ""
+    node.args = SimpleNamespace(
+        interval=8.0,
+        lock_target=False,
+    )
+    node.query = lambda *args, **kwargs: {
+        "ok": True,
+        "walkable": False,
+        "action": "none",
+        "reason": "本轮选点暂时无法执行",
+    }
+    node.prepare_autonomous_safe_observation = lambda result: result
+    node.finish_auto = MagicMock()
+    node.publish_result = MagicMock()
+    node.publish_auto_status = MagicMock()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        node.query_worker(
+            "image",
+            "header",
+            "camera",
+            generation=1,
+        )
+
+    node.finish_auto.assert_not_called()
+    assert node.auto_active is True
+    assert node.auto_phase == "selecting"
+    assert node.selection_requested is True
+    assert node.last_query_at == 94.0
+    assert "任务保持有效" in node.auto_message
+    node.publish_result.assert_called_once()
     assert node.busy is False
 
 

@@ -5,3 +5,7 @@
 /panorama_*_debug/
 /pointcloud_views/
 /vlm_*_debug/
+/geometric_global_bev*.png
+/alignment_*.png
+/corridor_*.png
+/incremental_*.png

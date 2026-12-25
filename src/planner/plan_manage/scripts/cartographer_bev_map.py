@@ -164,8 +164,12 @@ class LogOddsGrid:
         return self.height * self.resolution
 
     def update_world(self, world_x, world_y, delta):
+        cells = self.world_indices(world_x, world_y)
+        return self.update_indices(cells, delta)
+
+    def world_indices(self, world_x, world_y):
         if world_x.size == 0 or world_y.size == 0:
-            return 0
+            return np.empty(0, dtype=np.int64)
         ix = np.floor(
             (np.asarray(world_x) - self.origin_x) / self.resolution
         ).astype(np.int64)
@@ -179,9 +183,15 @@ class LogOddsGrid:
             & (iy < self.height)
         )
         if not np.any(valid):
+            return np.empty(0, dtype=np.int64)
+        return np.unique(
+            iy[valid] * self.width + ix[valid]
+        )
+
+    def update_indices(self, cells, delta):
+        cells = np.asarray(cells, dtype=np.int64)
+        if cells.size == 0:
             return 0
-        flat = iy[valid] * self.width + ix[valid]
-        cells = np.unique(flat)
         view = self.values.reshape(-1)
         previous = view[cells]
         updated = np.clip(
@@ -524,16 +534,33 @@ class CartographerBEVMapper:
         if ground_points.size:
             free_x = np.concatenate((free_x, ground_points[:, 0]))
             free_y = np.concatenate((free_y, ground_points[:, 1]))
-        free_cells = grid.update_world(
-            free_x,
-            free_y,
+        free_indices = grid.world_indices(free_x, free_y)
+        hit_indices = (
+            grid.world_indices(
+                obstacle_points[:, 0],
+                obstacle_points[:, 1],
+            )
+            if obstacle_points.size
+            else np.empty(0, dtype=np.int64)
+        )
+        # A cell with an endpoint hit in this sweep is an obstacle for this
+        # observation.  Neighboring rays must not subtract a miss from the
+        # same cell before the hit is recorded, otherwise a dense, genuine
+        # object can remain below threshold forever.
+        if hit_indices.size:
+            free_indices = np.setdiff1d(
+                free_indices,
+                hit_indices,
+                assume_unique=True,
+            )
+        free_cells = grid.update_indices(
+            free_indices,
             self.miss_delta,
         )
-        hit_cells = grid.update_world(
-            obstacle_points[:, 0],
-            obstacle_points[:, 1],
+        hit_cells = grid.update_indices(
+            hit_indices,
             self.hit_delta,
-        ) if obstacle_points.size else 0
+        )
         return free_cells, hit_cells
 
     def insert_scan(self, points_body, sensor_pose):
@@ -680,4 +707,268 @@ class CartographerBEVMapper:
             flat_score[selected[update]] = incoming[update]
             flat_observed[selected] = True
         return score, observed
+
+
+class IncrementalGlobalBEV:
+    """Sparse log-odds grid accumulated from filtered local BEV views.
+
+    Local submaps are committed in world coordinates.  The store has no fixed
+    world origin: new 5 m tiles are allocated only when observations reach
+    them, so the global map expands incrementally and keeps all earlier roads
+    and obstacles for the lifetime of the process.
+    """
+
+    def __init__(
+        self,
+        resolution=0.1,
+        hit_probability=0.72,
+        miss_probability=0.38,
+        min_log_odds=-4.0,
+        max_log_odds=4.0,
+        tile_size_cells=50,
+    ):
+        if resolution <= 0.0:
+            raise ValueError("resolution must be positive")
+        if tile_size_cells < 8:
+            raise ValueError("tile_size_cells must be at least 8")
+        if not 0.0 < hit_probability < 1.0:
+            raise ValueError("hit_probability must be in (0, 1)")
+        if not 0.0 < miss_probability < 1.0:
+            raise ValueError("miss_probability must be in (0, 1)")
+        if min_log_odds >= max_log_odds:
+            raise ValueError("invalid log-odds bounds")
+        self.resolution = float(resolution)
+        self.hit_delta = _logit(hit_probability)
+        self.miss_delta = _logit(miss_probability)
+        self.min_log_odds = float(min_log_odds)
+        self.max_log_odds = float(max_log_odds)
+        self.tile_size_cells = int(tile_size_cells)
+        self.tiles = {}
+        self.revision = 0
+        self.commit_count = 0
+        self.last_commit = {}
+
+    @property
+    def tile_size_m(self):
+        return self.tile_size_cells * self.resolution
+
+    def _tile(self, tile_x, tile_y):
+        key = (int(tile_x), int(tile_y))
+        tile = self.tiles.get(key)
+        if tile is None:
+            tile = np.zeros(
+                (
+                    self.tile_size_cells,
+                    self.tile_size_cells,
+                ),
+                dtype=np.float32,
+            )
+            self.tiles[key] = tile
+        return tile
+
+    def update_world(self, world_x, world_y, delta):
+        world_x = np.asarray(
+            world_x,
+            dtype=np.float64,
+        ).reshape(-1)
+        world_y = np.asarray(
+            world_y,
+            dtype=np.float64,
+        ).reshape(-1)
+        valid = (
+            np.isfinite(world_x)
+            & np.isfinite(world_y)
+        )
+        if not np.any(valid):
+            return 0
+        ix = np.floor(
+            world_x[valid] / self.resolution
+        ).astype(np.int64)
+        iy = np.floor(
+            world_y[valid] / self.resolution
+        ).astype(np.int64)
+        tile_x = np.floor_divide(
+            ix,
+            self.tile_size_cells,
+        )
+        tile_y = np.floor_divide(
+            iy,
+            self.tile_size_cells,
+        )
+        tile_coords = np.unique(
+            np.column_stack((tile_x, tile_y)),
+            axis=0,
+        )
+        changed = 0
+        for tx, ty in tile_coords:
+            selected = (tile_x == tx) & (tile_y == ty)
+            local_x = (
+                ix[selected]
+                - int(tx) * self.tile_size_cells
+            )
+            local_y = (
+                iy[selected]
+                - int(ty) * self.tile_size_cells
+            )
+            flat = np.unique(
+                local_y * self.tile_size_cells + local_x
+            )
+            tile = self._tile(tx, ty)
+            view = tile.reshape(-1)
+            previous = view[flat]
+            updated = np.clip(
+                previous + float(delta),
+                self.min_log_odds,
+                self.max_log_odds,
+            )
+            changed += int(
+                np.count_nonzero(updated != previous)
+            )
+            view[flat] = updated
+        return changed
+
+    def update_masks(
+        self,
+        road_mask,
+        obstacle_mask,
+        *,
+        origin_x,
+        origin_y,
+        view_range_m,
+    ):
+        road = (
+            np.asarray(road_mask, dtype=np.uint8) > 0
+        )
+        obstacle = (
+            np.asarray(obstacle_mask, dtype=np.uint8) > 0
+        )
+        if road.shape != obstacle.shape:
+            raise ValueError(
+                "road and obstacle masks must have equal shape"
+            )
+        obstacle &= ~road
+        cells = int(road.shape[0])
+        resolution = float(view_range_m) / float(cells)
+        coordinates = (
+            np.arange(cells, dtype=np.float64) + 0.5
+        ) * resolution
+        world_x = float(origin_x) + coordinates[None, :]
+        world_y = (
+            float(origin_y)
+            + float(view_range_m)
+            - coordinates[:, None]
+        )
+        world_x, world_y = np.broadcast_arrays(
+            world_x,
+            world_y,
+        )
+        road_y, road_x = np.nonzero(road)
+        obstacle_y, obstacle_x = np.nonzero(obstacle)
+        updated_road = self.update_world(
+            world_x[road_y, road_x]
+            if road_x.size
+            else np.empty(0),
+            world_y[road_y, road_x]
+            if road_y.size
+            else np.empty(0),
+            self.miss_delta,
+        )
+        updated_obstacle = self.update_world(
+            world_x[obstacle_y, obstacle_x]
+            if obstacle_x.size
+            else np.empty(0),
+            world_y[obstacle_y, obstacle_x]
+            if obstacle_y.size
+            else np.empty(0),
+            self.hit_delta,
+        )
+        updated = updated_road + updated_obstacle
+        if updated > 0:
+            self.revision += 1
+        self.commit_count += 1
+        self.last_commit = {
+            "road_cells": int(road_x.size),
+            "obstacle_cells": int(obstacle_x.size),
+            "changed_cells": int(updated),
+            "tiles": int(len(self.tiles)),
+        }
+        return dict(self.last_commit)
+
+    def sample_world(self, world_x, world_y):
+        world_x = np.asarray(
+            world_x,
+            dtype=np.float64,
+        )
+        world_y = np.asarray(
+            world_y,
+            dtype=np.float64,
+        )
+        scores = np.zeros(world_x.shape, dtype=np.float32)
+        inside = np.zeros(world_x.shape, dtype=bool)
+        ix = np.floor(
+            world_x / self.resolution
+        ).astype(np.int64)
+        iy = np.floor(
+            world_y / self.resolution
+        ).astype(np.int64)
+        for (tx, ty), tile in self.tiles.items():
+            min_x = int(tx) * self.tile_size_cells
+            min_y = int(ty) * self.tile_size_cells
+            max_x = min_x + self.tile_size_cells
+            max_y = min_y + self.tile_size_cells
+            region = (
+                (ix >= min_x)
+                & (ix < max_x)
+                & (iy >= min_y)
+                & (iy < max_y)
+            )
+            if not np.any(region):
+                continue
+            local_x = ix[region] - min_x
+            local_y = iy[region] - min_y
+            scores[region] = tile[local_y, local_x]
+            inside[region] = True
+        return scores, inside
+
+    def active_bounds(self):
+        min_ix = None
+        max_ix = None
+        min_iy = None
+        max_iy = None
+        for (tx, ty), tile in self.tiles.items():
+            local_y, local_x = np.nonzero(
+                np.abs(tile) > 1e-6
+            )
+            if local_x.size == 0:
+                continue
+            x0 = (
+                int(tx) * self.tile_size_cells
+                + int(local_x.min())
+            )
+            x1 = (
+                int(tx) * self.tile_size_cells
+                + int(local_x.max())
+                + 1
+            )
+            y0 = (
+                int(ty) * self.tile_size_cells
+                + int(local_y.min())
+            )
+            y1 = (
+                int(ty) * self.tile_size_cells
+                + int(local_y.max())
+                + 1
+            )
+            min_ix = x0 if min_ix is None else min(min_ix, x0)
+            max_ix = x1 if max_ix is None else max(max_ix, x1)
+            min_iy = y0 if min_iy is None else min(min_iy, y0)
+            max_iy = y1 if max_iy is None else max(max_iy, y1)
+        if min_ix is None:
+            return None
+        return (
+            min_ix * self.resolution,
+            max_ix * self.resolution,
+            min_iy * self.resolution,
+            max_iy * self.resolution,
+        )
 

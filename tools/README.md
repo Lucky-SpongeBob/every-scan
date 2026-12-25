@@ -191,6 +191,10 @@ The backend local and global occupancy maps use Cartographer-style log-odds
 occupancy grids. They are no longer displayed as standalone `Local BEV` or
 `Global BEV` views; they remain internal evidence required by the fused local
 BEV and Semantic-Geometric Global BEV, so removing the old views does not disrupt either map.
+The displayable Geometric Global BEV subscribes directly to the fused dual-LiDAR
+topic `/LIO/clouds_lidar` (Mid-360 plus L1), transforms `body` points into the
+level `base` frame, and interpolates odometry at the cloud timestamp. It does
+not inherit inflation or stale obstacle cells from `/grid_map/occupancy`.
 Each fused LiDAR scan supplies hit updates for elevated obstacles and miss
 updates along free-space rays plus observed ground returns. Probabilities are
 clamped, allowing later free rays to clear temporary obstacles. The local BEV
@@ -204,6 +208,21 @@ observations before they are cleared. `cartographer_bev_map.py` contains this
 ROS-free mapping logic and `test_cartographer_bev_map.py` covers ray insertion,
 overlap preservation, completed-submap history, confidence-gated updates and
 stale-obstacle clearing.
+For the VLM-facing geometric layers, cleaning runs at the `0.1 m` metric grid
+resolution: isolated elevated returns, short one-cell spurs and tiny
+disconnected obstacle fragments are suppressed, while continuous walls,
+compact furniture legs, large obstacle groups and the main connected road
+structure remain. Each local update estimates the dominant connected road axis,
+retains a `±0.95 m` lateral band for the local `12 m` focus, and keeps only
+obstacles within `0.30 m` of that corridor. The filtered local road and
+obstacle evidence is then committed incrementally to the sparse, world-aligned
+`IncrementalGlobalBEV` (`5 m` tiles at `0.1 m` resolution). The displayed global
+map expands from its `12 m` minimum in `5 m` steps as accumulated evidence
+grows, while previously visited corridors remain in memory. Side rooms,
+glass-penetrating rays and remote obstacle clusters from each local update do
+not spread into the global map. Obstacles take priority over road in the clean
+safety-mask companion image. This cleanup is global-geometry evidence only;
+SCAN's collision grid and execution safeguards are unchanged.
 
 The Semantic-Geometric/Geometric global viewer supports two-stage target navigation.
 Clicking a walkable cell publishes `/bev_map/clicked_goal`; the panel then offers
@@ -270,15 +289,17 @@ the robot or passing camera frames through the state bridge. A separate
 The workstation needs `ros-foxy-compressed-image-transport`.
 
 The Insta360 panorama is read from the SuperMap A4000 timed-frame stream at
-`10.126.56.7:9997`. A4000 targets 7 Hz at 1920x960 and JPEG quality 95,
-providing about 6 Hz after its 30 fps source-frame pacing. The Python relay
+`10.126.56.7:9997`. A4000 targets 7 Hz at 1920x960 and JPEG quality 90 after
+its 30 fps source-frame pacing. The Python relay
 passes received JPEG packets through on `/go2/panorama/image_raw/compressed`;
-the C++ `image_transport republish` node decodes them to
-`/go2/panorama/image_raw` for RViz. The RViz panorama display must use
-`Reliable` QoS to match the raw publisher on ROS Foxy. The VLM caches only the
-compressed frame and decodes it on demand. Timing metadata is published on
+the VLM caches that compressed frame and decodes it on demand, while RViz
+shows `/go2/panorama/vlm_candidate_overlay`. The unused raw
+`/go2/panorama/image_raw` decode is disabled by default, so the
+`image_transport` node does not continuously decode a second 1920x960 stream.
+Set `SCAN_PANORAMA_RAW_DECODER_ENABLE=1` only when a raw-image consumer is
+needed. Timing metadata is published on
 `/go2/panorama/meta`. The relay discards cached frames whose A4000 source age
-exceeds `SCAN_PANORAMA_MAX_SOURCE_AGE` (default `5.0` seconds), so a stale
+exceeds `SCAN_PANORAMA_MAX_SOURCE_AGE` (default `1.0` second), so a stale
 frame available while the Insta360 camera is initially off cannot remain in
 RViz and be mistaken for a live panorama. A read timeout or three consecutive
 stale frames switches the relay from the direct A4000 address to the existing
@@ -354,9 +375,15 @@ least the configured obstacle and semantic-object clearance, and remains
 within the accepted navigation range. It then runs the same
 `bev_astar.plan_bev_path` global planner used by RViz BEV global navigation;
 the returned simplified waypoints are sent to SCAN in order and advanced
-after the dog reaches and stabilizes at each intermediate point. `H#` and
-`P#` remain available as explicit fallbacks via
-`{"route_source":"hsgm"|"panorama","candidate_id":N}`. The VLM can mark a
+after the dog reaches and stabilizes at each intermediate point. The cumulative
+Geometric Global BEV can temporarily omit connections that the current local
+map and cameras confirm. In that case an already locally validated point is
+not discarded: its global plan reports `scan_local_planner_fallback`, and
+SCAN-Planner performs the final collision checking and route planning.
+`P#` remains available as an explicit fallback via
+`{"route_source":"panorama","candidate_id":N}`. If one autonomous cycle still
+has no executable point, the task stays active and retries instead of being
+marked invalid. The VLM can mark a
 mission or subtask complete only when the observations support it, or return
 a `rotate`/`backup` action. In autonomous navigation those actions execute
 without another manual approval; every selected goal still passes through
@@ -441,8 +468,15 @@ Each required source must be no older than `SCAN_FUSED_SOURCE_MAX_AGE`
 annotated panorama as current sources change; a manual VLM request rebuilds
 immediately from the same snapshot.
 The overlay is 960 pixels wide by default
-(`SCAN_PANORAMA_OVERLAY_WIDTH`) and checks for updates every 0.15 s
-(`SCAN_PANORAMA_OVERLAY_INTERVAL`).
+(`SCAN_PANORAMA_OVERLAY_WIDTH`). Its lightweight display loop wakes on each new
+panorama frame and checks at most every `0.10 s`
+(`SCAN_PANORAMA_OVERLAY_INTERVAL`). Candidate fusion, fused-BEV publication
+and Semantic-Geometric Global BEV rendering run in a separate background loop;
+configure that heavier loop with `SCAN_PANORAMA_FUSION_REFRESH_INTERVAL`
+(default `0.5 s`). The display loop never waits for K-means or multi-source
+fusion, and one panorama timestamp is published at most twice: the initial
+rendering plus one important visual update such as a completed road mask,
+candidate change or selected target.
 The fused candidate view gives the VLM geometry-verified numbered proposals
 instead of asking it to invent approximate ground coordinates. Current-frame
 fusion uses `SCAN_FUSED_LOCAL_BEV_SIZE=120`,
@@ -544,7 +578,17 @@ eight-byte `SUPF` request. UDP frames use a 96-byte big-endian header with
 sequence, fragment index/count and total size, followed by at most 1200 bytes
 of JPEG payload. The relay reassembles only complete frames and subscribes
 once per second while receiving. Set `SCAN_PANORAMA_TRANSPORT=tcp` or `udp` to
-pin a protocol.
+pin a protocol. The workstation socket requests an 8 MB receive buffer.
+`tools/99-panorama-udp.conf` raises the kernel limits to 16 MB maximum,
+2 MB default and a 16384-packet network backlog; the startup scripts install
+it automatically when the current user has passwordless root access, and
+otherwise print the exact configuration path that an administrator must apply
+once:
+
+```bash
+sudo install -m 0644 tools/99-panorama-udp.conf /etc/sysctl.d/99-panorama-udp.conf
+sudo sysctl -p /etc/sysctl.d/99-panorama-udp.conf
+```
 
 Both `start_scan_stack.sh` and `restart_rviz.sh` run this selection before
 starting the panorama relay. Reconfiguring preserves the previous container as

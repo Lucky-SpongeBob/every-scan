@@ -327,7 +327,7 @@ class TimedPanoramaUdpClient(TimedPanoramaClient):
                 sock.setsockopt(
                     socket.SOL_SOCKET,
                     option,
-                    4 * 1024 * 1024,
+                    8 * 1024 * 1024,
                 )
             except OSError:
                 pass

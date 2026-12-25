@@ -436,7 +436,8 @@ def format_agent_selection_strategy_rules(strategy):
             "右下(1,1)，x 向右增大、y 向下增大；选点必须落在绿色道路"
             "区域内部，不要只选道路边缘。程序会用相机标定把该像素射线"
             "与地面相交，精确换算到机器人坐标和固定世界坐标，再映射到"
-            "几何全局 BEV 并执行全局 A* 与安全校验。"
+            "几何全局 BEV 并执行连通性与障碍净空检查；全局 A* 优先"
+            "提供引导路径，累计图暂时不完整时交给 SCAN 最终规划。"
             "若全景绿色道路不适合当前目标或没有清晰可选点，也可以直接"
             "在 IMAGE 2 GEOMETRIC GLOBAL BEV 的浅灰色机器人连通道路内部"
             '选点，返回 route_source="geometric" 以及方形地图边框内的 '
@@ -491,7 +492,8 @@ def build_agent_candidate_fallback_prompt(
         "请结合当前全景和几何地图，从这些真实存在的 P# 候选里选择"
         "一个最有利于继续完成任务的方向，返回 "
         'route_source="panorama" 及 candidate_id。'
-        "候选已经通过连通性、障碍净空、历史重复过滤和全局 A* 校验；"
+        "候选已经通过当前帧连通性、障碍净空和历史重复过滤；"
+        "全局 A* 只用于优先规划路线，不应因累计图暂时缺路拒绝这些候选。"
         "不要自创编号或输出坐标。本轮只是临时恢复，下一轮会恢复原先的"
         "地图选点方式。只有确实没有可执行候选时才返回 rotate 或 backup。"
         "\n严格只输出 JSON，例如："
@@ -1825,8 +1827,15 @@ def plan_agent_candidate_global_route(
     geometric_masks,
     geometric_meta,
     robot_radius_m=0.12,
+    allow_fallback=False,
 ):
-    """Attach one true global BEV A* route to a validated Agent point."""
+    """Attach a global BEV route when the historical map connects the point.
+
+    Candidate points have already passed their current-frame local geometry
+    checks.  The cumulative Geometric Global BEV can temporarily omit a
+    connection that the local map and cameras confirm, so its A* result is a
+    route preference rather than a second hard safety veto.
+    """
     if (
         not isinstance(candidate, dict)
         or not isinstance(geometric_masks, dict)
@@ -1893,7 +1902,51 @@ def plan_agent_candidate_global_route(
     ) as exc:
         return None, "BEV 全局 A* 参数无效: %s" % exc
     if points is None or waypoints is None:
-        return None, "BEV A* 未找到可行路径: %s" % message
+        error = "BEV A* 未找到可行路径: %s" % message
+        if not allow_fallback:
+            return None, error
+        try:
+            world_x = float(candidate["world_x"])
+            world_y = float(candidate["world_y"])
+        except (KeyError, TypeError, ValueError):
+            return None, error
+        if not (
+            math.isfinite(world_x)
+            and math.isfinite(world_y)
+        ):
+            return None, error
+        try:
+            robot_x = float(geometric_meta["robot_x"])
+            robot_y = float(geometric_meta["robot_y"])
+            direct_length_m = math.hypot(
+                world_x - robot_x,
+                world_y - robot_y,
+            )
+        except (KeyError, TypeError, ValueError):
+            direct_length_m = 0.0
+        planned = dict(candidate)
+        planned["global_plan_waypoints"] = [
+            [
+                round(world_x, 4),
+                round(world_y, 4),
+            ]
+        ]
+        planned["global_plan_points"] = 2
+        planned["global_plan_waypoint_count"] = 1
+        planned["global_plan_length_m"] = round(
+            max(0.0, direct_length_m),
+            3,
+        )
+        planned["global_plan_source"] = (
+            "scan_local_planner_fallback"
+        )
+        planned["global_plan_message"] = (
+            "全局历史 BEV 暂未连通目标，改由 SCAN 局部规划：%s"
+            % message
+        )
+        planned["global_route_fallback"] = True
+        planned["global_route_failure"] = error
+        return planned, ""
     planned = dict(candidate)
     planned["global_plan_waypoints"] = [
         [
@@ -1914,6 +1967,8 @@ def plan_agent_candidate_global_route(
         )
     planned["global_plan_length_m"] = round(length_m, 3)
     planned["global_plan_message"] = str(message)
+    planned["global_plan_source"] = "bev_geometric_astar"
+    planned["global_route_fallback"] = False
     return planned, ""
 
 
@@ -1958,7 +2013,13 @@ def candidate_global_plan_payload(candidate):
     if not waypoints:
         return None
     return {
-        "source": "bev_geometric_astar",
+        "source": str(
+            candidate.get(
+                "global_plan_source",
+                "bev_geometric_astar",
+            )
+            or "bev_geometric_astar"
+        ),
         "points": int(candidate.get("global_plan_points", 0)),
         "waypoints": int(
             candidate.get("global_plan_waypoint_count", 0)
@@ -1968,6 +2029,9 @@ def candidate_global_plan_payload(candidate):
         ),
         "message": str(candidate.get("global_plan_message", "")),
         "waypoint_xy": list(waypoints),
+        "fallback": bool(
+            candidate.get("global_route_fallback", False)
+        ),
     }
 
 
@@ -1985,6 +2049,7 @@ def validate_agent_selection_decision(
     geometric_semantic_clearance_m=0.5,
     geometric_snap_max_m=0.0,
     global_robot_radius_m=0.12,
+    allow_global_route_fallback=True,
     selection_strategy="",
     panorama_road_resolver=None,
 ):
@@ -2047,6 +2112,9 @@ def validate_agent_selection_decision(
                         geometric_masks,
                         geometric_meta,
                         robot_radius_m=global_robot_radius_m,
+                        allow_fallback=(
+                            allow_global_route_fallback
+                        ),
                     )
                 )
                 if plan_error:
@@ -2087,6 +2155,7 @@ def validate_agent_selection_decision(
                 geometric_masks,
                 geometric_meta,
                 robot_radius_m=global_robot_radius_m,
+                allow_fallback=allow_global_route_fallback,
             )
             if plan_error:
                 error = "bev_global_astar_failed:%s" % plan_error
@@ -4314,8 +4383,9 @@ class VlmPixelShadow(Node):
         self.panorama_overlay_stop_event = threading.Event()
         self.panorama_overlay_wake_event = threading.Event()
         self.panorama_overlay_thread = None
-        self.panorama_road_overlay_thread = None
+        self.panorama_fusion_thread = None
         self.panorama_overlay_publish_lock = threading.Lock()
+        self.panorama_overlay_published_frames = deque(maxlen=128)
         self.panorama_overlay_last_warning_at = 0.0
         self.panorama_road_segmenter = None
         self.latest_panorama_road_geometric_mask = None
@@ -4648,14 +4718,6 @@ class VlmPixelShadow(Node):
                         )
                     )
                     self.panorama_road_segmenter.start()
-                    self.panorama_road_overlay_thread = (
-                        threading.Thread(
-                            target=self.panorama_road_overlay_worker,
-                            name="panorama-road-overlay",
-                            daemon=True,
-                        )
-                    )
-                    self.panorama_road_overlay_thread.start()
                 except Exception as exc:
                     self.get_logger().warning(
                         "Panorama road segmentation disabled: %s"
@@ -4666,6 +4728,12 @@ class VlmPixelShadow(Node):
                     "Panorama road segmentation model is missing: %s"
                     % model_path
                 )
+        self.panorama_fusion_thread = threading.Thread(
+            target=self.panorama_fusion_worker,
+            name="panorama-fusion",
+            daemon=True,
+        )
+        self.panorama_fusion_thread.start()
         self.get_logger().info(
             "VLM pixel shadow ready; one-shot drive=%s"
             % args.drive
@@ -4762,17 +4830,17 @@ class VlmPixelShadow(Node):
             self.panorama_road_segmenter = None
         self.panorama_overlay_stop_event.set()
         self.panorama_overlay_wake_event.set()
-        road_overlay_thread = getattr(
+        fusion_thread = getattr(
             self,
-            "panorama_road_overlay_thread",
+            "panorama_fusion_thread",
             None,
         )
         if (
-            road_overlay_thread is not None
-            and road_overlay_thread.is_alive()
+            fusion_thread is not None
+            and fusion_thread.is_alive()
         ):
-            road_overlay_thread.join(timeout=2.0)
-            self.panorama_road_overlay_thread = None
+            fusion_thread.join(timeout=2.0)
+            self.panorama_fusion_thread = None
         if (
             self.panorama_overlay_thread is not None
             and self.panorama_overlay_thread.is_alive()
@@ -5180,6 +5248,19 @@ class VlmPixelShadow(Node):
                 ),
             )
             if isinstance(geometric_meta, dict):
+                for metadata_key in (
+                    "map_source",
+                    "incremental_global",
+                    "corridor_focus",
+                    "geometry_cleanup",
+                ):
+                    if metadata_key in render_meta:
+                        value = render_meta[metadata_key]
+                        geometric_meta[metadata_key] = (
+                            dict(value)
+                            if isinstance(value, dict)
+                            else value
+                        )
                 panorama_road_projection = (
                     bev_snapshot.get(
                         "panorama_road_projection"
@@ -5299,6 +5380,16 @@ class VlmPixelShadow(Node):
         geometry_label = (
             "IMAGE %d GEOMETRIC GLOBAL BEV timestamp=%s "
             "age=%.2fs; world-aligned cumulative geometry only; "
+            "built primarily from time-aligned fused Mid-360 + L1 "
+            "LiDAR hit/free-ray evidence; isolated spurs and small "
+            "disconnected specks are suppressed while continuous "
+            "walls and the dominant connected corridor axis near the robot "
+            "are retained; each filtered local corridor view is committed "
+            "incrementally into this world-aligned global map, which keeps "
+            "previously visited corridors as its bounds expand; lateral "
+            "side rooms/rays from each local update are intentionally "
+            "excluded; never-observed areas are unknown rather than "
+            "obstacle; "
             "NO semantic class labels; light gray=confirmed "
             "traversable, black=obstacle, white hatch=unknown; "
             "blue arrow+dot=current robot pose and heading; "
@@ -5346,8 +5437,18 @@ class VlmPixelShadow(Node):
             "图中出现的青色 P# 是当前候选投影到前置相机内的可见部分；"
             "不在前视视野内的候选不会出现在这张图中，这不表示候选不存在。\n"
             "2) IMAGE %d GEOMETRIC GLOBAL BEV 是几何全局地图："
-            "固定世界坐标、跨帧维护，只回答“哪里是可通行/障碍/未知、"
-            "全局是否连通、机器人实际走过哪里”。它不含物体类别；"
+            "固定世界坐标、跨帧维护，主要依据时间对齐后的 "
+            "Mid-360 与 L1 双雷达命中/自由射线证据构建；孤立毛刺、"
+            "单点噪声和互不连接的小碎片已清理，连续的墙体和成片"
+            "障碍、主要道路结构会被保留。每个当前局部图先按主走廊"
+            "方向过滤，去掉该次更新中的左右侧门、玻璃穿透射线和"
+            "远处房间，再把过滤后的道路与墙面证据增量写入固定世界"
+            "坐标的全局地图。地图范围随累计证据逐步扩大，已经走过的"
+            "区域和主体通道会持续保留，不会因离开当前画面而消失；"
+            "尚未观测到的区域显示为未知，不表示障碍。它只回答"
+            "“哪里是可通行/"
+            "障碍/未知、全局是否连通、机器人实际走过哪里”。"
+            "它不含物体类别；"
             "浅灰可通行、黑障碍、白斜纹未知，蓝色箭头是机器人当前位置"
             "和朝向。青色 P# 是当前近距融合候选投影到全局几何后的位置，"
             "与前置相机和全景中同编号的 P# 是同一个时间快照下的同一个"
@@ -5366,8 +5467,10 @@ class VlmPixelShadow(Node):
             "panorama_x/y 以整张全景为范围，左上(0,0)、右下(1,1)，"
             "x 向右、y 向下。不需要自己计算世界坐标；后端使用当前"
             "全景相机标定、地面高度、机器人位姿/TF 和射线-地面交点，"
-            "把该点精确映射到机器人坐标和几何全局 BEV，再执行连通性、"
-            "障碍净空和 BEV 全局 A*。不要选择绿色以外的画面、障碍、"
+            "把该点精确映射到机器人坐标和几何全局 BEV，再执行连通性"
+            "和障碍净空检查。BEV 全局 A* 用于优先路线建议；累计地图"
+            "暂时缺少历史连接时不会否决当前帧已验证道路点，最终由 "
+            "SCAN 局部规划器完成碰撞检查。不要选择绿色以外的画面、障碍、"
             "墙面、桌面或道路边缘。\n"
             "B. 也可以直接在 IMAGE %d 的浅灰色连通道路内部自由选点，"
             '返回 route_source="geometric"、geometric_x 和 geometric_y。'
@@ -5383,7 +5486,9 @@ class VlmPixelShadow(Node):
             "方向直接等同于固定世界坐标；必须结合蓝色机器人箭头及 P# 的"
             "共同编号理解两者位置关系。若目标、道路或候选在三个视角中"
             "暂时不可见，仍可由你选择安全探索点或有限旋转，但不能仅因"
-            "一个视角缺失就猜测位置。\n"
+            "一个视角缺失就猜测位置。阅读几何图时以连续的浅灰道路带、"
+            "成片障碍边界和连接拓扑为主要依据，不把已被清理机制抑制的"
+            "孤立亮点当作主要障碍结构。\n"
             % (
                 geometry_number,
                 (
@@ -6806,7 +6911,12 @@ class VlmPixelShadow(Node):
             {
                 "label": (
                     "IMAGE 1 GEOMETRIC GLOBAL BEV timestamp=%s; "
-                    "fixed-world global geometry map; light gray="
+                    "fixed-world incremental dual-LiDAR geometry map built "
+                    "from corridor-filtered local updates with isolated "
+                    "spurs, tiny disconnected specks and local side rooms "
+                    "suppressed; "
+                    "continuous roads and coherent obstacle groups remain; "
+                    "light gray="
                     "traversable, black=obstacle, white hatch=unknown; "
                     "blue arrow+dot=robot pose and heading; green="
                     "current panorama road projected into this map "
@@ -10646,29 +10756,36 @@ class VlmPixelShadow(Node):
                     )
             else:
                 candidates = []
+        visual_state = (
+            candidate_revision,
+            target_revision,
+            selected_key,
+            road_revision,
+        )
         with self.lock:
-            if (
-                not force
-                and frame_stamp_ns
-                == self.panorama_overlay_last_frame_stamp_ns
-                and candidate_revision
-                == self.panorama_overlay_last_candidate_revision
-                and target_revision
-                == self.panorama_overlay_last_target_revision
-                and selected_key
-                == getattr(
-                    self,
-                    "panorama_overlay_last_selected_key",
-                    None,
+            published_frames = getattr(
+                self,
+                "panorama_overlay_published_frames",
+                None,
+            )
+            if published_frames is None:
+                published_frames = deque(maxlen=128)
+                self.panorama_overlay_published_frames = (
+                    published_frames
                 )
-                and road_revision
-                == getattr(
-                    self,
-                    "panorama_overlay_last_road_revision",
-                    None,
-                )
-            ):
-                return False
+            published_record = next(
+                (
+                    record
+                    for record in published_frames
+                    if record["frame_stamp_ns"] == frame_stamp_ns
+                ),
+                None,
+            )
+            if not force and published_record is not None:
+                if published_record["visual_state"] == visual_state:
+                    return False
+                if published_record["count"] >= 2:
+                    return False
 
         image = cv2.imdecode(
             np.frombuffer(compressed, dtype=np.uint8),
@@ -10784,16 +10901,28 @@ class VlmPixelShadow(Node):
             self.panorama_overlay_last_road_revision = (
                 road_revision
             )
+            if published_record is None:
+                published_frames.append(
+                    {
+                        "frame_stamp_ns": frame_stamp_ns,
+                        "visual_state": visual_state,
+                        "count": 1,
+                    }
+                )
+            else:
+                published_record["visual_state"] = visual_state
+                published_record["count"] += 1
         return True
 
     def panorama_overlay_worker(self):
+        """Paint current panorama from cached candidates without fusing."""
         interval = max(
             0.05,
             float(
                 getattr(
                     self.args,
                     "panorama_candidate_overlay_interval",
-                    0.15,
+                    0.10,
                 )
             ),
         )
@@ -10803,10 +10932,7 @@ class VlmPixelShadow(Node):
             if self.panorama_overlay_stop_event.is_set():
                 break
             try:
-                self.refresh_panorama_candidates()
-                self.publish_fused_local_bev()
                 self.publish_panorama_candidate_overlay()
-                self.render_hsgm_view()
             except Exception as exc:
                 now = time.monotonic()
                 if now - self.panorama_overlay_last_warning_at >= 5.0:
@@ -10816,31 +10942,34 @@ class VlmPixelShadow(Node):
                     )
                     self.panorama_overlay_last_warning_at = now
 
-    def panorama_road_overlay_worker(self):
-        """Refresh road paint independently of the heavier BEV computation."""
+    def panorama_fusion_worker(self):
+        """Refresh candidates and fused/global views outside display loop."""
         interval = max(
-            0.08,
+            0.10,
             float(
                 getattr(
                     self.args,
-                    "panorama_road_min_interval",
-                    0.20,
+                    "panorama_fusion_refresh_interval",
+                    0.50,
                 )
             ),
         )
-        while not self.panorama_overlay_stop_event.wait(
-            timeout=interval
-        ):
+        while not self.panorama_overlay_stop_event.is_set():
             try:
-                self.publish_panorama_candidate_overlay()
+                self.refresh_panorama_candidates()
+                self.publish_fused_local_bev()
+                self.render_hsgm_view()
+                self.panorama_overlay_wake_event.set()
             except Exception as exc:
                 now = time.monotonic()
                 if now - self.panorama_overlay_last_warning_at >= 5.0:
                     self.get_logger().warning(
-                        "Live panorama road overlay failed: %s"
+                        "Live panorama fusion refresh failed: %s"
                         % exc
                     )
                     self.panorama_overlay_last_warning_at = now
+            if self.panorama_overlay_stop_event.wait(interval):
+                break
 
     def annotate_front_camera_candidates(
         self,
@@ -11173,9 +11302,23 @@ class VlmPixelShadow(Node):
                     0.12,
                 )
             ),
+            allow_fallback=bool(
+                getattr(
+                    self.args,
+                    "agent_allow_global_route_fallback",
+                    True,
+                )
+            ),
         )
         if plan_error:
             return None, plan_error
+        if planned.get("global_route_fallback"):
+            self.get_logger().warning(
+                "Panorama road point global BEV route is unavailable "
+                "(%s); keeping the locally validated point for SCAN "
+                "collision planning"
+                % planned.get("global_route_failure", "")
+            )
         forward_m = float(
             projection_debug.get(
                 "panorama_forward_m",
@@ -11866,6 +12009,13 @@ class VlmPixelShadow(Node):
                 samples.append(
                     (source_stamp_ns, received_monotonic)
                 )
+        wake_event = getattr(
+            self,
+            "panorama_overlay_wake_event",
+            None,
+        )
+        if wake_event is not None:
+            wake_event.set()
 
     def camera_info_callback(self, message):
         with self.lock:
@@ -12350,6 +12500,19 @@ class VlmPixelShadow(Node):
                 "odometry_actual_path"
             )
             geometry_meta["trajectory_session_only"] = True
+            for metadata_key in (
+                "map_source",
+                "incremental_global",
+                "corridor_focus",
+                "geometry_cleanup",
+            ):
+                if metadata_key in global_meta:
+                    value = global_meta[metadata_key]
+                    geometry_meta[metadata_key] = (
+                        dict(value)
+                        if isinstance(value, dict)
+                        else value
+                    )
             geometry_meta["spatial_memory"] = {
                 "session_only": True,
                 "source": "approved_navigation_goals",
@@ -14578,8 +14741,15 @@ class VlmPixelShadow(Node):
         map_roles = (
             "自主导航输入定义：前置相机只覆盖前方近景；全景相机是当前"
             "时刻的 360 度真实视觉，绿色表示当前视觉可见道路；"
-            "几何全局 BEV 是跨帧维护的世界坐标可通行、障碍、未知与"
-            "历史轨迹。同一编号的青绿色 P# 是相同地面物理点在这三个"
+            "几何全局 BEV 是跨帧维护的世界坐标几何图，主要由时间对齐"
+            "的 Mid-360 与 L1 双雷达证据构建；孤立毛刺和零碎噪点已清理，"
+            "连续的墙面、成片障碍和主要道路结构保留。当前局部走廊"
+            "过滤后会增量合并到持久全局图中，全局范围随探索逐步扩大；"
+            "每次局部更新中的左右侧门、玻璃穿透和远处房间不会横向"
+            "扩张全局图，已经积累的旧通道和历史不会因离开当前区域而"
+            "消失；尚未观测区域显示为未知，不应被当成障碍。它显示可通行、"
+            "障碍、未知与历史轨迹，浅灰表示确认可通行、黑色表示确认"
+            "障碍、白斜纹表示未知。同一编号的青绿色 P# 是相同地面物理点在这三个"
             "视角中的对应投影。本轮不提供累计语义图，目标存在性只能"
             "依据当前全景和前置相机，不得虚构历史物体位置。"
         )
@@ -14914,11 +15084,28 @@ class VlmPixelShadow(Node):
                 and not result.get("walkable")
                 and result.get("action") == "none"
             ):
-                self.finish_auto(
-                    "本轮没有通过安全校验的可执行目标：%s"
-                    % str(result.get("reason", "unknown"))[:120],
-                    failed=True,
+                now = time.monotonic()
+                interval = float(
+                    getattr(self.args, "interval", 8.0)
                 )
+                retry_delay = min(2.0, max(0.0, interval))
+                with self.lock:
+                    self.selection_requested = True
+                    self.last_query_at = (
+                        now - max(0.0, interval - retry_delay)
+                    )
+                    self.auto_message = (
+                        "本轮没有可执行选点，任务保持有效；"
+                        "%.1f 秒后自动重试" % retry_delay
+                    )
+                self.get_logger().warning(
+                    "Keeping autonomous task active instead of "
+                    "invalidating it: %s"
+                    % str(
+                        result.get("reason", "unknown")
+                    )[:120]
+                )
+                self.publish_auto_status(force=True)
             self.publish_result(
                 result, image, header, republish=auto_approved
             )
@@ -15912,7 +16099,7 @@ class VlmPixelShadow(Node):
                 "必须返回 false；子任务是否完成由机械狗停稳后的独立判定"
                 "环节决定。如果当前全景没有发现目标，不要停在原地反复"
                 "旋转；应优先根据几何全局 BEV 选择能进入未探索区域的"
-                "安全道路点，必要时才后退或使用有限的朝向校正旋转。\n"
+            "安全道路点，必要时才后退或使用有限的朝向校正旋转。\n"
                 % (
                     navigation_instruction[:240],
                     subtask_index + 1,
@@ -16009,8 +16196,10 @@ class VlmPixelShadow(Node):
                 "几何 BEV；3) 如果全景绿色区域没有适合推进目标的点，"
                 "直接在几何 BEV 方形图框的浅灰连通道路内部选择 geometric "
                 "点；4) 只有在当前选点方式允许时才选择实际存在的 P#。"
-                "所有选点最终都由后端映射到几何 BEV 并执行全局 A*、"
-                "障碍净空、距离和 SCAN 安全检查，不能绕过程序自行输出"
+            "所有选点最终都由后端映射到几何 BEV 并执行连通性、"
+            "障碍净空和距离检查；全局 A* 优先给路线建议，其历史地图"
+            "暂时不完整时交给 SCAN 局部规划器完成最终碰撞检查。"
+            "不能绕过程序自行输出"
                 "世界坐标。\n"
                 "选点检查：点必须位于道路内部或中线，避开黑色障碍、"
                 "白色斜纹未知区、墙、家具腿、目标本体、图例、标题和地图"
@@ -16058,7 +16247,9 @@ class VlmPixelShadow(Node):
             "panorama_road 的 panorama_x/y 是全景像素位置，不是世界"
             "坐标；panorama 的 candidate_id 才是 P# 编号；geometric_x/y "
             "是几何图方形边框内的坐标。后端会拒绝不在绿色路面、不能"
-            "映射到几何道路或不能通过全局 A* 的点。全景已经覆盖 360 度，"
+            "映射到几何道路或没有净空的点；全局 A* 只作优先路线建议，"
+            "历史全局图暂时缺少连接时仍由 SCAN 对已通过当前场景检查的点"
+            "做最终规划。全景已经覆盖 360 度，"
             "视角不足时应选择安全移动点，不能把旋转当作扩大视野的手段。"
         )
         panorama_target_rule = ""
@@ -17124,6 +17315,16 @@ class VlmPixelShadow(Node):
                         selected_candidate.get("clearance_m", 0.0),
                     )
                 )
+                if selected_candidate.get("global_route_fallback"):
+                    self.get_logger().warning(
+                        "Global BEV A* had no route for the selected "
+                        "geometric point (%s); keeping it for SCAN "
+                        "local collision planning"
+                        % selected_candidate.get(
+                            "global_route_failure",
+                            "unknown",
+                        )
+                    )
                 return {
                     "ok": True,
                     "walkable": True,
@@ -17195,34 +17396,9 @@ class VlmPixelShadow(Node):
                     "geometric_clearance_m": (
                         selected_candidate.get("clearance_m")
                     ),
-                    "global_plan": {
-                        "source": "bev_geometric_astar",
-                        "points": int(
-                            selected_candidate.get(
-                                "global_plan_points", 0
-                            )
-                        ),
-                        "waypoints": int(
-                            selected_candidate.get(
-                                "global_plan_waypoint_count", 0
-                            )
-                        ),
-                        "length_m": float(
-                            selected_candidate.get(
-                                "global_plan_length_m", 0.0
-                            )
-                        ),
-                        "message": str(
-                            selected_candidate.get(
-                                "global_plan_message", ""
-                            )
-                        ),
-                        "waypoint_xy": list(
-                            selected_candidate.get(
-                                "global_plan_waypoints", []
-                            )
-                        ),
-                    },
+                    "global_plan": candidate_global_plan_payload(
+                        selected_candidate
+                    ),
                     "tf_latest": False,
                     "confidence": max(
                         0.0,
@@ -17347,33 +17523,54 @@ class VlmPixelShadow(Node):
                     target[1] - float(debug["robot_origin"][1]),
                 )
             global_plan_payload = None
-            planned_candidate, plan_error = (
-                plan_agent_candidate_global_route(
-                    {
-                        "world_x": float(target[0]),
-                        "world_y": float(target[1]),
-                    },
-                    agent_global_observations.get(
-                        "geometric_masks"
-                    ),
-                    agent_global_observations.get(
-                        "geometric_meta"
-                    ),
-                    robot_radius_m=getattr(
-                        self.args,
-                        "global_plan_robot_radius_m",
-                        0.12,
-                    ),
+            if selected_candidate.get("global_plan_waypoints"):
+                planned_candidate = dict(selected_candidate)
+                plan_error = ""
+            else:
+                planned_candidate, plan_error = (
+                    plan_agent_candidate_global_route(
+                        {
+                            "world_x": float(target[0]),
+                            "world_y": float(target[1]),
+                        },
+                        agent_global_observations.get(
+                            "geometric_masks"
+                        ),
+                        agent_global_observations.get(
+                            "geometric_meta"
+                        ),
+                        robot_radius_m=getattr(
+                            self.args,
+                            "global_plan_robot_radius_m",
+                            0.12,
+                        ),
+                        allow_fallback=True,
+                    )
                 )
-            )
-            if plan_error:
-                raise RuntimeError(
-                    "Agent panorama point is not globally "
-                    "reachable: %s" % plan_error
-                )
+                if plan_error:
+                    raise RuntimeError(
+                        "Agent panorama point validation failed: %s"
+                        % plan_error
+                    )
             global_plan_payload = candidate_global_plan_payload(
                 planned_candidate
             )
+            if selected_candidate.get("global_route_fallback"):
+                self.get_logger().warning(
+                    "Global BEV A* had no route for panorama point %s "
+                    "(%s); using SCAN local planning"
+                    % (
+                        (
+                            "ROAD"
+                            if panorama_road_selection
+                            else candidate_id
+                        ),
+                        selected_candidate.get(
+                            "global_route_failure",
+                            "unknown",
+                        ),
+                    )
+                )
             target_slant_range = float(
                 np.linalg.norm(target - np.asarray(debug["robot_origin"]))
             )
@@ -17690,30 +17887,35 @@ class VlmPixelShadow(Node):
                         )
                     )
                 global_plan_payload = None
-                planned_candidate, plan_error = (
-                    plan_agent_candidate_global_route(
-                        {
-                            "world_x": float(target[0]),
-                            "world_y": float(target[1]),
-                        },
-                        agent_global_observations.get(
-                            "geometric_masks"
-                        ),
-                        agent_global_observations.get(
-                            "geometric_meta"
-                        ),
-                        robot_radius_m=getattr(
-                            self.args,
-                            "global_plan_robot_radius_m",
-                            0.12,
-                        ),
+                if selected_candidate.get("global_plan_waypoints"):
+                    planned_candidate = dict(selected_candidate)
+                    plan_error = ""
+                else:
+                    planned_candidate, plan_error = (
+                        plan_agent_candidate_global_route(
+                            {
+                                "world_x": float(target[0]),
+                                "world_y": float(target[1]),
+                            },
+                            agent_global_observations.get(
+                                "geometric_masks"
+                            ),
+                            agent_global_observations.get(
+                                "geometric_meta"
+                            ),
+                            robot_radius_m=getattr(
+                                self.args,
+                                "global_plan_robot_radius_m",
+                                0.12,
+                            ),
+                            allow_fallback=True,
+                        )
                     )
-                )
-                if plan_error:
-                    raise RuntimeError(
-                        "Agent HSGM point is not globally "
-                        "reachable: %s" % plan_error
-                    )
+                    if plan_error:
+                        raise RuntimeError(
+                            "Agent HSGM point validation failed: %s"
+                            % plan_error
+                        )
                 global_plan_payload = candidate_global_plan_payload(
                     planned_candidate
                 )
@@ -19601,8 +19803,20 @@ def main():
     parser.add_argument(
         "--panorama-candidate-overlay-interval",
         type=float,
-        default=0.25,
-        help="maximum seconds between live overlay cache checks",
+        default=0.10,
+        help=(
+            "maximum seconds between lightweight live-overlay cache "
+            "checks; new panorama frames wake it immediately"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-fusion-refresh-interval",
+        type=float,
+        default=0.50,
+        help=(
+            "seconds between panorama/LiDAR/BEV fusion refreshes, "
+            "separate from the live overlay display loop"
+        ),
     )
     parser.add_argument(
         "--panorama-candidate-min-range-m",
@@ -19723,8 +19937,10 @@ def main():
         type=float,
         default=0.12,
         help=(
-            "robot radius used when filtering shown H/P candidates by "
-            "global BEV A* connectivity; keep aligned with bev_map_node"
+            "robot radius used for global BEV A* route guidance; keep "
+            "aligned with bev_map_node. An incomplete cumulative map "
+            "falls back to SCAN local planning after current-scene "
+            "candidate validation"
         ),
     )
     parser.add_argument(
@@ -19893,6 +20109,8 @@ def main():
         )
         or args.panorama_candidate_overlay_width <= 0
         or args.panorama_candidate_overlay_interval <= 0.0
+        or args.panorama_fusion_refresh_interval <= 0.0
+        or args.panorama_fusion_refresh_interval > 10.0
         or args.panorama_road_input_size < 64
         or args.panorama_road_input_size % 32 != 0
         or args.panorama_road_cpu_threads < 1

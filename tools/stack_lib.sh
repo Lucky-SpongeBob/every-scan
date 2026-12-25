@@ -137,6 +137,7 @@ panorama_camera_defaults() {
   PANORAMA_TOPIC=${SCAN_PANORAMA_TOPIC:-/go2/panorama/image_raw}
   PANORAMA_COMPRESSED_TOPIC=$PANORAMA_TOPIC/compressed
   PANORAMA_TRANSPORT=${SCAN_PANORAMA_TRANSPORT:-auto}
+  PANORAMA_RAW_DECODER_ENABLE=${SCAN_PANORAMA_RAW_DECODER_ENABLE:-0}
   PANORAMA_MAX_WIDTH=${SCAN_PANORAMA_MAX_WIDTH:-1920}
   PANORAMA_MAX_SOURCE_AGE=${SCAN_PANORAMA_MAX_SOURCE_AGE:-1.0}
   PANORAMA_STREAM_TIMEOUT=${SCAN_PANORAMA_STREAM_TIMEOUT:-1.0}
@@ -148,11 +149,19 @@ panorama_camera_defaults() {
     0|false|off) PANORAMA_ENABLED=0 ;;
     *) PANORAMA_ENABLED=0; return 1 ;;
   esac
+  case "$PANORAMA_RAW_DECODER_ENABLE" in
+    1|true|on) PANORAMA_RAW_DECODER_ENABLED=1 ;;
+    0|false|off) PANORAMA_RAW_DECODER_ENABLED=0 ;;
+    *) PANORAMA_RAW_DECODER_ENABLED=0; return 1 ;;
+  esac
 }
 
 panorama_camera_running() {
   panorama_camera_relay_running &&
-    panorama_camera_decoder_running
+    (
+      (( PANORAMA_RAW_DECODER_ENABLED == 0 )) ||
+        panorama_camera_decoder_running
+    )
 }
 
 panorama_camera_relay_running() {
@@ -164,19 +173,55 @@ panorama_camera_decoder_running() {
     >/dev/null 2>&1
 }
 
+ensure_panorama_udp_kernel_settings() {
+  local tools_dir
+  tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  local config_source="$tools_dir/99-panorama-udp.conf"
+  local config_target=/etc/sysctl.d/99-panorama-udp.conf
+  local rmem_max
+  local rmem_default
+  local netdev_backlog
+  rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null || printf '0')
+  rmem_default=$(sysctl -n net.core.rmem_default 2>/dev/null || printf '0')
+  netdev_backlog=$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || printf '0')
+  if (( rmem_max >= 16777216 &&
+        rmem_default >= 2097152 &&
+        netdev_backlog >= 16384 )); then
+    return
+  fi
+  if (( EUID == 0 )); then
+    install -m 0644 "$config_source" "$config_target"
+    sysctl -p "$config_target" >/dev/null
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo -n install -m 0644 "$config_source" "$config_target"
+    sudo -n sysctl -p "$config_target" >/dev/null
+  else
+    printf '警告: 全景 UDP 内核缓冲不足（rmem_max=%s bytes，rmem_default=%s bytes，netdev_max_backlog=%s）。需要 root 安装 %s；当前全景仍可启动，但突发时可能丢包。\n' \
+      "$rmem_max" "$rmem_default" "$netdev_backlog" "$config_source" >&2
+    printf '请执行: sudo install -m 0644 %s %s && sudo sysctl -p %s\n' \
+      "$config_source" "$config_target" "$config_target" >&2
+    return
+  fi
+  printf '已应用全景 UDP 内核接收缓冲配置: %s\n' "$config_target"
+}
+
 panorama_camera_start() {
   local local_ws=$1
   local python=$2
   local tools_dir=$3
   local log_dir=$4
   mkdir -p "$log_dir"
+  ensure_panorama_udp_kernel_settings
   if ! panorama_camera_relay_running; then
     printf '启动工作站全景相机中继...\n'
     setsid -f bash -c \
       "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/panorama_camera_relay.py") --host $(printf '%q' "$PANORAMA_HOST") --port $(printf '%q' "$PANORAMA_PORT") --transport $(printf '%q' "$PANORAMA_TRANSPORT") --fallback-host $(printf '%q' "$PANORAMA_FALLBACK_HOST") --fallback-port $(printf '%q' "$PANORAMA_FALLBACK_PORT") --raw-topic $(printf '%q' "$PANORAMA_TOPIC") --compressed-topic $(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") --max-width $(printf '%q' "$PANORAMA_MAX_WIDTH") --max-source-age $(printf '%q' "$PANORAMA_MAX_SOURCE_AGE") --timeout $(printf '%q' "$PANORAMA_STREAM_TIMEOUT") --reconnect-delay $(printf '%q' "$PANORAMA_RECONNECT_DELAY") --compressed-passthrough" \
       >"$log_dir/panorama.log" 2>&1 </dev/null
   fi
-  if ! panorama_camera_decoder_running; then
+  if (( PANORAMA_RAW_DECODER_ENABLED == 0 )); then
+    stop_local_pgids "Panorama camera decoder" \
+      'image_transport[ /]republish.*panorama/.*compressed' quiet
+  elif ! panorama_camera_decoder_running; then
     printf '启动全景相机 C++ 解码...\n'
     setsid -f bash -c \
       "cd $(printf '%q' "$local_ws") && exec ros2 run image_transport republish compressed in/compressed:=$(printf '%q' "$PANORAMA_COMPRESSED_TOPIC") raw out:=$(printf '%q' "$PANORAMA_TOPIC")" \

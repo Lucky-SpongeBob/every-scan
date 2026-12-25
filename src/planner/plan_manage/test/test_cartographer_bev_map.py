@@ -9,6 +9,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from cartographer_bev_map import (  # noqa: E402
     CartographerBEVMapper,
+    IncrementalGlobalBEV,
     project_scan_to_local_view,
 )
 
@@ -212,3 +213,45 @@ def test_confirmed_new_obstacle_overrides_historical_free_space():
     )
     assert inside[0]
     assert scores[0] >= mapper.occupied_threshold
+
+
+def test_incremental_global_bev_expands_and_preserves_previous_local_region():
+    store = IncrementalGlobalBEV(
+        resolution=0.1,
+        hit_probability=0.78,
+        miss_probability=0.38,
+    )
+    road = np.zeros((20, 20), dtype=np.uint8)
+    obstacle = np.zeros_like(road)
+    road[5:15, 5:15] = 255
+
+    store.update_masks(
+        road,
+        obstacle,
+        origin_x=0.0,
+        origin_y=0.0,
+        view_range_m=2.0,
+    )
+    first_bounds = store.active_bounds()
+    assert first_bounds is not None
+
+    store.update_masks(
+        road,
+        obstacle,
+        origin_x=4.0,
+        origin_y=0.0,
+        view_range_m=2.0,
+    )
+    expanded_bounds = store.active_bounds()
+    assert expanded_bounds is not None
+    assert expanded_bounds[0] == first_bounds[0]
+    assert expanded_bounds[1] > first_bounds[1]
+
+    scores, inside = store.sample_world(
+        np.asarray([1.0, 5.0]),
+        np.asarray([1.0, 1.0]),
+    )
+    assert inside.all()
+    assert np.all(scores <= -0.15)
+    assert store.revision == 2
+    assert store.commit_count == 2

@@ -33,7 +33,8 @@ PANORAMA_VLM_WIDTH=${SCAN_VLM_PANORAMA_WIDTH:-1280}
 PANORAMA_VLM_JPEG_QUALITY=${SCAN_VLM_PANORAMA_JPEG_QUALITY:-85}
 PANORAMA_OVERLAY_TOPIC=${SCAN_PANORAMA_OVERLAY_TOPIC:-/go2/panorama/vlm_candidate_overlay}
 PANORAMA_OVERLAY_WIDTH=${SCAN_PANORAMA_OVERLAY_WIDTH:-960}
-PANORAMA_OVERLAY_INTERVAL=${SCAN_PANORAMA_OVERLAY_INTERVAL:-0.25}
+PANORAMA_OVERLAY_INTERVAL=${SCAN_PANORAMA_OVERLAY_INTERVAL:-0.10}
+PANORAMA_FUSION_REFRESH_INTERVAL=${SCAN_PANORAMA_FUSION_REFRESH_INTERVAL:-0.50}
 PANORAMA_ROAD_ENABLE=${SCAN_PANORAMA_ROAD_SEGMENTATION:-1}
 PANORAMA_ROAD_MODEL=${SCAN_PANORAMA_ROAD_MODEL:-$LOCAL_WS/perception/models/segformer_b0_ade_512/model.onnx}
 PANORAMA_ROAD_INPUT_SIZE=${SCAN_PANORAMA_ROAD_INPUT_SIZE:-512}
@@ -198,6 +199,7 @@ launcher=(
   --panorama-candidate-overlay-topic "$PANORAMA_OVERLAY_TOPIC"
   --panorama-candidate-overlay-width "$PANORAMA_OVERLAY_WIDTH"
   --panorama-candidate-overlay-interval "$PANORAMA_OVERLAY_INTERVAL"
+  --panorama-fusion-refresh-interval "$PANORAMA_FUSION_REFRESH_INTERVAL"
   --panorama-road-model "$PANORAMA_ROAD_MODEL"
   --panorama-road-input-size "$PANORAMA_ROAD_INPUT_SIZE"
   --panorama-road-cpu-threads "$PANORAMA_ROAD_CPU_THREADS"
@@ -292,6 +294,8 @@ printf '自动选点: %s\n' "$AUTO_SELECT"
 printf '地图标记: /vlm_pixel_shadow\n'
 printf '像素标注图: /go2/front_camera/vlm_point_overlay\n'
 printf '实时全景候选图: %s\n' "$PANORAMA_OVERLAY_TOPIC"
+printf '全景显示/融合线程: 显示 %s 秒唤醒，融合 %s 秒刷新（相互独立）\n' \
+  "$PANORAMA_OVERLAY_INTERVAL" "$PANORAMA_FUSION_REFRESH_INTERVAL"
 ROAD_SEGMENTATION_LABEL=关闭
 if [[ "$PANORAMA_ROAD_ENABLE" == "1" ]]; then
   ROAD_SEGMENTATION_LABEL=开启
@@ -318,7 +322,7 @@ printf '候选稳定跟踪: 当前安全栅格确认时可保持 %s 秒；新候
 printf '自主探索旋转预算: 同位置最多连续旋转 %s 次、累计 %s 度；超限后强制选择安全探索路线\n' \
   "$AGENT_MAX_CONSECUTIVE_ROTATIONS" \
   "$AGENT_MAX_CONSECUTIVE_ROTATION_DEG"
-printf '全局 BEV A* 机器人半径: %s 米（候选和自由点使用同一连通性检查）\n' \
+printf '全局 BEV A* 机器人半径: %s 米（路线优先建议；历史图缺路时交 SCAN 局部规划）\n' \
   "$GLOBAL_PLAN_ROBOT_RADIUS"
 printf '物体检测数据: %s\n' "$DETECTION_URL"
 printf 'BEV 语义置信度阈值: %s\n' "$SEMANTIC_MIN_CONFIDENCE"

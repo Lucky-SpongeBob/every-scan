@@ -495,6 +495,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_PANORAMA_HOST=10.126.56.7       全景采集/拼接服务器地址
   SCAN_PANORAMA_PORT=9997              带时间戳全景帧 TCP/UDP 端口
   SCAN_PANORAMA_TRANSPORT=auto         auto/tcp/udp；auto 自动匹配 A4000 输出协议
+  SCAN_PANORAMA_RAW_DECODER_ENABLE=0   1/0，是否额外解码无人订阅的 raw 全景话题
   SCAN_PANORAMA_MAX_WIDTH=1920         发布到 ROS/VLM 的最大全景宽度
   SCAN_PANORAMA_MAX_SOURCE_AGE=1.0     丢弃超过该秒数的 A4000 缓存旧帧
   SCAN_PANORAMA_STREAM_TIMEOUT=1.0     全景收帧超时，超时后切换通道
@@ -516,6 +517,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_PANORAMA_TARGET_MIN_CLEARANCE=0.70 候选观察点与目标本体的最小距离（米）
   SCAN_PANORAMA_OVERLAY_WIDTH=960      RViz 实时候选全景叠加图宽度
   SCAN_PANORAMA_OVERLAY_INTERVAL=0.1   候选缓存刷新检查间隔（秒）
+  SCAN_PANORAMA_FUSION_REFRESH_INTERVAL=0.5 全景/雷达/BEV 重型融合刷新间隔（秒）
   SCAN_PANORAMA_MAX_CANDIDATES=12      全景候选点安全上限（按当前真实分支聚合）
   SCAN_PANORAMA_CANDIDATE_CLEARANCE=0.18 全景候选点最小道路净空（米，与 Astra 共用 Go2 参数）
   SCAN_PANORAMA_CAMERA_HEIGHT=0.45     全景相机离地高度（米）
@@ -737,9 +739,13 @@ if (( PANORAMA_ENABLED == 1 )); then
   fi
   panorama_camera_start \
     "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
-  if wait_local_topic "$PANORAMA_TOPIC" 8; then
+  panorama_ready_topic=$PANORAMA_COMPRESSED_TOPIC
+  if (( PANORAMA_RAW_DECODER_ENABLED == 1 )); then
+    panorama_ready_topic=$PANORAMA_TOPIC
+  fi
+  if wait_local_topic "$panorama_ready_topic" 8; then
     printf '全景相机输入端已启动: %s:%s -> %s\n' \
-      "$PANORAMA_HOST" "$PANORAMA_PORT" "$PANORAMA_TOPIC"
+      "$PANORAMA_HOST" "$PANORAMA_PORT" "$panorama_ready_topic"
   else
     printf '警告: 全景相机中继已启动，但尚未收到帧；请检查 A4000 的 %s:%s\n' \
       "$PANORAMA_HOST" "$PANORAMA_PORT" >&2

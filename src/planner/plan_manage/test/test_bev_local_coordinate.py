@@ -1,5 +1,8 @@
 from pathlib import Path
+import math
 import sys
+import threading
+from collections import deque
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,13 +14,30 @@ sys.path.insert(0, str(SCRIPTS))
 from bev_map_node import (  # noqa: E402
     BevMapNode,
     build_global_safety_image,
+    clean_geometric_bev_masks,
+    estimate_corridor_yaw,
+    focus_geometric_bev_on_corridor,
     transform_xyz_points,
+)
+from cartographer_bev_map import (  # noqa: E402
+    CartographerBEVMapper,
+    IncrementalGlobalBEV,
 )
 
 
-def _pointcloud(points, frame_id="body"):
+def _pointcloud(points, frame_id="body", stamp_ns=None):
     return SimpleNamespace(
-        header=SimpleNamespace(frame_id=frame_id),
+        header=SimpleNamespace(
+            frame_id=frame_id,
+            stamp=(
+                None
+                if stamp_ns is None
+                else SimpleNamespace(
+                    sec=int(stamp_ns // 1_000_000_000),
+                    nanosec=int(stamp_ns % 1_000_000_000),
+                )
+            ),
+        ),
         fields=[
             SimpleNamespace(name="x", offset=0, datatype=7),
             SimpleNamespace(name="y", offset=4, datatype=7),
@@ -53,6 +73,7 @@ def test_global_safety_image_preserves_occupancy_before_annotation():
     road[14:35, 8:45] = 255
     obstacle[5:10, 20:25] = 255
     unknown[:, :4] = 255
+    road[7, 22] = 255
 
     image = build_global_safety_image(road, obstacle, unknown)
 
@@ -188,96 +209,362 @@ def test_transform_xyz_points_applies_rotation_and_translation():
     assert np.allclose(transformed[0], [1.0, 3.0, 3.0])
 
 
-def test_scan_occupancy_projects_floor_and_obstacles_to_global_cells():
-    floor = np.tile(np.asarray([[1.0, 0.0, -0.2]]), (30, 1))
-    obstacle = np.tile(np.asarray([[2.0, 0.0, 0.4]]), (30, 1))
-    cloud = _pointcloud(
-        np.vstack((floor, obstacle)),
-        frame_id="world",
-    )
+def _global_node(
+    *,
+    map_size=30.0,
+    local_size=10.0,
+    occupied_threshold=1.05,
+):
     node = BevMapNode.__new__(BevMapNode)
-    node.global_ground = np.zeros((30, 30), dtype=np.float32)
-    node.global_obstacle = np.zeros_like(node.global_ground)
-    node.global_origin = (0.0, 0.0)
-    node.global_last_update_pose = None
+    node.lock = threading.Lock()
     node.args = SimpleNamespace(
-        global_map_size_m=30.0,
+        global_map_size_m=map_size,
+        global_local_map_size_m=local_size,
         global_resolution_m=0.1,
-        global_update_distance_m=0.12,
-        global_update_yaw_deg=2.0,
+        global_lidar_min_range_m=0.25,
+        global_lidar_max_range_m=8.0,
+        global_lidar_max_height_m=1.6,
+        global_update_interval_s=0.0,
+        global_pose_max_skew_s=0.5,
+        global_focus_range_m=12.0,
+        global_corridor_half_width_m=0.95,
+        global_corridor_obstacle_margin_m=0.30,
+        global_corridor_directional_length_m=1.20,
+        map_robot_clearance_m=0.42,
+    )
+    node.global_mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=local_size,
+        global_resolution=0.1,
+        global_size_m=map_size,
+        occupied_threshold=occupied_threshold,
+        free_threshold=-0.15,
+        confirmed_free_threshold=-1.0,
+        max_scan_range=8.0,
+        min_scan_range=0.25,
+        obstacle_height=0.18,
+        ground_tolerance=0.14,
+        max_height=1.6,
+        ray_angle_bins=360,
+    )
+    node.incremental_global = IncrementalGlobalBEV(
+        resolution=0.1,
+        hit_probability=0.78,
+        miss_probability=0.38,
+    )
+    node.tf_buffer = None
+    node.latest_odom = None
+    node.odom_history = deque(maxlen=10)
+    node.global_last_update_monotonic = None
+    node.global_last_cloud_stamp = None
+    node.global_last_update_result = {}
+    node.global_incremental_status = {}
+    return node
+
+
+def _ground_scan(obstacle=None):
+    grid_y, grid_x = np.mgrid[-4:5, -5:6]
+    ground = np.column_stack(
+        (
+            grid_x.ravel() * 0.45,
+            grid_y.ravel() * 0.45,
+            np.zeros(grid_x.size),
+        )
+    )
+    if obstacle is None:
+        return ground
+    return np.vstack(
+        (
+            ground,
+            np.tile(np.asarray([obstacle[0], obstacle[1], 0.65]), (12, 1)),
+        )
     )
 
-    node._update_global_map(cloud, (0.0, 0.0, 0.0))
 
-    assert node.global_ground[0, 10] == 1.0
-    assert np.isclose(node.global_obstacle[0, 10], -0.4)
-    assert node.global_obstacle[0, 20] == 1.0
-    assert np.isclose(node.global_ground[0, 20], -0.4)
+def test_geometry_cleanup_removes_spurs_and_preserves_main_structures():
+    road = np.zeros((100, 100), dtype=np.uint8)
+    obstacle = np.zeros_like(road)
+    road[18:82, 15:85] = 255
+    obstacle[35:47, 62:72] = 255
+    obstacle[10, 10] = 255
+    obstacle[80:83, 20] = 255
+    obstacle[20, 20:25] = 255
 
-
-def test_global_map_uses_remote_update_distance_gate():
-    node = BevMapNode.__new__(BevMapNode)
-    node.global_ground = np.zeros((60, 60), dtype=np.float32)
-    node.global_obstacle = np.zeros_like(node.global_ground)
-    node.global_origin = (0.0, 0.0)
-    node.global_last_update_pose = None
-    node.args = SimpleNamespace(
-        global_map_size_m=60.0,
-        global_resolution_m=0.1,
-        global_update_distance_m=0.12,
-        global_update_yaw_deg=2.0,
+    cleaned_road, cleaned_obstacle, cleaned_unknown = (
+        clean_geometric_bev_masks(road, obstacle, 0.1)
     )
+
+    assert cleaned_road[50, 30] == 255
+    assert cleaned_obstacle[38:44, 65:69].all()
+    assert cleaned_obstacle[10, 10] == 0
+    assert cleaned_obstacle[80:83, 20].sum() == 0
+    assert cleaned_obstacle[20, 20:25].sum() == 0
+    assert cleaned_unknown[10, 10] == 255
+
+
+def test_global_bev_requires_confirmation_and_free_rays_clear_stale_back_obstacle():
+    node = _global_node()
+    behind = (-2.0, 0.0)
+    scan = _ground_scan(behind)
+
+    assert node._update_global_map(
+        _pointcloud(scan, frame_id="base", stamp_ns=1),
+        (0.0, 0.0, 0.0),
+    )
+    scores, inside = node.global_mapper.sample_global(
+        np.asarray([behind[0] + 0.05]),
+        np.asarray([behind[1] + 0.05]),
+    )
+    assert inside[0]
+    assert scores[0] < node.global_mapper.occupied_threshold
+
+    assert node._update_global_map(
+        _pointcloud(scan, frame_id="base", stamp_ns=2),
+        (0.0, 0.0, 0.0),
+    )
+    confirmed, inside = node.global_mapper.sample_global(
+        np.asarray([behind[0] + 0.05]),
+        np.asarray([behind[1] + 0.05]),
+    )
+    assert inside[0]
+    assert confirmed[0] >= node.global_mapper.occupied_threshold
+
+    for stamp_ns in range(3, 8):
+        assert node._update_global_map(
+            _pointcloud(
+                _ground_scan(None),
+                frame_id="base",
+                stamp_ns=stamp_ns,
+            ),
+            (0.0, 0.0, 0.0),
+        )
+    cleared, inside = node.global_mapper.sample_global(
+        np.asarray([behind[0] + 0.05]),
+        np.asarray([behind[1] + 0.05]),
+    )
+    assert inside[0]
+    assert cleared[0] <= node.global_mapper.free_threshold
+
+
+def test_global_layers_render_finished_history_with_clean_metric_masks():
+    node = _global_node(
+        map_size=30.0,
+        local_size=6.0,
+    )
+    node.global_mapper._ensure_maps(
+        (0.0, 0.0, 0.0, 0.0)
+    )
+    old = node.global_mapper.local_grid
+    old_ix = int(
+        ((0.05 - old.origin_x) / old.resolution)
+    )
+    old_iy = int(
+        ((0.05 - old.origin_y) / old.resolution)
+    )
+    old.values[
+        old_iy:old_iy + 4,
+        old_ix:old_ix + 4,
+    ] = 2.0
+    node.global_mapper._maybe_recenter_local(4.0, 0.0)
+    assert node.global_mapper.finished_submaps
+
     cloud = _pointcloud(
-        np.vstack(
-            (
-                np.tile(np.asarray([[1.0, 0.0, 0.0]]), (30, 1)),
-                np.tile(np.asarray([[2.0, 0.0, 0.8]]), (30, 1)),
-            )
-        ),
-        frame_id="world",
+        _ground_scan(None) + np.asarray([4.0, 0.0, 0.0]),
+        frame_id="base",
+        stamp_ns=10,
     )
-    node._update_global_map(cloud, (30.0, 30.0, 0.0))
-    assert node.global_ground[0, 10] == 1.0
-
-    node._update_global_map(cloud, (30.05, 30.0, 0.0))
-    assert node.global_ground[0, 10] == 1.0
-
-    node._update_global_map(cloud, (30.13, 30.0, 0.0))
-    assert node.global_ground[0, 10] == 2.0
-
-
-def test_global_layers_use_accumulated_scores_and_geometric_view_bounds():
-    node = BevMapNode.__new__(BevMapNode)
-    node.global_ground = np.zeros((1200, 1200), dtype=np.float32)
-    node.global_obstacle = np.zeros_like(node.global_ground)
-    node.global_origin = (-60.0, -60.0)
-    node.global_last_update_pose = (0.0, 0.0, 0.0)
-    node.args = SimpleNamespace(
-        global_map_size_m=120.0,
-        global_resolution_m=0.1,
-        global_update_distance_m=0.12,
-        global_update_yaw_deg=2.0,
-        global_ground_threshold=1.0,
-        global_obstacle_threshold=1.0,
-    )
-    node.global_ground[600:700, 600:700] = 1.0
-    node.global_obstacle[650:660, 650:660] = 1.0
-    cloud = _pointcloud(
-        np.tile([0.0, 0.0, 0.0], (30, 1)),
-        frame_id="world",
-    )
-
     layers = node._global_layers(
         cloud,
-        (0.0, 0.0, 0.0),
+        (4.0, 0.0, 0.0),
         size=300,
     )
 
     assert layers is not None
     road, obstacle, unknown, center_x, center_y, view_range = layers
+    assert road.shape == (300, 300)
     assert np.any(road > 0)
-    assert np.any(obstacle > 0)
     assert np.any(unknown > 0)
-    assert 4.0 < center_x < 6.0
-    assert 4.0 < center_y < 6.0
-    assert view_range == 15.0
+    assert abs(4.0 - center_x) <= view_range / 2.0
+    assert abs(0.0 - center_y) <= view_range / 2.0
+    assert view_range >= 12.0
+    assert node.incremental_global.commit_count == 1
+    retained, inside = node.global_mapper.sample_global(
+        np.asarray([0.25]),
+        np.asarray([0.25]),
+    )
+    assert inside[0]
+    assert retained[0] == 2.0
+    safety = build_global_safety_image(
+        road,
+        obstacle,
+        unknown,
+    )
+    assert np.any(np.all(safety == (120, 170, 105), axis=2))
+
+
+def test_global_layers_keep_world_y_up_matching_robot_marker():
+    node = _global_node(
+        map_size=30.0,
+        local_size=10.0,
+    )
+    node.global_mapper._ensure_maps(
+        (0.0, 0.0, 0.0, 0.0)
+    )
+    grid = node.global_mapper.local_grid
+    obstacle_ix = int(
+        ((0.05 - grid.origin_x) / grid.resolution)
+    )
+    obstacle_iy = int(
+        ((2.05 - grid.origin_y) / grid.resolution)
+    )
+    grid.values[
+        obstacle_iy:obstacle_iy + 4,
+        obstacle_ix:obstacle_ix + 4,
+    ] = 2.0
+    center_ix = int(
+        ((0.05 - grid.origin_x) / grid.resolution)
+    )
+    center_iy = int(
+        ((0.05 - grid.origin_y) / grid.resolution)
+    )
+    grid.values[
+        center_iy:center_iy + 24,
+        center_ix - 4:center_ix + 5,
+    ] = -2.0
+    grid.values[
+        obstacle_iy:obstacle_iy + 4,
+        obstacle_ix:obstacle_ix + 4,
+    ] = 2.0
+    node.global_mapper._active_bounds = (
+        node.global_mapper._grid_active_bounds(grid)
+    )
+    stamp_ns = 99
+    node.global_last_cloud_stamp = ("stamp", stamp_ns)
+    cloud = _pointcloud(
+        _ground_scan(None),
+        frame_id="base",
+        stamp_ns=stamp_ns,
+    )
+
+    layers = node._global_layers(
+        cloud,
+        (0.0, 0.0, np.pi / 2.0),
+        size=400,
+    )
+
+    assert layers is not None
+    _, obstacle, _, center_x, center_y, view_range = layers
+    obstacle_v, obstacle_u = np.nonzero(obstacle > 0)
+    assert obstacle_v.size > 0
+    pixels_per_m = 400.0 / view_range
+    robot_v = 200.0 + (
+        center_y - 0.0
+    ) * pixels_per_m
+    # The obstacle is north (+Y) of the robot, so it must be above the robot
+    # (smaller image row), matching the arrow's image coordinate convention.
+    assert float(np.median(obstacle_v)) < robot_v
+
+
+def test_corridor_filter_removes_side_branches_and_unrelated_obstacles():
+    road = np.zeros((120, 120), dtype=np.uint8)
+    obstacle = np.zeros_like(road)
+    road[56:65, 10:111] = 255
+    road[20:101, 56:65] = 255
+    obstacle[52:56, 10:111] = 255
+    obstacle[20:31, 20:31] = 255
+
+    filtered_road, filtered_obstacle = (
+        focus_geometric_bev_on_corridor(
+            road,
+            obstacle,
+            0.1,
+            robot_pixel=(60, 60),
+            robot_yaw=0.0,
+            corridor_mask=np.ones_like(road, dtype=bool),
+            obstacle_margin_m=0.40,
+            directional_length_m=1.20,
+        )
+    )
+
+    # The horizontal main corridor remains; the perpendicular side branch
+    # and the unrelated obstacle cluster do not spread away from the corridor.
+    assert filtered_road[60, 80] == 255
+    assert filtered_road[20, 60] == 0
+    assert filtered_obstacle[54, 60] == 255
+    assert filtered_obstacle[25, 25] == 0
+
+
+def test_corridor_orientation_comes_from_dominant_road_axis():
+    road = np.zeros((160, 160), dtype=np.uint8)
+    road[72:88, 10:151] = 255
+    road[35:126, 76:84] = 255
+
+    yaw = estimate_corridor_yaw(
+        road,
+        0.1,
+        robot_pixel=(80, 80),
+        fallback_yaw=np.pi / 2.0,
+    )
+
+    # The long horizontal corridor wins even if the robot heading currently
+    # points across it.
+    assert abs(math.sin(yaw)) < 0.12
+
+
+def test_global_cloud_conversion_uses_body_to_base_for_dual_lidar():
+    node = _global_node()
+    quaternion = SimpleNamespace(
+        x=0.0,
+        y=0.0,
+        z=np.sqrt(0.5),
+        w=np.sqrt(0.5),
+    )
+    translation = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+    class FakeBuffer:
+        @staticmethod
+        def lookup_transform(*_args, **_kwargs):
+            return SimpleNamespace(
+                transform=SimpleNamespace(
+                    rotation=quaternion,
+                    translation=translation,
+                )
+            )
+
+    node.tf_buffer = FakeBuffer()
+    cloud = _pointcloud([[1.0, 0.0, 0.3]])
+    converted = node._cloud_points_in_robot_frame(
+        cloud,
+        np.asarray([[1.0, 0.0, 0.3]]),
+        (0.0, 0.0, 0.0, 0.0),
+    )
+    assert np.allclose(converted[0], [0.0, 1.0, 0.3])
+
+
+def test_global_pose_is_interpolated_at_dual_lidar_cloud_time():
+    node = _global_node()
+    second = 1_000_000_000
+    node.odom_history.extend(
+        [
+            (second, 0.0, 0.0, 0.0, 0.0),
+            (
+                2 * second,
+                2.0,
+                0.0,
+                0.2,
+                np.pi / 2.0,
+            ),
+        ]
+    )
+    cloud = _pointcloud(
+        _ground_scan(None),
+        frame_id="base",
+        stamp_ns=int(1.5 * second),
+    )
+
+    pose = node._pose_for_cloud(
+        cloud,
+        (9.0, 9.0, 9.0, 9.0),
+    )
+
+    assert np.allclose(pose, [1.0, 0.0, np.pi / 4.0, 0.1])
