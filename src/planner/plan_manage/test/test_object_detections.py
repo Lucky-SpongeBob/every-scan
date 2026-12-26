@@ -8,7 +8,6 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from vlm_pixel_shadow import (  # noqa: E402
-    draw_semantic_objects_on_bev,
     draw_object_detections,
     parse_object_detections,
     resize_display_image,
@@ -79,25 +78,6 @@ def test_world_target_projects_into_robot_centered_bev():
     assert round(bev_y, 4) == 0.3
     assert round(forward, 4) == 1.8
     assert round(left, 4) == 0.0
-
-
-def test_semantic_bev_marker_draws_instance_label_at_projected_position():
-    image = np.zeros((120, 120, 3), dtype=np.uint8)
-    result = draw_semantic_objects_on_bev(
-        image,
-        [
-            {
-                "label": "chair",
-                "confidence": 0.82,
-                "bev_x": 0.5,
-                "bev_y": 0.3,
-            }
-        ],
-    )
-
-    assert result is image
-    assert np.count_nonzero(image[30:48, 52:69]) > 0
-    assert np.count_nonzero(image[-60:, -110:]) > 0
 
 
 def test_display_image_resize_limits_camera_overlay_bandwidth():

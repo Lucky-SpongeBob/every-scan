@@ -34,7 +34,6 @@ from vlm_pixel_shadow import (  # noqa: E402
     VlmPixelShadow,
     annotate_panorama_for_vlm,
     prompt_with_panorama_road_paint_rule,
-    reproject_fused_candidates_to_robot_frame,
 )
 
 
@@ -263,49 +262,6 @@ def test_candidates_and_target_boxes_stay_above_road_color():
         < 4.0
     )
     assert not np.array_equal(annotated[70, 120], road_color)
-
-
-def test_confirmed_candidates_reproject_into_new_robot_pose():
-    candidates = [
-        {
-            "id": 4,
-            "forward_m": 2.0,
-            "left_m": 0.5,
-            "local_z_m": -0.4,
-            "panorama_frame_stamp_ns": 100,
-        }
-    ]
-    world_candidates = [
-        {
-            "id": 4,
-            "world_x": 2.0,
-            "world_y": 0.5,
-        }
-    ]
-
-    carried = reproject_fused_candidates_to_robot_frame(
-        candidates,
-        world_candidates,
-        (0.5, 0.0, np.pi / 2.0),
-        max_range_m=2.0,
-    )
-
-    assert len(carried) == 1
-    assert carried[0]["id"] == 4
-    assert carried[0]["forward_m"] == 0.5
-    assert carried[0]["left_m"] == -1.5
-    assert carried[0]["radius_m"] == 1.581
-    assert carried[0]["local_z_m"] == -0.4
-    assert carried[0]["panorama_candidate_carried"] is True
-    assert (
-        reproject_fused_candidates_to_robot_frame(
-            candidates,
-            world_candidates,
-            (0.5, 0.0, np.pi / 2.0),
-            max_range_m=1.0,
-        )
-        == []
-    )
 
 
 def test_road_paint_prompt_rule_is_added_only_to_marked_panorama():

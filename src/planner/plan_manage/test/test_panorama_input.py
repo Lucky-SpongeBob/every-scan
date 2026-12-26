@@ -69,8 +69,6 @@ from vlm_pixel_shadow import (  # noqa: E402
     fused_candidates_to_world,
     geometric_decision_indicates_exploration,
     global_bev_local_sampling_mask,
-    merge_hsgm_fallback_candidates,
-    merge_panorama_ground_fallback_candidates,
     odometry_motion_active,
     parse_agent_candidate_choice,
     parse_agent_geometric_point,
@@ -2816,8 +2814,6 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
                 "",
             )
         )
-        node.hsgm_semantic_prompt_block = lambda objects: ""
-        node.semantic_prompt_block = lambda objects: ""
         node.ground_plane = lambda: (
             np.asarray([0.0, 0.0, 1.0]),
             0.0,
@@ -4310,159 +4306,6 @@ def test_consistent_global_bev_fails_closed_before_safety_group_exists():
     assert meta is None
 
 
-def test_hsgm_fallback_fills_missing_sector_and_rejects_local_obstacle():
-    result = {
-        "ready": True,
-        "size": 100,
-        "range_m": 20.0,
-        "obstacle_mask": np.zeros((100, 100), dtype=bool),
-        "safety_obstacle_mask": np.zeros((100, 100), dtype=bool),
-    }
-    # world (2, -2), robot at origin yaw 0 -> pixel (60, 40).
-    result["safety_obstacle_mask"][40, 60] = True
-    primary = [
-        {
-            "id": 7,
-            "forward_m": 2.0,
-            "left_m": 0.0,
-            "radius_m": 2.0,
-            "bearing_deg": 0.0,
-            "sampling_sector": 6,
-        }
-    ]
-    hsgm_candidates = [
-        {
-            "id": 1,
-            "world_x": 2.0,
-            "world_y": 0.2,
-            "clearance_m": 0.8,
-        },
-        {
-            "id": 2,
-            "world_x": 0.0,
-            "world_y": -2.0,
-            "clearance_m": 0.6,
-        },
-        {
-            "id": 3,
-            "world_x": 2.0,
-            "world_y": -2.0,
-            "clearance_m": 0.7,
-        },
-    ]
-
-    merged, summary = merge_hsgm_fallback_candidates(
-        primary,
-        hsgm_candidates,
-        robot_pose=(0.0, 0.0, 0.0),
-        result=result,
-        min_range_m=1.2,
-        preferred_max_range_m=3.0,
-        fallback_max_range_m=4.5,
-        min_spacing_m=0.8,
-        max_candidates=12,
-    )
-
-    assert [item["id"] for item in merged] == [4, 7]
-    assert merged[0]["candidate_source"] == "hsgm_global_bev_fallback"
-    assert merged[0]["global_fallback"] is True
-    assert merged[0]["forward_m"] == 0.0
-    assert merged[0]["left_m"] == -2.0
-    assert summary["preferred_added"] == 1
-    assert summary["rejected_local_obstacle"] == 1
-    assert summary["emergency_added"] == 0
-
-
-def test_hsgm_fallback_uses_far_emergency_only_when_no_near_candidate():
-    result = {
-        "ready": True,
-        "size": 100,
-        "range_m": 20.0,
-        "obstacle_mask": np.zeros((100, 100), dtype=bool),
-        "safety_obstacle_mask": np.zeros((100, 100), dtype=bool),
-    }
-    hsgm_candidates = [
-        {
-            "id": 1,
-            "world_x": 3.8,
-            "world_y": 0.0,
-            "clearance_m": 1.0,
-        }
-    ]
-
-    merged, summary = merge_hsgm_fallback_candidates(
-        [],
-        hsgm_candidates,
-        robot_pose=(0.0, 0.0, 0.0),
-        result=result,
-        min_range_m=1.2,
-        preferred_max_range_m=3.0,
-        fallback_max_range_m=4.5,
-        min_spacing_m=0.8,
-        max_candidates=12,
-    )
-
-    assert len(merged) == 1
-    assert merged[0]["radius_m"] == 3.8
-    assert merged[0]["distance_fallback"] is True
-    assert summary["emergency_added"] == 1
-    assert summary["preferred_added"] == 0
-
-
-def test_panorama_ground_fallback_supplies_candidates_only_when_empty():
-    result = {
-        "ready": True,
-        "size": 100,
-        "range_m": 20.0,
-        "obstacle_mask": np.zeros((100, 100), dtype=bool),
-        "safety_obstacle_mask": np.zeros((100, 100), dtype=bool),
-    }
-    panorama_candidates = [
-        {
-            "forward_m": 2.0,
-            "left_m": 0.0,
-            "radius_m": 2.0,
-            "bearing_deg": 0.0,
-            "visual_ground_support": 0.85,
-        },
-        {
-            "forward_m": 0.0,
-            "left_m": 2.0,
-            "radius_m": 2.0,
-            "bearing_deg": 90.0,
-            "visual_ground_support": 0.8,
-        },
-    ]
-
-    fallback, summary = (
-        merge_panorama_ground_fallback_candidates(
-            [],
-            panorama_candidates,
-            result,
-            min_spacing_m=0.8,
-            max_candidates=12,
-        )
-    )
-    primary = [{"forward_m": 2.0, "left_m": 0.0, "bearing_deg": 0.0}]
-    untouched, untouched_summary = (
-        merge_panorama_ground_fallback_candidates(
-            primary,
-            panorama_candidates,
-            result,
-            min_spacing_m=0.8,
-            max_candidates=12,
-        )
-    )
-
-    assert len(fallback) == 2
-    assert all(
-        item["candidate_source"] == "panorama_ground_fallback"
-        and item["panorama_ground_fallback"] is True
-        for item in fallback
-    )
-    assert summary["added"] == 2
-    assert untouched == primary
-    assert untouched_summary["reason"] == "primary_candidates_available"
 
 
 def test_fused_candidate_defaults_are_short_and_clear():
@@ -4510,21 +4353,6 @@ def test_fused_fusion_pipeline_applies_global_bev_obstacle_gate():
     node.motion_ready = False
     node.is_moving = False
     node.fused_candidate_stabilizer = None
-    node.snapshot_hsgm_fallback_candidates = lambda: (
-        [
-            {
-                "id": 3,
-                "world_x": 0.0,
-                "world_y": -2.0,
-                "clearance_m": 0.7,
-            }
-        ],
-        {
-            "available": True,
-            "age_s": 0.1,
-            "reason": "ok",
-        },
-    )
     global_image, global_meta = _global_bev_with_obstacle()
     node.snapshot_global_bev_geometry = lambda: (
         global_image,
@@ -4639,14 +4467,6 @@ def test_unavailable_local_fusion_emits_no_legacy_candidates():
     node.is_moving = False
     node.fused_candidate_stabilizer = None
     node.snapshot_global_bev_geometry = lambda: (None, None)
-    node.snapshot_hsgm_fallback_candidates = lambda: (
-        [],
-        {
-            "available": False,
-            "age_s": None,
-            "reason": "hsgm_candidates_unavailable",
-        },
-    )
     result = {
         "ready": False,
         "size": 100,

@@ -48,7 +48,6 @@ from hsgm_bev import (
     build_hsgm_candidates,
     extract_global_bev_masks,
     global_bev_reachable_mask,
-    refine_geometric_point_to_road_center,
     render_hsgm_base,
     render_hsgm_bev,
     validate_hsgm_free_point,
@@ -868,92 +867,6 @@ def world_target_to_bev(target, robot_origin, robot_yaw, range_m):
     return bev_x, bev_y, forward, left
 
 
-def draw_semantic_objects_on_bev(image, semantic_objects):
-    if not semantic_objects:
-        return image
-    height, width = image.shape[:2]
-    label_rows = []
-    for index, item in enumerate(semantic_objects):
-        bev_x = min(1.0, max(0.0, float(item["bev_x"])))
-        bev_y = min(1.0, max(0.0, float(item["bev_y"])))
-        u = int(round(bev_x * (width - 1)))
-        v = int(round(bev_y * (height - 1)))
-        label = str(item["label"])
-        color_index = sum(
-            (position + 1) * ord(character)
-            for position, character in enumerate(label)
-        ) % 6
-        color = (
-            (0, 210, 0),
-            (0, 165, 255),
-            (255, 100, 80),
-            (80, 100, 255),
-            (255, 210, 0),
-            (220, 80, 220),
-        )[color_index]
-        radius = max(7, int(round(width * 0.012)))
-        cv2.circle(image, (u, v), radius + 5, (20, 20, 20), 4, cv2.LINE_AA)
-        cv2.circle(image, (u, v), radius + 5, color, 2, cv2.LINE_AA)
-        cv2.circle(image, (u, v), radius, color, -1, cv2.LINE_AA)
-        cv2.putText(
-            image,
-            str(index + 1),
-            (u - 5, v + 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (0, 0, 0),
-            1,
-            cv2.LINE_AA,
-        )
-        text = "%d %s %.2f" % (
-            index + 1,
-            label,
-            float(item["confidence"]),
-        )
-        label_rows.append((text, color, u, v))
-
-    row_height = 24
-    max_text_width = max(
-        cv2.getTextSize(
-            text, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1
-        )[0][0]
-        for text, _, _, _ in label_rows
-    )
-    panel_width = min(width - 12, max_text_width + 20)
-    panel_height = row_height * len(label_rows) + 38
-    panel_left = max(6, width - panel_width - 6)
-    panel_top = max(6, height - panel_height - 6)
-    overlay = image.copy()
-    cv2.rectangle(
-        overlay,
-        (panel_left, panel_top),
-        (width - 6, height - 6),
-        (18, 18, 18),
-        cv2.FILLED,
-    )
-    cv2.addWeighted(overlay, 0.84, image, 0.16, 0.0, image)
-    cv2.putText(
-        image,
-        "SEMANTIC INSTANCES",
-        (panel_left + 8, panel_top + 17),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.46,
-        (255, 255, 255),
-        1,
-        cv2.LINE_AA,
-    )
-    for row, (text, color, _, _) in enumerate(label_rows):
-        cv2.putText(
-            image,
-            text,
-            (panel_left + 8, panel_top + 37 + row * row_height),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
-    return image
 
 
 class ObjectDetectionPoller:
@@ -2795,78 +2708,6 @@ def fused_candidates_to_world(candidates, robot_pose):
     return world_candidates
 
 
-def reproject_fused_candidates_to_robot_frame(
-    panorama_candidates,
-    world_candidates,
-    robot_pose,
-    *,
-    max_range_m=None,
-):
-    """Carry confirmed fused candidates across a newer panorama frame.
-
-    Candidate pixels belong to one panorama frame, but their ground positions
-    are fixed in the world.  Reprojecting from the stored world coordinates
-    keeps the numbered overlay continuous while the slower BEV candidate
-    refresh is running, without stranding pixels from the old camera pose.
-    """
-    if robot_pose is None:
-        return []
-    try:
-        robot_x, robot_y, robot_yaw = (
-            float(value) for value in robot_pose[:3]
-        )
-    except (TypeError, ValueError):
-        return []
-    if not all(
-        math.isfinite(value)
-        for value in (robot_x, robot_y, robot_yaw)
-    ):
-        return []
-    world_by_id = {}
-    for item in world_candidates or []:
-        try:
-            candidate_id = int(item["id"])
-            world_x = float(item["world_x"])
-            world_y = float(item["world_y"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if math.isfinite(world_x) and math.isfinite(world_y):
-            world_by_id[candidate_id] = (world_x, world_y)
-
-    cos_yaw = math.cos(robot_yaw)
-    sin_yaw = math.sin(robot_yaw)
-    result = []
-    for item in panorama_candidates or []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            candidate_id = int(item["id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        world = world_by_id.get(candidate_id)
-        if world is None:
-            continue
-        dx = world[0] - robot_x
-        dy = world[1] - robot_y
-        forward_m = dx * cos_yaw + dy * sin_yaw
-        left_m = -dx * sin_yaw + dy * cos_yaw
-        radius_m = math.hypot(forward_m, left_m)
-        if (
-            max_range_m is not None
-            and radius_m > float(max_range_m)
-        ):
-            continue
-        carried = dict(item)
-        carried["forward_m"] = round(forward_m, 3)
-        carried["left_m"] = round(left_m, 3)
-        carried["radius_m"] = round(radius_m, 3)
-        carried["bearing_deg"] = round(
-            math.degrees(math.atan2(left_m, forward_m)),
-            2,
-        )
-        carried["panorama_candidate_carried"] = True
-        result.append(carried)
-    return result
 
 
 def choose_safe_observation_candidate(
@@ -3578,349 +3419,6 @@ def filter_candidates_by_global_navigation_reachability(
     return kept, summary
 
 
-def _candidate_sector_from_bearing(bearing_deg, sector_count=12):
-    sector_count = max(1, int(sector_count))
-    bearing = math.radians(float(bearing_deg))
-    return int(
-        math.floor(
-            (bearing + math.pi)
-            / (2.0 * math.pi)
-            * float(sector_count)
-        )
-    ) % int(sector_count)
-
-
-def _fused_candidate_pixel(forward_m, left_m, result):
-    if not isinstance(result, dict):
-        return None
-    try:
-        size = int(result["size"])
-        range_m = float(result["range_m"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if size <= 0 or range_m <= 1e-6:
-        return None
-    pixels_per_m = float(size) / range_m
-    center = size // 2
-    u = int(round(center - float(left_m) * pixels_per_m))
-    v = int(round(center - float(forward_m) * pixels_per_m))
-    if not (0 <= u < size and 0 <= v < size):
-        return None
-    return u, v
-
-
-def _fused_candidate_hits_local_obstacle(
-    pixel,
-    result,
-    margin_px=2,
-):
-    if pixel is None or not isinstance(result, dict):
-        return False
-    u, v = int(pixel[0]), int(pixel[1])
-    for key in ("obstacle_mask", "safety_obstacle_mask"):
-        mask = result.get(key)
-        if (
-            mask is None
-            or getattr(mask, "shape", None) is None
-            or mask.shape[:2] != (
-                int(result.get("size", 0)),
-                int(result.get("size", 0)),
-            )
-        ):
-            continue
-        height, width = mask.shape[:2]
-        y0 = max(0, v - margin_px)
-        y1 = min(height, v + margin_px + 1)
-        x0 = max(0, u - margin_px)
-        x1 = min(width, u + margin_px + 1)
-        if bool(mask[y0:y1, x0:x1].any()):
-            return True
-    return False
-
-
-def merge_hsgm_fallback_candidates(
-    primary_candidates,
-    hsgm_candidates,
-    robot_pose,
-    result,
-    *,
-    min_range_m,
-    preferred_max_range_m,
-    fallback_max_range_m,
-    min_spacing_m,
-    max_candidates,
-    sector_count=12,
-):
-    """Fill missing fused-BEV sectors with globally validated HSGM points."""
-    merged = [
-        dict(item) for item in (primary_candidates or [])
-    ]
-    summary = {
-        "available": False,
-        "input_count": len(hsgm_candidates or []),
-        "preferred_added": 0,
-        "emergency_added": 0,
-        "rejected_local_obstacle": 0,
-        "rejected_outside_local_free": 0,
-        "rejected_spacing": 0,
-        "reason": "",
-    }
-    if not hsgm_candidates:
-        summary["reason"] = "hsgm_candidates_unavailable"
-        return merged, summary
-    try:
-        robot_x, robot_y, robot_yaw = (
-            float(value) for value in robot_pose[:3]
-        )
-    except (TypeError, ValueError):
-        summary["reason"] = "robot_pose_unavailable"
-        return merged, summary
-    if not all(
-        math.isfinite(value)
-        for value in (robot_x, robot_y, robot_yaw)
-    ):
-        summary["reason"] = "robot_pose_unavailable"
-        return merged, summary
-
-    summary["available"] = True
-    cos_yaw = math.cos(robot_yaw)
-    sin_yaw = math.sin(robot_yaw)
-    used_sectors = set()
-    for item in merged:
-        try:
-            used_sectors.add(int(item["sampling_sector"]))
-        except (KeyError, TypeError, ValueError):
-            try:
-                used_sectors.add(
-                    _candidate_sector_from_bearing(
-                        item["bearing_deg"],
-                        sector_count=sector_count,
-                    )
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-
-    proposals = []
-    for item in hsgm_candidates:
-        if not isinstance(item, dict):
-            continue
-        try:
-            world_x = float(item["world_x"])
-            world_y = float(item["world_y"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not (
-            math.isfinite(world_x)
-            and math.isfinite(world_y)
-        ):
-            continue
-        dx = world_x - robot_x
-        dy = world_y - robot_y
-        forward = dx * cos_yaw + dy * sin_yaw
-        left = -dx * sin_yaw + dy * cos_yaw
-        radius = math.hypot(forward, left)
-        if not (
-            min_range_m <= radius <= fallback_max_range_m
-        ):
-            continue
-        bearing_deg = math.degrees(math.atan2(left, forward))
-        sector = _candidate_sector_from_bearing(
-            bearing_deg,
-            sector_count=sector_count,
-        )
-        if sector in used_sectors:
-            continue
-        pixel = _fused_candidate_pixel(forward, left, result)
-        if pixel is None:
-            continue
-        free_mask = result.get("free_mask")
-        if (
-            free_mask is not None
-            and free_mask.shape[:2]
-            == (
-                int(result.get("size", free_mask.shape[0])),
-                int(result.get("size", free_mask.shape[1])),
-            )
-            and not bool(free_mask[int(pixel[1]), int(pixel[0])])
-        ):
-            summary["rejected_outside_local_free"] += 1
-            continue
-        if _fused_candidate_hits_local_obstacle(pixel, result):
-            summary["rejected_local_obstacle"] += 1
-            continue
-        proposals.append(
-            {
-                "id": sector + 1,
-                "forward_m": round(forward, 3),
-                "left_m": round(left, 3),
-                "radius_m": round(radius, 3),
-                "bearing_deg": round(bearing_deg, 2),
-                "sampling_sector": sector,
-                "fused_bev_pixel": [int(pixel[0]), int(pixel[1])],
-                "fused_bev_x": round(
-                    float(pixel[0]) / max(1.0, float(result["size"] - 1)),
-                    6,
-                ),
-                "fused_bev_y": round(
-                    float(pixel[1]) / max(1.0, float(result["size"] - 1)),
-                    6,
-                ),
-                "clearance_m": round(
-                    float(item.get("clearance_m", 0.0)),
-                    3,
-                ),
-                "candidate_source": "hsgm_global_bev_fallback",
-                "hsgm_candidate_id": item.get("id"),
-                "global_fallback": True,
-                "distance_fallback": (
-                    radius > preferred_max_range_m
-                ),
-            }
-        )
-
-    def spacing_conflict(candidate):
-        return any(
-            math.hypot(
-                float(candidate["forward_m"])
-                - float(existing["forward_m"]),
-                float(candidate["left_m"])
-                - float(existing["left_m"]),
-            )
-            < min_spacing_m
-            for existing in merged
-        )
-
-    proposals.sort(
-        key=lambda item: (
-            bool(item["distance_fallback"]),
-            float(item["radius_m"]),
-            -float(item["clearance_m"]),
-        )
-    )
-    for allow_emergency in (False, True):
-        for candidate in proposals:
-            if len(merged) >= int(max_candidates):
-                break
-            is_emergency = bool(candidate["distance_fallback"])
-            if is_emergency != allow_emergency:
-                continue
-            sector = int(candidate["sampling_sector"])
-            if sector in used_sectors:
-                continue
-            if is_emergency and merged:
-                continue
-            if spacing_conflict(candidate):
-                summary["rejected_spacing"] += 1
-                continue
-            merged.append(dict(candidate))
-            used_sectors.add(sector)
-            if is_emergency:
-                summary["emergency_added"] += 1
-            else:
-                summary["preferred_added"] += 1
-        if merged:
-            break
-    summary["reason"] = "ok" if merged else "no_safe_hsgm_fallback"
-    return sorted(
-        merged,
-        key=lambda item: float(item.get("bearing_deg", 0.0)),
-    ), summary
-
-
-def merge_panorama_ground_fallback_candidates(
-    primary_candidates,
-    panorama_candidates,
-    result,
-    *,
-    min_spacing_m,
-    max_candidates,
-    sector_count=12,
-):
-    """Use panorama ground regions only when geometric candidates are empty."""
-    merged = [
-        dict(item) for item in (primary_candidates or [])
-    ]
-    summary = {
-        "available": bool(panorama_candidates),
-        "input_count": len(panorama_candidates or []),
-        "added": 0,
-        "rejected_local_obstacle": 0,
-        "reason": "",
-    }
-    if merged:
-        summary["reason"] = "primary_candidates_available"
-        return merged, summary
-    if not panorama_candidates:
-        summary["reason"] = "panorama_ground_candidates_empty"
-        return merged, summary
-
-    used_sectors = set()
-    proposals = sorted(
-        (dict(item) for item in panorama_candidates),
-        key=lambda item: (
-            float(item.get("radius_m", 0.0)),
-            -float(item.get("visual_ground_support", 0.0)),
-        ),
-    )
-    for item in proposals:
-        if len(merged) >= int(max_candidates):
-            break
-        try:
-            forward = float(item["forward_m"])
-            left = float(item["left_m"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        bearing_deg = math.degrees(math.atan2(left, forward))
-        sector = _candidate_sector_from_bearing(
-            bearing_deg,
-            sector_count=sector_count,
-        )
-        if sector in used_sectors:
-            continue
-        pixel = _fused_candidate_pixel(forward, left, result)
-        if pixel is None:
-            continue
-        if _fused_candidate_hits_local_obstacle(pixel, result):
-            summary["rejected_local_obstacle"] += 1
-            continue
-        if any(
-            math.hypot(
-                forward - float(existing["forward_m"]),
-                left - float(existing["left_m"]),
-            )
-            < min_spacing_m
-            for existing in merged
-        ):
-            continue
-        item.update(
-            {
-                "id": sector + 1,
-                "sampling_sector": sector,
-                "fused_bev_pixel": [int(pixel[0]), int(pixel[1])],
-                "fused_bev_x": round(
-                    float(pixel[0]) / max(1.0, float(result["size"] - 1)),
-                    6,
-                ),
-                "fused_bev_y": round(
-                    float(pixel[1]) / max(1.0, float(result["size"] - 1)),
-                    6,
-                ),
-                "panorama_visual_support": round(
-                    float(item.get("visual_ground_support", 0.0)),
-                    3,
-                ),
-                "candidate_source": "panorama_ground_fallback",
-                "panorama_ground_fallback": True,
-            }
-        )
-        merged.append(item)
-        used_sectors.add(sector)
-        summary["added"] += 1
-    summary["reason"] = "ok" if merged else "no_safe_panorama_fallback"
-    return sorted(
-        merged,
-        key=lambda item: float(item.get("bearing_deg", 0.0)),
-    ), summary
 
 
 def filter_agent_candidates_with_spatial_memory(
@@ -4481,30 +3979,6 @@ def format_spatial_memory_prompt(
     return "\n".join(lines)
 
 
-def annotate_bev_for_vlm(image):
-    annotated = image.copy()
-    height, width = annotated.shape[:2]
-    overlay = annotated.copy()
-    for fraction in (0.25, 0.5, 0.75):
-        u = min(width - 1, int(round(fraction * (width - 1))))
-        v = min(height - 1, int(round(fraction * (height - 1))))
-        cv2.line(
-            overlay,
-            (u, 0),
-            (u, height - 1),
-            (80, 80, 80),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.line(
-            overlay,
-            (0, v),
-            (width - 1, v),
-            (80, 80, 80),
-            1,
-            cv2.LINE_AA,
-        )
-    return cv2.addWeighted(annotated, 0.82, overlay, 0.18, 0.0)
 
 
 class VlmPixelShadow(Node):
@@ -5128,97 +4602,6 @@ class VlmPixelShadow(Node):
             draw_object_detections(image, detections)
         return image
 
-    def semantic_prompt_block(self, semantic_objects):
-        if not semantic_objects:
-            return (
-                "\n当前没有超过置信度阈值的 BEV 语义实例；仍需以道路"
-                "结构、障碍和前方相机画面为准。\n"
-            )
-        lines = [
-            "- %s: confidence %.2f, BEV normalized (%.3f, %.3f), "
-            "forward %.2f m, left %.2f m"
-            % (
-                item["label"],
-                item["confidence"],
-                item["bev_x"],
-                item["bev_y"],
-                item["forward_m"],
-                item["left_m"],
-            )
-            for item in semantic_objects
-        ]
-        return (
-            "\n高置信度 BEV 语义实例（对应图中彩色编号圆点和文字）：\n%s\n"
-            "这些标签是检测实例的类别与估计位置，可用于理解门、桌椅、"
-            "垃圾桶、人员等对象；它们不是候选道路点。选路或判断任务"
-            "完成时应避开物体占据区域，并结合前方相机确认实例细节。\n"
-            % "\n".join(lines)
-        )
-
-    def hsgm_semantic_prompt_block(self, semantic_objects):
-        if not semantic_objects:
-            return (
-                "\n当前 Semantic-Geometric Global BEV 中没有"
-                "高置信度语义物体。"
-                "请依据浅灰色可通行区域、黑色障碍和未知区域规划。\n"
-            )
-        lines = []
-        for index, item in enumerate(semantic_objects, start=1):
-            object_id = int(item.get("global_id", index))
-            position = item.get("world_xyz") or []
-            world_text = (
-                "world=(%.2f, %.2f)"
-                % (float(position[0]), float(position[1]))
-                if len(position) >= 2
-                else "world=unknown"
-            )
-            forward = item.get("forward_m")
-            left = item.get("left_m")
-            relative_text = (
-                "robot-relative forward=%+.2f m (%s), "
-                "left=%+.2f m (%s)"
-                % (
-                    float(forward),
-                    "前方" if float(forward) >= 0.0 else "后方",
-                    float(left),
-                    (
-                        "机器人左侧"
-                        if float(left) > 0.15
-                        else (
-                            "机器人右侧"
-                            if float(left) < -0.15
-                            else "机器人正前/正后轴附近"
-                        )
-                    ),
-                )
-                if forward is not None and left is not None
-                else "robot-relative unavailable"
-            )
-            lines.append(
-                "- S%d %s: confidence %.2f, %s, %s"
-                % (
-                    object_id,
-                    item.get("label", "object"),
-                    float(item.get("confidence", 0.0)),
-                    world_text,
-                    relative_text,
-                )
-            )
-        return (
-            "\nSemantic-Geometric Global BEV 语义物体"
-            "（对应图中彩色菱形 S 编号）：\n%s\n"
-            "方向定义：left>0 是机械狗左侧，left<0 是机械狗右侧；"
-            "forward<0 表示在机械狗后方。全局 BEV 是固定世界方向，"
-            "图面屏幕的左右不等于机械狗的左右，必须依据蓝色机器人箭头"
-            "或上述机器人相对坐标判断。\n"
-            "这些 S# 是已经跨帧累积的历史类别和全局估计位置，可能因"
-            "定位漂移、误检测或历史保留而偏离当前位置。当前全景优先："
-            "如果 S# 与当前全景冲突，不得根据 S# 声称目标当前出现在"
-            "左侧、右侧或前方；只能把 S# 当搜索线索，并以当前全景中"
-            "真实可见外观确认目标是否存在及其方向。选择候选航点时"
-            "应避开已确认物体及其附近区域，但不要把语义标签误认为"
-            "候选航点。\n" % "\n".join(lines)
-        )
 
     def snapshot_vlm_bev(self):
         with self.lock:
@@ -5361,7 +4744,6 @@ class VlmPixelShadow(Node):
         bev_snapshot,
         reference_stamp,
         *,
-        hsgm_candidates=None,
         panorama_candidates=None,
         robot_pose=None,
     ):
@@ -5383,7 +4765,6 @@ class VlmPixelShadow(Node):
             for item in (bev_snapshot.get("semantic_objects") or [])
             if isinstance(item, dict)
         ]
-        semantic_candidates = []
         raw_image = bev_snapshot.get("global_image")
         raw_meta = bev_snapshot.get("global_meta")
         raw_header = bev_snapshot.get("global_header")
@@ -5428,8 +4809,6 @@ class VlmPixelShadow(Node):
                 render_meta["robot_z"] = float(
                     odom.pose.pose.position.z
                 )
-            semantic_image = None
-            semantic_meta = None
             if (
                 panorama_candidates is None
                 and bev_snapshot.get("geometric_candidates")
@@ -5502,8 +4881,6 @@ class VlmPixelShadow(Node):
                 ]
             observation_header = raw_header
         else:
-            semantic_image = None
-            semantic_meta = None
             observation_header = bev_snapshot.get("header")
             geometry_image = bev_snapshot.get("geometric_image")
             geometric_meta = bev_snapshot.get("geometric_meta")
@@ -8260,60 +7637,6 @@ class VlmPixelShadow(Node):
                 return image, meta
         return fallback_image, meta
 
-    def snapshot_hsgm_fallback_candidates(self):
-        """Return fresh HSGM candidates for missing fused-BEV directions."""
-        with self.lock:
-            candidates = [
-                dict(item)
-                for item in getattr(
-                    self,
-                    "latest_hsgm_candidates",
-                    [],
-                )
-            ]
-            meta = getattr(
-                self,
-                "latest_hsgm_meta",
-                None,
-            )
-            meta = None if meta is None else dict(meta)
-        summary = {
-            "available": False,
-            "age_s": None,
-            "reason": "hsgm_candidates_unavailable",
-        }
-        if not candidates or meta is None:
-            return [], summary
-        try:
-            source_stamp = float(meta["stamp"])
-            current_stamp = self.get_clock().now().to_msg()
-            current_s = (
-                float(current_stamp.sec)
-                + float(current_stamp.nanosec) * 1e-9
-            )
-            age_s = max(0.0, current_s - source_stamp)
-            max_age_s = float(
-                getattr(
-                    self.args,
-                    "fused_global_map_max_age",
-                    3.0,
-                )
-            )
-        except (AttributeError, KeyError, TypeError, ValueError):
-            summary["reason"] = "hsgm_timestamp_unavailable"
-            return [], summary
-        if age_s > max_age_s:
-            summary["age_s"] = round(age_s, 3)
-            summary["reason"] = "hsgm_candidates_stale"
-            return [], summary
-        summary.update(
-            {
-                "available": True,
-                "age_s": round(age_s, 3),
-                "reason": "ok",
-            }
-        )
-        return candidates, summary
 
     def _fused_local_bev_options(self):
         grid_size = int(
@@ -13344,7 +12667,6 @@ class VlmPixelShadow(Node):
             instruction = self.navigation_instruction
             subtask_start_pose = self.subtask_start_pose
             latest_odom = self.latest_odom
-        semantic_objects = bev_snapshot["semantic_objects"]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
 
@@ -13424,7 +12746,6 @@ class VlmPixelShadow(Node):
                 query_images,
                 bev_snapshot,
                 header.stamp,
-                hsgm_candidates=[],
                 panorama_candidates=[],
                 robot_pose=robot_pose,
             )
@@ -13757,7 +13078,6 @@ class VlmPixelShadow(Node):
             )
             header = self.latest_image_header
             odom = self.latest_odom
-        semantic_objects = bev_snapshot["semantic_objects"]
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
         robot_pose = None
@@ -13810,7 +13130,6 @@ class VlmPixelShadow(Node):
                 query_images,
                 bev_snapshot,
                 header.stamp,
-                hsgm_candidates=[],
                 panorama_candidates=[],
                 robot_pose=robot_pose,
             )
@@ -14756,13 +14075,9 @@ class VlmPixelShadow(Node):
         )
 
         bev_snapshot = self.snapshot_vlm_bev()
-        bev_image = bev_snapshot["image"]
-        bev_meta = bev_snapshot["meta"]
         # Semantic-geometric labels are intentionally not supplied to the
         # autonomous decision VLM.  Keep the internal semantic objects for
         # collision clearance only.
-        hsgm_candidates = []
-        using_hsgm = False
         with self.lock:
             navigation_instruction = self.navigation_instruction.strip()
             mission_start_pose = self.mission_start_pose
@@ -14862,11 +14177,11 @@ class VlmPixelShadow(Node):
                     )
                 ]
             (
-                hsgm_candidates,
+                _,
                 panorama_agent_candidates,
                 history_filter_summary,
             ) = filter_agent_candidates_with_spatial_memory(
-                hsgm_candidates,
+                [],
                 panorama_agent_candidates,
                 spatial_memory,
                 robot_pose if robot_pose is not None else None,
@@ -14898,7 +14213,6 @@ class VlmPixelShadow(Node):
                     query_images,
                     bev_snapshot,
                     header.stamp,
-                    hsgm_candidates=[],
                     panorama_candidates=panorama_agent_candidates,
                     robot_pose=robot_pose,
                 )
@@ -15030,10 +14344,6 @@ class VlmPixelShadow(Node):
                 )
         if selection_mode == "agent":
             bev_candidates = []
-            bev_image = agent_global_observations[
-                "geometric_image"
-            ]
-            bev_meta = agent_global_observations["geometric_meta"]
             self.get_logger().info(
                 "Autonomous panorama candidates ready: P=%d"
                 % (
@@ -17245,269 +16555,11 @@ class VlmPixelShadow(Node):
                 "elapsed_ms": round(elapsed_ms, 1),
             }
 
-        if agent_route_source != "hsgm":
-            raise RuntimeError(
-                "Autonomous navigation only supports geometric, "
-                "semantic-geometric and panorama routes"
-            )
-        if not using_hsgm:
-            raise RuntimeError(
-                "Semantic-Geometric Global BEV is unavailable"
-            )
-        if agent_route_source == "hsgm":
-            candidate_id = agent_candidate_id
-            if using_hsgm:
-                if candidate_id is None:
-                    raise RuntimeError(
-                        "HSGM selection requires candidate_id"
-                    )
-                try:
-                    candidate_id = int(candidate_id)
-                except (TypeError, ValueError):
-                    candidate_id = -1
-                selected_candidate = next(
-                    (
-                        item
-                        for item in bev_candidates
-                        if int(item["id"]) == candidate_id
-                    ),
-                    None,
-                )
-                if selected_candidate is None:
-                    raise RuntimeError(
-                        "VLM selected nonexistent HSGM candidate_id=%s"
-                        % candidate_id
-                    )
-                if (
-                    agent_validated_candidate is not None
-                    and agent_validated_candidate.get("id")
-                    is not None
-                    and int(agent_validated_candidate["id"])
-                    == int(candidate_id)
-                ):
-                    selected_candidate = dict(
-                        agent_validated_candidate
-                    )
-                vlm_candidate_id = candidate_id
-                observation_candidate, observation_debug = (
-                    self.select_target_observation_candidate(
-                        bev_candidates,
-                        detected_target,
-                        robot_pose,
-                    )
-                )
-                if (
-                    isinstance(detected_target, dict)
-                    and detected_target.get("world_xyz") is not None
-                    and observation_candidate is None
-                ):
-                    return self.observation_unavailable_result(
-                        detected_target,
-                        observation_debug,
-                        elapsed_ms,
-                        vlm_candidate_id,
-                    )
-                if observation_candidate is not None:
-                    selected_candidate = observation_candidate
-                    candidate_id = int(selected_candidate["id"])
-                observation_goal = self.observation_goal_payload(
-                    selected_candidate,
-                    observation_debug,
-                    detected_target or {},
-                    vlm_candidate_id,
-                )
-                target = np.array(
-                    [
-                        float(selected_candidate["world_x"]),
-                        float(selected_candidate["world_y"]),
-                        float(selected_candidate.get("world_z", 0.0)),
-                    ],
-                    dtype=np.float64,
-                )
-                try:
-                    normal, offset, _ = self.ground_plane()
-                    if abs(float(normal[2])) > 1e-4:
-                        target[2] = -(
-                            offset
-                            + normal[0] * target[0]
-                            + normal[1] * target[1]
-                        ) / normal[2]
-                except Exception:
-                    pass
-                if latest_odom is not None:
-                    position = latest_odom.pose.pose.position
-                    robot_origin = np.array(
-                        [
-                            float(position.x),
-                            float(position.y),
-                            float(position.z),
-                        ],
-                        dtype=np.float64,
-                    )
-                else:
-                    robot_origin = np.array(
-                        [
-                            float(bev_meta.get("robot_x", 0.0)),
-                            float(bev_meta.get("robot_y", 0.0)),
-                            float(bev_meta.get("robot_z", 0.0)),
-                        ],
-                        dtype=np.float64,
-                    )
-                target_distance = math.hypot(
-                    float(target[0] - robot_origin[0]),
-                    float(target[1] - robot_origin[1]),
-                )
-                if target_distance < max(self.args.min_target_range, 0.2):
-                    raise RuntimeError(
-                        "selected HSGM point is too close: %.3f m"
-                        % target_distance
-                    )
-                if target_distance > self.args.max_target_distance:
-                    raise RuntimeError(
-                        "selected HSGM point is too far: %.3f m > %.3f m"
-                        % (
-                            target_distance,
-                            self.args.max_target_distance,
-                        )
-                    )
-                global_plan_payload = None
-                if selected_candidate.get("global_plan_waypoints"):
-                    planned_candidate = dict(selected_candidate)
-                    plan_error = ""
-                else:
-                    planned_candidate, plan_error = (
-                        plan_agent_candidate_global_route(
-                            {
-                                "world_x": float(target[0]),
-                                "world_y": float(target[1]),
-                            },
-                            agent_global_observations.get(
-                                "geometric_masks"
-                            ),
-                            agent_global_observations.get(
-                                "geometric_meta"
-                            ),
-                            robot_radius_m=getattr(
-                                self.args,
-                                "global_plan_robot_radius_m",
-                                0.12,
-                            ),
-                            allow_fallback=True,
-                        )
-                    )
-                    if plan_error:
-                        raise RuntimeError(
-                            "Agent HSGM point validation failed: %s"
-                            % plan_error
-                        )
-                global_plan_payload = candidate_global_plan_payload(
-                    planned_candidate
-                )
-                map_left, map_top, map_size, _ = bev_meta["map_rect"]
-                scale = (
-                    float(bev_image.shape[1])
-                    / float(max(1, int(bev_meta.get("size", 1))))
-                )
-                hsgm_u = (
-                    float(map_left)
-                    + float(selected_candidate["bev_x"])
-                    * (float(map_size) - 1.0)
-                ) * scale
-                hsgm_v = (
-                    float(map_top)
-                    + float(selected_candidate["bev_y"])
-                    * (float(map_size) - 1.0)
-                ) * scale
-                with self.lock:
-                    self.hsgm_display_target = (
-                        float(target[0]),
-                        float(target[1]),
-                    )
-                    self.selected_panorama_target = None
-                if observation_goal is not None:
-                    self.get_logger().info(
-                        "Target %s at %s: planner destination corrected from "
-                        "VLM candidate #%s to safe observation candidate #%s "
-                        "(target distance %.2fm, standoff %.2fm)"
-                        % (
-                            observation_goal["target_label"],
-                            observation_goal["target_world_xyz"][:2],
-                            observation_goal[
-                                "vlm_selected_candidate_id"
-                            ],
-                            observation_goal["candidate_id"],
-                            observation_goal[
-                                "selected_target_distance_m"
-                            ],
-                            observation_goal["standoff_m"],
-                        )
-                    )
-                self.get_logger().info(
-                    "Navigation agent selected route_source=hsgm "
-                    "candidate_id=%d"
-                    % candidate_id
-                )
-                return {
-                    "ok": True,
-                    "walkable": True,
-                    "action": "none",
-                    "goal_publishing": False,
-                    "bev_pixel": [
-                        int(round(hsgm_u)),
-                        int(round(hsgm_v)),
-                    ],
-                    "bev_pixel_normalized": [
-                        round(float(selected_candidate["bev_x"]), 5),
-                        round(float(selected_candidate["bev_y"]), 5),
-                    ],
-                    "candidate_id": candidate_id,
-                    "agent_mode": True,
-                    "selection_fallback": dict(
-                        agent_selection_fallback or {}
-                    ),
-                    "rotation_limit_fallback": bool(
-                        decision.get("rotation_limit_fallback")
-                    ),
-                    "route_source": agent_route_source,
-                    "selected_map_source": "hsgm",
-                    "coordinate_space": "hsgm_global_world_aligned",
-                    "target_xyz": [
-                        round(float(value), 4) for value in target
-                    ],
-                    "robot_origin": [
-                        round(float(value), 4)
-                        for value in robot_origin
-                    ],
-                    "range_origin": self.args.distance_frame,
-                    "target_source": (
-                        "safe_observation_waypoint"
-                        if observation_goal is not None
-                        else "hsgm_waypoint"
-                    ),
-                    "global_plan": global_plan_payload,
-                    "detected_target": self.detected_target_payload(
-                        detected_target
-                    ),
-                    "observation_goal": observation_goal,
-                    "target_distance_m": round(target_distance, 3),
-                    "target_slant_range_m": round(target_distance, 3),
-                    "bev_forward_m": selected_candidate.get(
-                        "forward_m",
-                    ),
-                    "bev_left_m": selected_candidate.get("left_m"),
-                    "tf_latest": False,
-                    "confidence": max(
-                        0.0,
-                        min(
-                            1.0,
-                            float(decision.get("confidence", 0.0)),
-                        ),
-                    ),
-                    "reason": str(
-                        decision.get("reason", "")
-                    )[:80],
-                    "elapsed_ms": round(elapsed_ms, 1),
-                }
+        raise RuntimeError(
+            "Autonomous navigation received unsupported route_source=%s"
+            % agent_route_source
+        )
+
     def lookup_transform(self, source_frame, stamp):
         tf_latest = False
         try:
