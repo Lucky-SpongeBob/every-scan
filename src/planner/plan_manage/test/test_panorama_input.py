@@ -58,6 +58,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     build_bev_global_route_queue,
     choose_safe_observation_candidate,
     decision_requests_rotation,
+    extract_autonomous_search_object,
     filter_agent_candidates_with_spatial_memory,
     filter_candidates_by_global_navigation_reachability,
     filter_fused_candidates_with_global_bev,
@@ -75,10 +76,11 @@ from vlm_pixel_shadow import (  # noqa: E402
     parse_agent_geometric_point,
     parse_agent_panorama_road_point,
     parse_instruction_decomposition,
-    parse_object_search_response,
+    parse_panorama_target_response,
     parse_panorama_target_detection,
     plan_agent_candidate_global_route,
     select_exploration_route_decision,
+    semantic_target_matches_instruction,
     snap_panorama_point_to_mask,
     stabilize_candidate_robot_pose,
     validate_agent_selection_decision,
@@ -1066,18 +1068,18 @@ def test_autonomous_target_completion_uses_semantic_target_and_distance():
         {
             "label": "饮水机",
             "confidence": 0.95,
-            "estimated_distance_m": 2.5,
+            "estimated_distance_m": 3.5,
             "distance_source": "vlm_estimated",
         }
     )
     assert observed_indoor["complete"] is True
-    assert observed_indoor["distance_m"] == 2.5
+    assert observed_indoor["distance_m"] == 3.5
 
     far = autonomous_target_completion_status(
         {
             "label": "饮水机",
             "confidence": 0.92,
-            "detection_range_m": 3.4,
+            "detection_range_m": 4.4,
         }
     )
     assert far["complete"] is False
@@ -2561,6 +2563,7 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         exploration=False,
         second_decision=None,
         fallback_decision=None,
+        confirmation_decision=None,
         include_candidates=True,
     ):
         node = VlmPixelShadow.__new__(VlmPixelShadow)
@@ -2577,6 +2580,13 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             max_target_distance=5.5,
             agent_max_consecutive_rotations=1,
             agent_max_consecutive_rotation_deg=120.0,
+            panorama_target_min_confidence=0.60,
+            panorama_target_near_distance_m=4.0,
+            panorama_target_confirm_image_width=160,
+            panorama_target_confirm_jpeg_quality=92,
+        )
+        node.autonomous_target_confirmation_enabled = (
+            confirmation_decision is not None
         )
         header = Header(stamp=Time(sec=100, nanosec=0))
         hsgm_candidate = {
@@ -2665,6 +2675,38 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             info=lambda *_: None,
             warning=lambda message: warning_logs.append(message),
         )
+        if (
+            confirmation_decision is not None
+            and float(
+                confirmation_decision.get(
+                    "estimated_distance_m",
+                    0.0,
+                )
+                or 0.0
+            )
+            > 4.0
+        ):
+            confirmed_target = confirmation_decision[
+                "detected_target"
+            ]
+            node.update_detected_target_from_decision = (
+                lambda *_args, **_kwargs: {
+                    "label": confirmed_target["label"],
+                    "confidence": confirmed_target[
+                        "confidence"
+                    ],
+                    "bbox_norm": list(
+                        confirmed_target["bbox_norm"]
+                    ),
+                    "estimated_distance_m": (
+                        confirmation_decision[
+                            "estimated_distance_m"
+                        ]
+                    ),
+                    "world_xyz": [3.0, 1.0, 0.0],
+                    "near_target": False,
+                }
+            )
         global_image = np.full(
             (64, 64, 3),
             (24, 24, 26),
@@ -2827,14 +2869,20 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
                 5
             )
         if first_decision is not None:
-            decisions = [
-                first_decision,
-                (
-                    decision
-                    if second_decision is None
-                    else second_decision
-                ),
-            ]
+            if confirmation_decision is not None:
+                decisions = [
+                    confirmation_decision,
+                    first_decision,
+                ]
+            else:
+                decisions = [
+                    first_decision,
+                    (
+                        decision
+                        if second_decision is None
+                        else second_decision
+                    ),
+                ]
             if fallback_decision is not None:
                 decisions.append(fallback_decision)
             query_kwargs = {"side_effect": decisions}
@@ -2853,31 +2901,37 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
                 header,
                 SimpleNamespace(),
             )
-        prompt = query_mock.call_args[0][1]
-        assert "本轮不输入累计几何-语义地图" in prompt
-        assert "route_source" in prompt
-        assert "detected_target" in prompt
-        assert "bbox_norm" in prompt
-        assert len(query_mock.call_args[0][2]) == 3
-        assert "GEOMETRIC GLOBAL BEV" in (
-            query_mock.call_args[0][2][1]["label"]
-        )
-        assert "PANORAMA" in (
-            query_mock.call_args[0][2][2]["label"]
-        )
-        assert all(
-            "SEMANTIC-GEOMETRIC GLOBAL BEV" not in item["label"]
-            for item in query_mock.call_args[0][2]
-        )
-        assert 'route_source="panorama_road"' in prompt
-        assert "route_source=\"geometric\"" in prompt
-        assert "geometric_x" in prompt
-        assert "每轮恰好输入三张图" in prompt
-        assert "几何图方形边框内" in prompt
-        assert "同一个物理点" in prompt
-        assert "射线-地面交点" in prompt
-        assert "P# 的跨图位置" in prompt
-        assert "当前全景已经覆盖 360 度" in prompt
+        three_image_calls = [
+            call
+            for call in query_mock.call_args_list
+            if len(call[0][2]) == 3
+        ]
+        if three_image_calls:
+            primary_query_call = three_image_calls[0]
+            prompt = primary_query_call[0][1]
+            assert "本轮不输入累计几何-语义地图" in prompt
+            assert "route_source" in prompt
+            assert "detected_target" in prompt
+            assert "bbox_norm" in prompt
+            assert "GEOMETRIC GLOBAL BEV" in (
+                primary_query_call[0][2][1]["label"]
+            )
+            assert "PANORAMA" in (
+                primary_query_call[0][2][2]["label"]
+            )
+            assert all(
+                "SEMANTIC-GEOMETRIC GLOBAL BEV" not in item["label"]
+                for item in primary_query_call[0][2]
+            )
+            assert 'route_source="panorama_road"' in prompt
+            assert "route_source=\"geometric\"" in prompt
+            assert "geometric_x" in prompt
+            assert "每轮恰好输入三张图" in prompt
+            assert "几何图方形边框内" in prompt
+            assert "同一个物理点" in prompt
+            assert "射线-地面交点" in prompt
+            assert "P# 的跨图位置" in prompt
+            assert "当前全景已经覆盖 360 度" in prompt
         assert captured["append_kwargs"]["candidate_label_prefix"] == "P"
         return node, result, query_mock.call_count
 
@@ -2933,9 +2987,9 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             "backup_required": False,
             "mission_complete": False,
             "confidence": 0.8,
-            "reason": "看到饮水机但继续选点",
+            "reason": "看到有编号的椅子但继续选点",
             "detected_target": {
-                "label": "饮水机",
+                "label": "有编号的椅子",
                 "confidence": 0.95,
                 "bbox_norm": [0.20, 0.25, 0.34, 0.70],
                 "estimated_distance_m": 2.5,
@@ -2953,8 +3007,188 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         near_target_result["mission_completion_source"]
         == "panorama_target_observation"
     )
-    assert near_target_result["detected_target"]["label"] == "饮水机"
+    assert near_target_result["detected_target"]["label"] == (
+        "有编号的椅子"
+    )
     assert near_target_result["target_distance_m"] == 2.5
+
+    _, mismatched_target_result, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 0.54,
+            "geometric_y": 0.50,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.8,
+            "reason": "看到饮水机但不是任务目标",
+            "detected_target": {
+                "label": "饮水机",
+                "confidence": 0.95,
+                "bbox_norm": [0.20, 0.25, 0.34, 0.70],
+                "estimated_distance_m": 2.5,
+            },
+        },
+    )
+    assert calls == 1
+    assert mismatched_target_result.get("mission_complete") is not True
+    assert mismatched_target_result["walkable"] is True
+    assert mismatched_target_result["detected_target"] is None
+
+    _, confirmed_target_result, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 0.54,
+            "geometric_y": 0.50,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.8,
+            "detected_target": None,
+            "reason": "主决策未报告目标，准备继续探索",
+        },
+        confirmation_decision={
+            "object_exists": True,
+            "answer": "存在",
+            "object_name": "有编号的椅子",
+            "confidence": 0.96,
+            "estimated_distance_m": 2.1,
+            "reason": "高分辨率全景中清晰可见目标",
+            "detected_target": {
+                "label": "有编号的椅子",
+                "confidence": 0.96,
+                "bbox_norm": [0.22, 0.31, 0.36, 0.78],
+                "estimated_distance_m": 2.1,
+            },
+        },
+    )
+    assert calls == 1
+    assert confirmed_target_result["mission_complete"] is True
+    assert confirmed_target_result["current_safe_observation"] is True
+    assert confirmed_target_result["target_source"] == (
+        "near_target_already_observed"
+    )
+    assert confirmed_target_result["target_distance_m"] == 2.1
+    assert confirmed_target_result["detected_target"]["label"] == (
+        "有编号的椅子"
+    )
+
+    _, far_confirmed_target, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 0.54,
+            "geometric_y": 0.50,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.8,
+            "reason": "不应再调用三图主决策",
+        },
+        confirmation_decision={
+            "object_exists": True,
+            "answer": "存在",
+            "object_name": "有编号的椅子",
+            "confidence": 0.96,
+            "estimated_distance_m": 6.2,
+            "reason": "高分辨率全景中清晰可见远处目标",
+            "detected_target": {
+                "label": "有编号的椅子",
+                "confidence": 0.96,
+                "bbox_norm": [0.22, 0.31, 0.36, 0.78],
+                "estimated_distance_m": 6.2,
+            },
+        },
+    )
+    assert calls == 1
+    assert far_confirmed_target.get("mission_complete") is not True
+    assert far_confirmed_target["agent_mode"] is True
+    assert (
+        far_confirmed_target["route_source"]
+        == "confirmed_object_observation"
+    )
+    assert far_confirmed_target["target_xyz"] == [3.0, 1.0, 0.0]
+
+    _, independently_verified, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 0.54,
+            "geometric_y": 0.50,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.9,
+            "reason": "主决策把中间物体误报为目标",
+            "detected_target": {
+                "label": "有编号的椅子",
+                "confidence": 0.95,
+                "bbox_norm": [0.20, 0.25, 0.34, 0.70],
+                "estimated_distance_m": 2.2,
+            },
+        },
+        confirmation_decision={
+            "object_exists": True,
+            "answer": "存在",
+            "object_name": "有编号的椅子",
+            "confidence": 0.95,
+            "estimated_distance_m": 2.3,
+            "reason": "独立复核选择右侧真正目标",
+            "detected_target": {
+                "label": "有编号的椅子",
+                "confidence": 0.95,
+                "bbox_norm": [0.86, 0.30, 0.94, 0.78],
+                "estimated_distance_m": 2.3,
+            },
+        },
+    )
+    assert calls == 1
+    assert independently_verified["mission_complete"] is True
+    assert independently_verified["detected_target"]["bbox_norm"] == [
+        0.86,
+        0.30,
+        0.94,
+        0.78,
+    ]
+
+    _, rejected_false_target, calls = run_query(
+        "geometric",
+        first_decision={
+            "walkable": True,
+            "route_source": "geometric",
+            "geometric_x": 0.54,
+            "geometric_y": 0.50,
+            "action": "none",
+            "backup_required": False,
+            "mission_complete": False,
+            "confidence": 0.9,
+            "reason": "主决策误报目标",
+            "detected_target": {
+                "label": "有编号的椅子",
+                "confidence": 0.95,
+                "bbox_norm": [0.20, 0.25, 0.34, 0.70],
+                "estimated_distance_m": 2.2,
+            },
+        },
+        confirmation_decision={
+            "object_exists": False,
+            "answer": "不存在",
+            "object_name": "有编号的椅子",
+            "confidence": 0.95,
+            "reason": "独立复核未看到指定目标",
+            "detected_target": None,
+        },
+    )
+    assert calls == 2
+    assert rejected_false_target.get("mission_complete") is not True
+    assert rejected_false_target["walkable"] is True
+    assert rejected_false_target["detected_target"] is None
 
     _, corrected_candidate, calls = run_query(
         "geometric",
@@ -3269,6 +3503,124 @@ def test_post_settle_panorama_requires_confirmed_stop_and_two_new_frames():
     assert moving["reason"] == "robot_moving"
 
 
+def test_candidate_warmup_requires_consecutive_post_settle_frames():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        fused_stability_confirm_frames=4,
+    )
+    node.stable_since_monotonic = 99.5
+    node.candidate_warmup_stable_anchor_monotonic = 0.0
+    node.candidate_warmup_last_frame_key = None
+    node.candidate_warmup_frame_count = 0
+    node.candidate_warmup_last_update_monotonic = 0.0
+
+    for index in range(4):
+        summary = node.update_candidate_warmup(
+            stationary=True,
+            frame_ready=True,
+            frame_key=("panorama", index),
+            now_s=100.0 + index * 0.5,
+        )
+
+    assert summary["completed_frames"] == 4
+    assert summary["required_frames"] == 4
+    assert summary["ready"] is True
+
+    duplicate = node.update_candidate_warmup(
+        stationary=True,
+        frame_ready=True,
+        frame_key=("panorama", 3),
+        now_s=102.1,
+    )
+    assert duplicate["completed_frames"] == 4
+
+    reset = node.update_candidate_warmup(
+        stationary=False,
+        frame_ready=True,
+        frame_key=("panorama", 4),
+        now_s=102.2,
+    )
+    assert reset["completed_frames"] == 0
+    assert reset["ready"] is False
+
+
+def test_candidate_warmup_tolerates_brief_source_unavailability():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        fused_stability_confirm_frames=4,
+        fused_source_max_age=0.85,
+    )
+    node.stable_since_monotonic = 99.5
+    node.candidate_warmup_stable_anchor_monotonic = 99.5
+    node.candidate_warmup_last_frame_key = None
+    node.candidate_warmup_frame_count = 0
+    node.candidate_warmup_last_update_monotonic = 0.0
+    node.candidate_warmup_last_frame_ready = False
+
+    for index in range(2):
+        node.update_candidate_warmup(
+            stationary=True,
+            frame_ready=True,
+            frame_key=("frame", index),
+            now_s=100.0 + index * 0.5,
+        )
+
+    unavailable = node.update_candidate_warmup(
+        stationary=True,
+        frame_ready=False,
+        frame_key=("frame", 1),
+        now_s=101.2,
+    )
+    assert unavailable["completed_frames"] == 2
+    assert unavailable["ready"] is False
+    assert unavailable["frame_ready"] is False
+
+    resumed = node.update_candidate_warmup(
+        stationary=True,
+        frame_ready=True,
+        frame_key=("frame", 2),
+        now_s=101.5,
+    )
+    assert resumed["completed_frames"] == 3
+
+
+def test_settled_candidate_status_waits_for_warmup_completion():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        fused_stability_confirm_frames=4,
+    )
+    node.last_odom_monotonic = 101.2
+    node.motion_ready = True
+    node.is_moving = False
+    node.stable_since_monotonic = 99.5
+    node.candidate_warmup_stable_anchor_monotonic = 99.5
+    node.candidate_warmup_frame_count = 3
+    node.candidate_warmup_last_update_monotonic = 101.0
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=101.5,
+    ):
+        waiting = node.settled_candidate_status(
+            {"ready": True, "reason": "ready"}
+        )
+    assert waiting["ready"] is False
+    assert waiting["reason"] == "waiting_candidate_warmup_frames"
+
+    node.candidate_warmup_frame_count = 4
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=101.5,
+    ):
+        ready = node.settled_candidate_status(
+            {"ready": True, "reason": "ready"}
+        )
+    assert ready["ready"] is True
+
+
 def test_snapshot_vlm_panorama_rejects_frame_before_settle_threshold():
     node = _post_settle_panorama_node([])
 
@@ -3330,6 +3682,59 @@ def test_maybe_query_does_not_start_vlm_before_post_settle_panorama():
     thread.assert_not_called()
     assert node.selection_requested is True
     assert "停稳后的画面" in node.auto_message
+
+
+def test_maybe_query_waits_for_candidate_warmup_after_fresh_panorama():
+    node = _post_settle_panorama_node(
+        [
+            (1000_400_000_000, 99.7),
+            (1000_600_000_000, 99.8),
+        ]
+    )
+    node.args = SimpleNamespace(
+        auto_select=False,
+        lock_target=True,
+        interval=8.0,
+        panorama_max_age=2.0,
+        panorama_post_settle_margin_s=0.25,
+        panorama_post_settle_min_frames=2,
+        fused_stability_confirm_frames=4,
+    )
+    node.candidate_warmup_stable_anchor_monotonic = 99.5
+    node.candidate_warmup_frame_count = 3
+    node.candidate_warmup_last_update_monotonic = 99.9
+    node.decomposition_busy = False
+    node.mission_completed = False
+    node.locked_result = None
+    node.pending_rotation = None
+    node.pending_backup = None
+    node.selection_requested = True
+    node.rotation_active = False
+    node.backup_active = False
+    node.rotation_resume_at = 0.0
+    node.last_query_at = 0.0
+    node.busy = False
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.auto_message = "正在规划下一步"
+    node.last_candidate_gate_log_monotonic = 0.0
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+    )
+
+    thread = MagicMock()
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ), patch(
+        "vlm_pixel_shadow.threading.Thread",
+        thread,
+    ):
+        node.maybe_query()
+
+    thread.assert_not_called()
+    assert node.selection_requested is True
+    assert "候选点完成稳定预热" in node.auto_message
 
 
 def test_vlm_omits_stale_panorama():
@@ -5347,204 +5752,190 @@ def test_external_robot_motion_clears_stale_panorama_box():
     assert node.panorama_overlay_wake_event.is_set()
 
 
-def test_object_search_prompt_requests_metric_distance_estimate():
+def test_completed_mission_keeps_confirmed_box_during_odom_jitter():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.odometry_trajectory = []
+    node.motion_samples = deque(
+        [(99.1, 0.0, 0.0, 0.0)],
+        maxlen=120,
+    )
+    node.last_odom_monotonic = time.monotonic()
+    node.last_odom_stamp = 99.1
+    node.motion_ready = False
+    node.is_moving = False
+    node.stable_since = 1.0
+    node.latest_odom = None
+    node.mission_completed = True
+    node.detected_target = None
+    node.panorama_detected_box = {
+        "label": "饮水机",
+        "confidence": 0.95,
+        "bbox_norm": [0.62, 0.35, 0.65, 0.65],
+    }
+    node.detected_target_revision = 7
+    node.last_observation_selection = {}
+    node.hsgm_display_target = None
+    node.panorama_overlay_wake_event = threading.Event()
+    node.render_hsgm_view = lambda: None
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    message = SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=Time(sec=100, nanosec=0),
+        ),
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(
+                    x=0.20,
+                    y=0.0,
+                    z=0.0,
+                ),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        ),
+    )
+
+    node.odom_callback(message)
+
+    assert node.is_moving is True
+    assert node.panorama_detected_box is not None
+    assert node.panorama_detected_box["label"] == "饮水机"
+    assert node.panorama_detected_box["bbox_norm"] == [
+        0.62,
+        0.35,
+        0.65,
+        0.65,
+    ]
+    assert node.detected_target_revision == 7
+
+
+def test_new_autonomous_mission_clears_previous_completed_target_box():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(drive=True)
+    node.auto_active = False
+    node.latest_odom = None
+    node.publish_auto_status = MagicMock()
+    node.clear_detected_target = MagicMock()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+
+    node.start_auto_mode("找到饮水机")
+
+    node.clear_detected_target.assert_called_once_with()
+    assert node.mission_completed is False
+    assert node.auto_active is True
+
+
+def test_extract_autonomous_search_object_handles_single_target_commands():
+    assert extract_autonomous_search_object("找到饮水机") == "饮水机"
+    assert extract_autonomous_search_object("靠近饮水机") == "饮水机"
+    assert (
+        extract_autonomous_search_object(
+            "找到有编号的椅子并靠近"
+        )
+        == "有编号的椅子"
+    )
+    assert (
+        extract_autonomous_search_object("走到白色的大门旁边")
+        == "白色的大门"
+    )
+    assert (
+        extract_autonomous_search_object("去厨房然后找饮水机")
+        == ""
+    )
+    assert semantic_target_matches_instruction(
+        "饮水机",
+        "饮水机",
+    )
+    assert not semantic_target_matches_instruction(
+        "椅子",
+        "饮水机",
+    )
+
+
+def test_high_resolution_confirmation_uses_largest_source_panorama():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.args = SimpleNamespace(
+        panorama_target_confirm_image_width=1920,
+        panorama_target_confirm_jpeg_quality=92,
+    )
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    image[:, 70:90] = (30, 180, 240)
+    snapshot = {
+        "image": image,
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+    }
+    response = {
+        "object_exists": True,
+        "answer": "存在",
+        "object_name": "饮水机",
+        "confidence": 0.96,
+        "estimated_distance_m": 2.2,
+        "reason": "高分辨率复核清晰可见饮水机",
+        "detected_target": {
+            "label": "饮水机",
+            "confidence": 0.96,
+            "bbox_norm": [0.44, 0.20, 0.56, 0.82],
+            "estimated_distance_m": 2.2,
+        },
+    }
+
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value=response,
+    ) as query_mock:
+        confirmation, diagnostics = (
+            node.request_autonomous_panorama_target_confirmation(
+                "饮水机",
+                snapshot,
+            )
+        )
+
+    assert confirmation is not None
+    assert confirmation["object_exists"] is True
+    assert diagnostics["found"] is True
+    assert diagnostics["image_width"] == 160
+    assert diagnostics["image_height"] == 80
+    request_images = query_mock.call_args[0][2]
+    assert len(request_images) == 1
+    assert "TARGET_CONFIRM" in request_images[0]["label"]
+    decoded = cv2.imdecode(
+        np.frombuffer(
+            request_images[0]["jpeg"],
+            dtype=np.uint8,
+        ),
+        cv2.IMREAD_COLOR,
+    )
+    assert decoded.shape == image.shape
+    confirmation_prompt = query_mock.call_args[0][1]
+    assert "不要受上一轮选路回答" in confirmation_prompt
+    assert "出水结构" in confirmation_prompt
+    assert "普通柜门" in confirmation_prompt
+    assert "不能选择门、柜体" in confirmation_prompt
+
+
+def test_panorama_target_prompt_requests_metric_distance_estimate():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
 
-    prompt = node.object_search_prompt("蓝色塑料瓶")
+    prompt = node.panorama_target_prompt("蓝色塑料瓶")
 
     assert '"estimated_distance_m":1.20' in prompt
     assert "不能把框底射线延伸到远处地板" in prompt
 
 
-def test_object_search_exploration_prompt_selects_a_new_viewpoint():
-    node = VlmPixelShadow.__new__(VlmPixelShadow)
-
-    prompt = node.object_search_exploration_prompt("饮水机")
-
-    assert "第一阶段的当前 360 度全景检查没有找到" in prompt
-    assert "第二阶段" in prompt
-    assert "未知边界、未探索通道、门口或岔路" in prompt
-    assert "浅灰色可通行道路" in prompt
-    assert "优先选择同时被当前全景绿色道路投影覆盖的区域" in prompt
-    assert "道路内部或中线" in prompt
-    assert "半透明绿色" in prompt
-    assert "1.5 到 5.5 米" in prompt
-    assert "2.0 到 4.0 米" in prompt
-    assert '"geometric_x":0.50' in prompt
-
-
-def test_diagnostic_direction_and_exploration_decision_rules():
-    node = VlmPixelShadow.__new__(VlmPixelShadow)
-    node.args = SimpleNamespace(
-        hsgm_vlm_image_width=64,
-        panorama_vlm_image_width=96,
-    )
-    assert geometric_decision_indicates_exploration(
-        {
-            "target_visible_in_panorama": False,
-            "selection_kind": "approach",
-        }
-    )
-    assert geometric_decision_indicates_exploration(
-        {
-            "target_visible_in_panorama": True,
-            "selection_kind": "exploration",
-        }
-    )
-    assert not geometric_decision_indicates_exploration(
-        {
-            "target_visible_in_panorama": True,
-            "selection_kind": "approach",
-            "reason": "全景左侧清晰看到目标",
-        }
-    )
-
-
-def test_semantic_prompt_uses_robot_frame_and_panorama_priority():
-    node = VlmPixelShadow.__new__(VlmPixelShadow)
-
-    prompt = node.hsgm_semantic_prompt_block(
-        [
-            {
-                "global_id": 5,
-                "label": "water dispenser",
-                "confidence": 0.82,
-                "world_xyz": [2.0, 1.0, 0.0],
-                "forward_m": 1.5,
-                "left_m": 2.0,
-            }
-        ]
-    )
-
-    assert "机器人左侧" in prompt
-    assert "left>0 是机械狗左侧" in prompt
-    assert "图面屏幕的左右不等于机械狗的左右" in prompt
-    assert "当前全景优先" in prompt
-    assert "S# 与当前全景冲突" in prompt
-
-
-def test_object_search_second_stage_queries_three_observations():
-    node = _new_object_search_node()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    header = Header(stamp=Time(sec=200, nanosec=0))
-    node.latest_geometric_global_bev_image = np.zeros(
-        (64, 64, 3),
-        dtype=np.uint8,
-    )
-    node.latest_geometric_global_bev_meta = {
-        "stamp": 200.0,
-        "center_x": 0.0,
-        "center_y": 0.0,
-        "view_range_m": 12.0,
-    }
-    node.latest_geometric_global_bev_header = header
-    node.latest_hsgm_image = np.zeros(
-        (64, 64, 3),
-        dtype=np.uint8,
-    )
-    node.latest_hsgm_meta = dict(
-        node.latest_geometric_global_bev_meta
-    )
-    node.latest_hsgm_header = header
-    node.snapshot_global_bev_safety_geometry = lambda: (
-        np.zeros((64, 64, 3), dtype=np.uint8),
-        dict(node.latest_geometric_global_bev_meta),
-    )
-    candidate = {
-        "world_x": 2.0,
-        "world_y": 1.5,
-        "world_z": -0.2,
-        "bev_x": 0.63,
-        "bev_y": 0.41,
-        "clearance_m": 0.37,
-    }
-    planned = dict(candidate)
-    planned.update(
-        {
-            "geometric_clearance_snap_distance_m": 0.06,
-            "global_plan_waypoints": [[1.0, 0.5], [2.0, 1.5]],
-            "global_plan_points": 12,
-            "global_plan_waypoint_count": 2,
-            "global_plan_length_m": 2.2,
-            "global_plan_message": "ok",
-        }
-    )
-    decision = {
-        "geometric_x": 0.63,
-        "geometric_y": 0.41,
-        "confidence": 0.84,
-        "reason": "选择通向未探索门口的道路",
-    }
-    road_center = {
-        "bev_x": 0.63,
-        "bev_y": 0.41,
-        "world_x": 2.0,
-        "world_y": 1.5,
-        "world_z": -0.2,
-        "clearance_m": 0.45,
-        "correction_distance_m": 0.18,
-        "panorama_road_aligned": True,
-        "candidate_source": "panorama_road_centerline",
-    }
-    with patch(
-        "vlm_pixel_shadow.render_hsgm_base",
-        return_value=(
-            None,
-            {
-                "center_x": 0.0,
-                "center_y": 0.0,
-                "view_range_m": 12.0,
-            },
-            {
-                "walkable": np.ones((64, 64), dtype=np.uint8),
-                "obstacle": np.zeros((64, 64), dtype=np.uint8),
-                "unknown": np.zeros((64, 64), dtype=np.uint8),
-            },
-        ),
-    ):
-        with patch(
-            "vlm_pixel_shadow.validate_hsgm_free_point",
-            return_value=(candidate, ""),
-        ) as validator:
-            with patch(
-                "vlm_pixel_shadow.plan_agent_candidate_global_route",
-                return_value=(planned, ""),
-            ):
-                with patch(
-                    "vlm_pixel_shadow.refine_geometric_point_to_road_center",
-                    return_value=(road_center, ""),
-                ) as road_refiner:
-                    with patch(
-                        "vlm_pixel_shadow.query_json",
-                        return_value=decision,
-                    ) as query_mock:
-                        result, error = (
-                            node.select_object_search_exploration_point(
-                                "饮水机",
-                                _panorama_snapshot(),
-                                b"jpeg",
-                                0,
-                            )
-                        )
-
-    assert error == ""
-    assert result["target_xyz"] == [2.0, 1.5, -0.2]
-    assert result["confidence"] == 0.84
-    assert result["global_plan"]["waypoint_xy"] == [
-        [1.0, 0.5],
-        [2.0, 1.5],
-    ]
-    assert validator.call_args[1]["min_range_m"] == 1.5
-    road_refiner.assert_called_once()
-    images = query_mock.call_args[0][2]
-    assert len(images) == 3
-    assert images[0]["label"].startswith("IMAGE 1 GEOMETRIC")
-    assert images[1]["label"].startswith("IMAGE 2 SEMANTIC")
-    assert images[2]["label"].startswith("IMAGE 3 CURRENT_PANORAMA")
-
-
-def test_parse_object_search_response_requires_consistent_detection():
-    negative = parse_object_search_response(
+def test_parse_panorama_target_response_requires_consistent_detection():
+    negative = parse_panorama_target_response(
         {
             "object_exists": False,
             "answer": "不存在",
@@ -5558,7 +5949,7 @@ def test_parse_object_search_response_requires_consistent_detection():
     assert negative["answer"] == "不存在"
     assert negative["detected_target"] is None
 
-    positive = parse_object_search_response(
+    positive = parse_panorama_target_response(
         {
             "object_exists": True,
             "confidence": 0.88,
@@ -5584,7 +5975,7 @@ def test_parse_object_search_response_requires_consistent_detection():
     ]
 
     # A negative answer may not also invent a usable box.
-    assert parse_object_search_response(
+    assert parse_panorama_target_response(
         {
             "object_exists": False,
             "confidence": 0.9,
@@ -5597,7 +5988,7 @@ def test_parse_object_search_response_requires_consistent_detection():
         "饮水机",
     ) is None
     # A requested numbered object cannot silently match another label.
-    assert parse_object_search_response(
+    assert parse_panorama_target_response(
         {
             "object_exists": True,
             "confidence": 0.9,
@@ -5619,7 +6010,7 @@ class _RecordingPublisher:
         self.messages.append(message)
 
 
-def _new_object_search_node():
+def _new_vlm_task_node():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.lock = threading.Lock()
     node.args = SimpleNamespace(
@@ -5650,7 +6041,6 @@ def _new_object_search_node():
     node.selection_requested = False
     node.locked_result = None
     node.goal_published = False
-    node.object_search_followup = None
     node.pending_rotation = None
     node.pending_backup = None
     node.rotation_active = False
@@ -5684,16 +6074,9 @@ def _new_object_search_node():
     return node
 
 
-def _panorama_snapshot():
-    return {
-        "image": np.zeros((48, 96, 3), dtype=np.uint8),
-        "header": Header(stamp=Time(sec=200, nanosec=0)),
-        "age_s": 0.03,
-    }
-
 
 def test_mission_start_starts_autonomous_navigation():
-    node = _new_object_search_node()
+    node = _new_vlm_task_node()
     node.selection_mode = "agent"
     node.instruction_decomposition_instruction = ""
     node.instruction_decomposition_required = None
@@ -5722,7 +6105,7 @@ def test_mission_start_starts_autonomous_navigation():
 
 
 def test_removed_navigation_mode_commands_are_ignored():
-    node = _new_object_search_node()
+    node = _new_vlm_task_node()
     node.selection_mode = "agent"
 
     for mode in ("front", "bev", "panorama", "fused"):
@@ -5753,7 +6136,7 @@ def test_removed_navigation_mode_commands_are_ignored():
 
 
 def test_removed_start_stop_and_preview_commands_do_not_change_task_state():
-    node = _new_object_search_node()
+    node = _new_vlm_task_node()
     node.start_auto_mode = MagicMock()
     node.start_instruction_decomposition = MagicMock()
     node.cancel_all_tasks = MagicMock()
@@ -5778,7 +6161,7 @@ def test_removed_start_stop_and_preview_commands_do_not_change_task_state():
 
 
 def test_autonomous_rotation_is_dispatched_without_manual_approval():
-    node = _new_object_search_node()
+    node = _new_vlm_task_node()
     node.busy = False
     node.auto_active = True
     node.auto_phase = "selecting"
@@ -6000,455 +6383,6 @@ def test_subtask_verification_uses_all_three_core_observations():
     assert "PANORAMA" in images[2]["label"]
     assert "几何图和全景必须联合判断" in prompt
     assert "三张图必须相互支持后才能判定完成" in prompt
-
-
-def test_object_search_not_found_without_exploration_map_stays_fail_closed():
-    node = _new_object_search_node()
-    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    decision = {
-        "object_exists": False,
-        "answer": "不存在",
-        "object_name": "灭火器",
-        "confidence": 0.92,
-        "reason": "当前360度画面中未看到灭火器",
-        "detected_target": None,
-    }
-
-    with patch(
-        "vlm_pixel_shadow.query_json",
-        return_value=decision,
-    ) as query_mock:
-        node.object_search_worker("灭火器")
-
-    status = json.loads(node.status_pub.messages[-1].data)
-    assert query_mock.call_count == 1
-    assert len(query_mock.call_args[0][2]) == 1
-    assert status["request_kind"] == "object_search"
-    assert status["object_search"]["exists"] is False
-    assert (
-        status["object_search"]["state"]
-        == "not_found_exploration_unavailable"
-    )
-    assert status["approval_required"] is False
-    assert node.locked_result is None
-    assert node.busy is False
-
-
-def test_object_search_not_found_selects_exploration_point_for_approval():
-    node = _new_object_search_node()
-    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    node.latest_odom = SimpleNamespace(
-        pose=SimpleNamespace(
-            pose=SimpleNamespace(
-                position=SimpleNamespace(
-                    x=1.0,
-                    y=2.0,
-                    z=-0.2,
-                )
-            )
-        )
-    )
-    node.select_object_search_exploration_point = (
-        lambda object_name, panorama, jpeg, generation: (
-            {
-                "target_xyz": [2.4, 2.5, -0.2],
-                "geometric_x": 0.62,
-                "geometric_y": 0.44,
-                "confidence": 0.83,
-                "reason": "通向未探索的左侧通道",
-                "global_plan": {
-                    "source": "bev_geometric_astar",
-                    "waypoint_xy": [[1.7, 2.2], [2.4, 2.5]],
-                },
-                "validation": {"clearance_m": 0.4},
-            },
-            "",
-        )
-    )
-    decision = {
-        "object_exists": False,
-        "answer": "不存在",
-        "object_name": "灭火器",
-        "confidence": 0.92,
-        "reason": "当前360度画面中未看到灭火器",
-        "detected_target": None,
-    }
-
-    with patch(
-        "vlm_pixel_shadow.query_json",
-        return_value=decision,
-    ):
-        node.object_search_worker("灭火器")
-
-    status = json.loads(node.status_pub.messages[-1].data)
-    assert status["request_kind"] == "object_search"
-    assert status["object_search"]["exists"] is False
-    assert status["object_search"]["state"] == "not_found_exploring"
-    assert status["search_kind"] == "exploration"
-    assert status["target_source"] == "object_search_exploration"
-    assert status["walkable"] is True
-    assert status["approval_required"] is True
-    assert status["target_xyz"] == [2.4, 2.5, -0.2]
-    assert node.locked_result["target_source"] == (
-        "object_search_exploration"
-    )
-    assert node.goal_published is False
-
-
-def test_object_search_followup_rechecks_after_reaching_exploration():
-    node = _new_object_search_node()
-    node.busy = False
-    node.task_generation = 3
-    node.object_search_followup = {
-        "query": "饮水机",
-        "target_xy": (2.0, 1.0),
-        "start_xy": (0.0, 0.0),
-        "generation": 3,
-        "approved_at": time.monotonic(),
-    }
-    node.motion_state = lambda: ("stationary", 1.5)
-    node.latest_odom = SimpleNamespace(
-        pose=SimpleNamespace(
-            pose=SimpleNamespace(
-                position=SimpleNamespace(
-                    x=2.0,
-                    y=1.0,
-                    z=0.0,
-                )
-            )
-        )
-    )
-    dispatched = []
-    node.dispatch_object_search = (
-        lambda query, generation: dispatched.append(
-            (query, generation)
-        )
-    )
-
-    node.object_search_followup_tick()
-
-    assert dispatched == [("饮水机", 3)]
-    assert node.object_search_followup is None
-
-
-def test_object_search_keeps_vlm_box_when_observation_mapping_fails():
-    node = _new_object_search_node()
-    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    node.panorama_detected_box = None
-
-    def box_but_fail_mapping(decision, snapshot, **_):
-        node.panorama_detected_box = {
-            "label": "蓝色塑料瓶",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-            "panorama_frame_stamp_ns": 200_000_000_000,
-            "tracked": False,
-        }
-        node.detected_target = None
-        node.detected_target_revision = 1
-        node.panorama_overlay_wake_event.set()
-        return None
-
-    node.update_detected_target_from_decision = box_but_fail_mapping
-    decision = {
-        "object_exists": True,
-        "answer": "存在",
-        "object_name": "蓝色塑料瓶",
-        "confidence": 0.95,
-        "reason": "画面中央偏右可见蓝色塑料瓶",
-        "detected_target": {
-            "label": "蓝色塑料瓶",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-        },
-    }
-
-    with patch(
-        "vlm_pixel_shadow.query_json",
-        return_value=decision,
-    ):
-        node.object_search_worker("蓝色塑料瓶")
-
-    result = json.loads(node.status_pub.messages[-1].data)
-    assert result["ok"] is False
-    assert result["walkable"] is False
-    assert "并在全景中框出" in result["error"]
-    assert node.panorama_detected_box["label"] == "蓝色塑料瓶"
-    assert node.detected_target is None
-    assert node.locked_result is None
-    assert node.goal_published is False
-    assert node.busy is False
-
-
-def test_object_search_reports_near_target_without_approval_or_goal():
-    node = _new_object_search_node()
-    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    node.panorama_detected_box = None
-
-    def near_target(decision, snapshot, **_):
-        node.panorama_detected_box = {
-            "label": "蓝色塑料瓶",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-            "panorama_frame_stamp_ns": 200_000_000_000,
-            "estimated_distance_m": 0.52,
-            "distance_source": "lidar_panorama_bbox",
-            "distance_band": "near",
-            "near_target": True,
-            "tracked": False,
-            "world_xyz": [],
-        }
-        return dict(node.panorama_detected_box)
-
-    node.update_detected_target_from_decision = near_target
-    decision = {
-        "object_exists": True,
-        "answer": "存在",
-        "object_name": "蓝色塑料瓶",
-        "confidence": 0.95,
-        "estimated_distance_m": 0.52,
-        "reason": "蓝色塑料瓶就在左前方的桌面上",
-        "detected_target": {
-            "label": "蓝色塑料瓶",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-            "estimated_distance_m": 0.52,
-        },
-    }
-
-    with patch(
-        "vlm_pixel_shadow.query_json",
-        return_value=decision,
-    ):
-        node.object_search_worker("蓝色塑料瓶")
-
-    result = json.loads(node.status_pub.messages[-1].data)
-    assert result["ok"] is True
-    assert result["found"] is True
-    assert result["walkable"] is False
-    assert result["approval_required"] is False
-    assert result["goal_publishing"] is False
-    assert result["current_safe_observation"] is True
-    assert result["target_source"] == "near_target_already_observed"
-    assert result["target_distance_m"] == 0.52
-    assert result["observation_goal"] is None
-    assert "当前已处于安全可达观测点" in result["message"]
-    assert node.locked_result is None
-    assert node.panorama_detected_box["label"] == "蓝色塑料瓶"
-    assert node.busy is False
-
-
-def test_object_search_locks_safe_observation_but_waits_for_approval():
-    node = _new_object_search_node()
-    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    target = {
-        "label": "饮水机",
-        "confidence": 0.95,
-        "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-        "world_xyz": [4.0, 0.0, 0.0],
-        "detection_range_m": 4.0,
-        "observations": 1,
-        "panorama_frame_stamp_ns": 200_000_000_000,
-    }
-    node.update_detected_target_from_decision = (
-        lambda decision, snapshot, **_: target
-    )
-    node.latest_odom = SimpleNamespace(
-        pose=SimpleNamespace(
-            pose=SimpleNamespace(
-                position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
-                orientation=SimpleNamespace(
-                    x=0.0,
-                    y=0.0,
-                    z=0.0,
-                    w=1.0,
-                ),
-            )
-        )
-    )
-    node.snapshot_live_fused_selection = lambda: {
-        "ready": True,
-        "candidates": [
-            {
-                "id": 2,
-                "forward_m": 2.9,
-                "left_m": 0.0,
-                "clearance_m": 0.8,
-            }
-        ],
-    }
-    node.snapshot_vlm_bev = lambda: {
-        "candidates": [],
-    }
-    decision = {
-        "object_exists": True,
-        "answer": "存在",
-        "object_name": "饮水机",
-        "confidence": 0.95,
-        "reason": "画面右侧清楚可见饮水机",
-        "detected_target": {
-            "label": "饮水机",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-        },
-    }
-    approved_goals = []
-    node.publish_goal = lambda result: approved_goals.append(dict(result))
-
-    with patch(
-        "vlm_pixel_shadow.query_json",
-        return_value=decision,
-    ):
-        node.object_search_worker("饮水机")
-
-    result = json.loads(node.status_pub.messages[-1].data)
-    assert result["walkable"] is True
-    assert result["approval_required"] is True
-    assert result["target_source"] == "safe_observation_waypoint"
-    assert result["target_xyz"][:2] == [2.9, 0.0]
-    assert result["detected_target"]["world_xyz"] == [4.0, 0.0, 0.0]
-    assert result["observation_goal"]["target_world_xyz"][:2] == [
-        4.0,
-        0.0,
-    ]
-    assert node.locked_result["request_kind"] == "object_search"
-    markers = node.marker_pub.messages[-1].markers
-    assert any(
-        marker.text == "OBSERVE 饮水机"
-        for marker in markers
-    )
-    assert any(
-        marker.text == "OBJECT: 饮水机"
-        for marker in markers
-    )
-    assert approved_goals == []
-
-    node.approval_callback(SimpleNamespace(data="approve"))
-
-    assert len(approved_goals) == 1
-    assert approved_goals[0]["target_xyz"][:2] == [2.9, 0.0]
-    assert approved_goals[0]["approved"] is True
-
-
-def test_object_search_without_safe_viewpoint_fails_closed():
-    node = _new_object_search_node()
-    node.snapshot_vlm_panorama = lambda reference: _panorama_snapshot()
-    node.publish_vlm_reasoning = lambda *args, **kwargs: None
-    node.update_detected_target_from_decision = (
-        lambda decision, snapshot, **_: {
-            "label": "饮水机",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-            "world_xyz": [1.2, 0.0, 0.0],
-            "detection_range_m": 1.2,
-            "observations": 1,
-            "panorama_frame_stamp_ns": 200_000_000_000,
-        }
-    )
-    node.latest_odom = SimpleNamespace(
-        pose=SimpleNamespace(
-            pose=SimpleNamespace(
-                position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
-                orientation=SimpleNamespace(
-                    x=0.0,
-                    y=0.0,
-                    z=0.0,
-                    w=1.0,
-                ),
-            )
-        )
-    )
-    node.snapshot_live_fused_selection = lambda: {
-        "ready": True,
-        "candidates": [
-            {
-                "id": 1,
-                "forward_m": 0.7,
-                "left_m": 0.0,
-                "clearance_m": 0.7,
-            },
-            {
-                "id": 2,
-                "forward_m": 1.8,
-                "left_m": 0.0,
-                "clearance_m": 0.7,
-            },
-        ],
-    }
-    node.snapshot_vlm_bev = lambda: {"candidates": []}
-    decision = {
-        "object_exists": True,
-        "confidence": 0.95,
-        "reason": "目标就在正前方",
-        "detected_target": {
-            "label": "饮水机",
-            "confidence": 0.95,
-            "bbox_norm": [0.62, 0.32, 0.66, 0.65],
-        },
-    }
-
-    with patch(
-        "vlm_pixel_shadow.query_json",
-        return_value=decision,
-    ):
-        node.object_search_worker("饮水机")
-
-    result = json.loads(node.status_pub.messages[-1].data)
-    assert result["object_search"]["exists"] is True
-    assert result["walkable"] is False
-    assert result["approval_required"] is False
-    assert result["target_source"] == "safe_observation_unavailable"
-    assert node.locked_result is None
-    assert node.goal_published is False
-
-
-def test_find_object_command_starts_background_search_only_when_idle():
-    node = _new_object_search_node()
-    captured = {}
-
-    class FakeThread:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-        def start(self):
-            captured["started"] = True
-
-    node.busy = False
-    with patch(
-        "vlm_pixel_shadow.threading.Thread",
-        FakeThread,
-    ):
-        node.approval_callback(
-            SimpleNamespace(
-                data=json.dumps(
-                    {
-                        "command": "find_object",
-                        "object_name": "饮水机",
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        )
-
-    assert captured["name"] == "vlm-object-search"
-    assert captured["args"] == ("饮水机", 0)
-    assert captured["started"] is True
-    assert node.busy is True
-    searching = json.loads(node.status_pub.messages[-1].data)
-    assert searching["request_kind"] == "object_search"
-    assert searching["object_search"]["state"] == "searching"
-    assert searching["approval_required"] is False
-
-    # A second click cannot start a concurrent VLM request.
-    assert node.start_object_search("灭火器") is False
-    rejected = json.loads(node.status_pub.messages[-1].data)
-    assert rejected["approval_required"] is False
-    assert "尚未结束" in rejected["error"]
 
 
 def test_selected_target_is_drawn_on_semantic_and_geometric_bevs():

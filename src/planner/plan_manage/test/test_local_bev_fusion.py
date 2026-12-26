@@ -607,6 +607,27 @@ def test_sparse_lidar_without_map_or_visual_floor_does_not_create_road():
     assert result["candidates"] == []
 
 
+def test_fusion_can_degrade_without_panorama_visual_ground():
+    size = 256
+    result = build_fused_local_bev(
+        _open_panorama(),
+        _local_bev(size),
+        _near_ground_points(),
+        panorama_evidence=None,
+        size=size,
+        range_m=9.0,
+        max_range_m=4.5,
+    )
+
+    assert result["ready"] is True
+    assert result["missing_sources"] == []
+    assert result["missing_optional_evidence"] == [
+        "panorama_visual_ground"
+    ]
+    assert result["panorama_visual_available"] is False
+    assert not result["source_masks"]["panorama_visual"].any()
+
+
 def test_each_fusion_call_forgets_the_previous_obstacle():
     size = 256
     base_points = _near_ground_points()

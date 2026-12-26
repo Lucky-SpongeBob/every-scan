@@ -121,33 +121,6 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   navigation_layout->addLayout(instruction_button_layout);
   layout->addWidget(navigation_group);
 
-  auto * object_search_group = new QGroupBox("寻找物体", this);
-  auto * object_search_layout = new QVBoxLayout(
-    object_search_group);
-  object_search_layout->setContentsMargins(8, 8, 8, 8);
-  object_search_layout->setSpacing(6);
-  auto * object_search_row = new QHBoxLayout();
-  object_search_input_ = new QLineEdit(this);
-  object_search_input_->setPlaceholderText(
-    "例如：饮水机、灭火器、编号 3 的椅子");
-  object_search_input_->setMaxLength(64);
-  object_search_button_ = new QPushButton("开始寻找", this);
-  object_search_button_->setStyleSheet(
-    "QPushButton { background-color: #1769aa; color: white; "
-    "font-weight: bold; padding: 5px; }");
-  object_search_row->addWidget(object_search_input_, 1);
-  object_search_row->addWidget(object_search_button_);
-  object_search_layout->addLayout(object_search_row);
-
-  object_search_result_label_ = new QLabel(
-    "输入物体名称后点击“开始寻找”。", this);
-  object_search_result_label_->setWordWrap(true);
-  object_search_result_label_->setStyleSheet(
-    "QLabel { background-color: #343a40; color: white; "
-    "padding: 4px; }");
-  object_search_layout->addWidget(object_search_result_label_);
-  layout->addWidget(object_search_group);
-
   auto * bev_click_group = new QGroupBox("BEV 点选", this);
   auto * bev_click_layout = new QVBoxLayout(bev_click_group);
   bev_click_layout->setContentsMargins(8, 8, 8, 8);
@@ -249,8 +222,6 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::startInstructionNavigation);
   connect(bev_click_clear_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::clearBevClick);
-  connect(object_search_button_, &QPushButton::clicked,
-    this, &VlmApprovalPanel::findObject);
   connect(task_cancel_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::cancelAllTasks);
 
@@ -273,8 +244,6 @@ void VlmApprovalPanel::onInitialize()
     rotate_right_button_->setEnabled(false);
     instruction_input_->setEnabled(false);
     instruction_start_button_->setEnabled(false);
-    object_search_input_->setEnabled(false);
-    object_search_button_->setEnabled(false);
     bev_click_clear_button_->setEnabled(false);
     return;
   }
@@ -381,8 +350,6 @@ void VlmApprovalPanel::onInitialize()
   rotate_right_button_->setEnabled(true);
   instruction_input_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
-  object_search_input_->setEnabled(true);
-  object_search_button_->setEnabled(true);
   bev_click_clear_button_->setEnabled(false);
 }
 
@@ -877,39 +844,6 @@ void VlmApprovalPanel::rotateRight30()
   status_label_->setText("已请求右转 30°。");
 }
 
-void VlmApprovalPanel::findObject()
-{
-  const QString object_name = object_search_input_->text().trimmed();
-  if (object_name.isEmpty()) {
-    object_search_result_label_->setText(
-      "请先输入要查找的物体名称。");
-    status_label_->setText("物体名称不能为空。");
-    return;
-  }
-
-  bool has_pending_bev_target = false;
-  {
-    std::lock_guard<std::mutex> guard(bev_click_mutex_);
-    has_pending_bev_target = has_pending_bev_click_;
-  }
-  if (has_pending_bev_target) {
-    clearBevClick();
-  }
-
-  Json::Value payload;
-  payload["command"] = "find_object";
-  payload["object_name"] = object_name.toStdString();
-  Json::StreamWriterBuilder builder;
-  builder["indentation"] = "";
-  publishCommand(Json::writeString(builder, payload));
-
-  object_search_result_label_->setText(
-    QString("正在检查当前全景：“%1”…").arg(object_name));
-  status_label_->setText(
-    "先检查当前全景；找到目标或未找到后选中探索点，"
-    "都需要点击批准后才会移动。");
-}
-
 void VlmApprovalPanel::publishBevGoalMarker(
   double world_x,
   double world_y)
@@ -1379,13 +1313,11 @@ void VlmApprovalPanel::cancelAllTasks()
   approve_button_->setEnabled(false);
   instruction_input_->setEnabled(true);
   instruction_start_button_->setEnabled(true);
-  object_search_button_->setEnabled(true);
   bev_click_clear_button_->setEnabled(false);
 
   instruction_display_.clear();
   instruction_status_label_->setText("当前指令：无（已结束）");
   subtask_progress_label_->setText("当前子任务：无");
-  object_search_result_label_->setText("当前查找任务已结束。");
   setTaskStatusLabel("任务状态：已结束", "off");
   status_label_->setText(
     "已结束当前任务：VLM 决策、SCAN 目标和 BEV 航点均已取消，"
@@ -1780,17 +1712,6 @@ void VlmApprovalPanel::refreshStatus()
   const bool backup_request =
     approval_required &&
     root.get("action", "").asString() == "backup";
-  const bool object_search_status =
-    root.get("request_kind", "").asString() == "object_search" &&
-    root.isMember("object_search") &&
-    root["object_search"].isObject();
-  const bool object_search_exploration =
-    object_search_status &&
-    (root.get("search_kind", "").asString() == "exploration" ||
-     root["object_search"].get("search_kind", "").asString() ==
-       "exploration" ||
-     root.get("target_source", "").asString() ==
-       "object_search_exploration");
   approve_is_rotation_ = rotation_request;
   approve_is_backup_ = backup_request;
   approve_button_->setEnabled(approval_required);
@@ -1799,182 +1720,10 @@ void VlmApprovalPanel::refreshStatus()
     ? "批准并执行后退"
     : (rotation_request
       ? "批准并执行旋转"
-      : (object_search_status
-        ? (object_search_exploration
-          ? "批准并前往探索"
-          : "批准并前往观察")
-        : "批准并发送到 SCAN")));
-
-  if (object_search_status) {
-    const Json::Value & search = root["object_search"];
-    const QString query = QString::fromStdString(
-      search.get("query", "").asString());
-    const std::string state =
-      search.get("state", "").asString();
-    const bool has_exists =
-      search.isMember("exists") && search["exists"].isBool();
-    const bool exists =
-      has_exists && search["exists"].asBool();
-    const QString answer = QString::fromStdString(
-      search.get("answer", "").asString());
-    QString text;
-    std::string style =
-      "QLabel { background-color: #343a40; color: white; "
-      "padding: 4px; }";
-    if (state == "searching") {
-      text = QString("正在检查当前全景：“%1”…").arg(query);
-      style =
-        "QLabel { background-color: #1769aa; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (
-      !root.get("ok", false).asBool() ||
-      state == "invalid_response" ||
-      state == "error")
-    {
-      text = QString("查找失败：%1")
-        .arg(QString::fromStdString(
-          root.get("error", "未知错误").asString()));
-      style =
-        "QLabel { background-color: #9b2c2c; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (
-      object_search_exploration &&
-      approval_required)
-    {
-      text = QString(
-        "当前全景未找到“%1”：VLM 已在几何地图选择一个"
-        "可继续寻找的安全探索点。请确认后点击“批准并前往探索”。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #1769aa; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (
-      object_search_exploration &&
-      root.get("goal_publishing", false).asBool())
-    {
-      text = QString(
-        "已批准：机械狗正在前往“%1”的探索点；到达停稳后"
-        "会重新检查全景。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #1769aa; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (
-      state == "not_found_exploration_unavailable")
-    {
-      const QString reason = QString::fromStdString(
-        root.get("exploration_error", "当前没有可用探索点")
-          .asString());
-      text = QString(
-        "当前全景未找到“%1”，且暂时无法选择继续探索点：%2。")
-        .arg(query)
-        .arg(reason);
-      style =
-        "QLabel { background-color: #8a6d1d; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (has_exists && !exists) {
-      text = QString("不存在：当前全景中没有找到“%1”。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #8a6d1d; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (!has_exists) {
-      text = QString("无法确认：“%1”（%2）。")
-        .arg(query)
-        .arg(answer.isEmpty() ? QString("证据不足") : answer);
-      style =
-        "QLabel { background-color: #8a6d1d; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (
-      root.get("current_safe_observation", false).asBool() ||
-      root.get("target_source", "").asString() ==
-        "near_target_already_observed")
-    {
-      text = QString(
-        "已找到“%1”，当前已处于安全可达观测点，无需发送导航目标。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #218c3a; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (approval_required) {
-      text = QString(
-        "存在：已框出“%1”，安全观察点已映射到雷达地图。"
-        "请确认后点击“批准并前往观察”。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #218c3a; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (root.get("goal_publishing", false).asBool()) {
-      text = QString("已批准：机械狗正在前往“%1”的安全观察点。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #218c3a; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else if (!root.get("walkable", false).asBool()) {
-      text = QString(
-        "存在：已识别“%1”，但当前没有安全可达观察点；"
-        "未发送导航目标。")
-        .arg(query);
-      style =
-        "QLabel { background-color: #8a6d1d; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    } else {
-      text = QString("存在：已找到“%1”，等待批准。").arg(query);
-      style =
-        "QLabel { background-color: #218c3a; color: white; "
-        "font-weight: bold; padding: 4px; }";
-    }
-    object_search_result_label_->setText(text);
-    object_search_result_label_->setStyleSheet(
-      QString::fromStdString(style));
-  }
+      : "批准并发送到 SCAN"));
 
   std::ostringstream display;
-  if (object_search_status) {
-    display << object_search_result_label_->text().toStdString();
-    if (approval_required) {
-      display << (object_search_exploration
-        ? "\n继续探索点: ["
-        : "\n安全观察点: [");
-      if (
-        root.isMember("target_xyz") &&
-        root["target_xyz"].isArray())
-      {
-        for (Json::ArrayIndex index = 0;
-          index < root["target_xyz"].size() && index < 2; ++index)
-        {
-          if (index > 0) {
-            display << ", ";
-          }
-          display << root["target_xyz"][index].asFloat();
-        }
-      }
-      display << "]";
-      const Json::Value & observation =
-        root["observation_goal"];
-      if (
-        observation.isObject() &&
-        observation.isMember("target_world_xyz") &&
-        observation["target_world_xyz"].isArray())
-      {
-        display << "\n目标映射点: [";
-        const Json::Value & target =
-          observation["target_world_xyz"];
-        for (Json::ArrayIndex index = 0;
-          index < target.size() && index < 2; ++index)
-        {
-          if (index > 0) {
-            display << ", ";
-          }
-          display << target[index].asFloat();
-        }
-        display << "]";
-      }
-      if (root.isMember("reason")) {
-        display << "\n依据: " << root["reason"].asString();
-      }
-    }
-  } else if (root.get("backup_started", false).asBool()) {
+  if (root.get("backup_started", false).asBool()) {
     display << "正在后退 "
             << root.get("backup_distance_m", 0.0).asFloat()
             << " m（后方净距 "
@@ -2080,8 +1829,6 @@ void VlmApprovalPanel::refreshStatus()
             << "°。";
   } else if (root.get("action", "").asString() == "rotate_done") {
     display << "旋转完成，等待下一次 VLM 决策。";
-  } else if (object_search_status) {
-    // The object-search result was already rendered above.
   } else if (!root.get("ok", true).asBool()) {
     display << "VLM 查询失败: "
             << root.get("error", "unknown error").asString();

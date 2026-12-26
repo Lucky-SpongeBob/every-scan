@@ -44,7 +44,6 @@ private Q_SLOTS:
   void rotateRight30();
   void clearBevClick();
   void startInstructionNavigation();
-  void findObject();
   void cancelAllTasks();
   void refreshStatus();
 
@@ -94,9 +93,6 @@ private:
   QLineEdit * instruction_input_{nullptr};
   QLabel * instruction_status_label_{nullptr};
   QPushButton * instruction_start_button_{nullptr};
-  QLineEdit * object_search_input_{nullptr};
-  QPushButton * object_search_button_{nullptr};
-  QLabel * object_search_result_label_{nullptr};
   QTextEdit * subtask_output_{nullptr};
   QTextEdit * vlm_reasoning_output_{nullptr};
   QLabel * subtask_progress_label_{nullptr};

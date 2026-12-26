@@ -1169,9 +1169,20 @@ def _estimate_ground_reference(
         0.05,
         1.0 - vertical_fraction,
     )
-    best = int(np.argmax(score))
-    if float(vertical_fraction[best]) > 0.75:
+    # A large white wall can share its colour mode with the pale floor and
+    # make the single highest-scoring cluster look vertical.  Rejecting the
+    # entire panorama in that case left local BEV fusion without visual
+    # evidence indefinitely.  Keep the vertical-surface safeguard, but choose
+    # the best non-vertical mode instead of requiring the very first mode to
+    # pass.
+    eligible = np.flatnonzero(vertical_fraction <= 0.75)
+    if eligible.size == 0:
         return None
+    best = int(
+        eligible[
+            np.argmax(score[eligible])
+        ]
+    )
     selected = inverse == best
     return {
         "luminance": float(np.median(low[selected])),

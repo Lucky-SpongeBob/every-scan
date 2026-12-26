@@ -89,8 +89,11 @@ PANORAMA_FORWARD_OFFSET=${SCAN_PANORAMA_FORWARD_OFFSET:-0.0}
 PANORAMA_TARGET_MIN_CONFIDENCE=${SCAN_PANORAMA_TARGET_MIN_CONFIDENCE:-0.60}
 PANORAMA_TARGET_MAX_RANGE=${SCAN_PANORAMA_TARGET_MAX_RANGE:-15.0}
 PANORAMA_TARGET_STANDOFF=${SCAN_PANORAMA_TARGET_STANDOFF:-1.10}
-PANORAMA_TARGET_NEAR_DISTANCE=${SCAN_PANORAMA_TARGET_NEAR_DISTANCE:-3.0}
+PANORAMA_TARGET_NEAR_DISTANCE=${SCAN_PANORAMA_TARGET_NEAR_DISTANCE:-4.0}
 PANORAMA_TARGET_MIN_CLEARANCE=${SCAN_PANORAMA_TARGET_MIN_CLEARANCE:-0.70}
+PANORAMA_TARGET_CONFIRM=${SCAN_PANORAMA_TARGET_CONFIRM:-1}
+PANORAMA_TARGET_CONFIRM_WIDTH=${SCAN_PANORAMA_TARGET_CONFIRM_WIDTH:-1920}
+PANORAMA_TARGET_CONFIRM_JPEG_QUALITY=${SCAN_PANORAMA_TARGET_CONFIRM_JPEG_QUALITY:-92}
 API_BACKEND=${SCAN_VLM_API_BACKEND:-llama_cpp}
 API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
@@ -219,6 +222,8 @@ launcher=(
   --panorama-target-standoff-m "$PANORAMA_TARGET_STANDOFF"
   --panorama-target-near-distance-m "$PANORAMA_TARGET_NEAR_DISTANCE"
   --panorama-target-min-clearance-m "$PANORAMA_TARGET_MIN_CLEARANCE"
+  --panorama-target-confirm-image-width "$PANORAMA_TARGET_CONFIRM_WIDTH"
+  --panorama-target-confirm-jpeg-quality "$PANORAMA_TARGET_CONFIRM_JPEG_QUALITY"
   --fused-local-bev-topic "$FUSED_LOCAL_BEV_TOPIC"
   --fused-local-bev-size "$FUSED_LOCAL_BEV_SIZE"
   --fused-local-bev-display-size "$FUSED_LOCAL_BEV_DISPLAY_SIZE"
@@ -264,6 +269,11 @@ if [[ "$PANORAMA_ROAD_ENABLE" == "1" ]]; then
   launcher+=(--panorama-road-segmentation)
 else
   launcher+=(--no-panorama-road-segmentation)
+fi
+if [[ "$PANORAMA_TARGET_CONFIRM" == "1" ]]; then
+  :
+else
+  launcher+=(--disable-panorama-target-confirmation)
 fi
 launcher+=(--reasoning-effort "$REASONING_EFFORT")
 launcher+=(--thinking-max-tokens "$THINKING_MAX_TOKENS")
@@ -333,6 +343,13 @@ printf '全景上下文输入: %s（最大帧龄 %s 秒，VLM 宽度 %s px，JPE
 printf '全景停稳门控: 源时间晚于停稳确认后 %s 秒，至少 %s 个不同新帧\n' \
   "$PANORAMA_POST_SETTLE_MARGIN_S" \
   "$PANORAMA_POST_SETTLE_MIN_FRAMES"
+if [[ "$PANORAMA_TARGET_CONFIRM" == "1" ]]; then
+  printf '全景目标复核: 已开启（最大源宽度 %s px，JPEG %s）\n' \
+    "$PANORAMA_TARGET_CONFIRM_WIDTH" \
+    "$PANORAMA_TARGET_CONFIRM_JPEG_QUALITY"
+else
+  printf '全景目标复核: 关闭\n'
+fi
 if [[ -f "$PANORAMA_CALIBRATION" ]]; then
   printf '全景共享标定: %s\n' "$PANORAMA_CALIBRATION"
 else

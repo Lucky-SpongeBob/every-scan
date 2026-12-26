@@ -54,7 +54,6 @@ def test_cancel_all_tasks_clears_state_and_stops_all_motion_paths():
     calls = []
     node.clear_selection_state = lambda: calls.append("selection")
     node.clear_detected_target = lambda: calls.append("target")
-    node.clear_object_search_map_display = lambda: calls.append("search")
     node.publish_rotation_command = lambda value: calls.append(("rotation", value))
     node.publish_backup_command = lambda value: calls.append(("backup", value))
     node.publish_execution_pause = lambda value: calls.append(("pause", value))
@@ -84,7 +83,6 @@ def test_cancel_all_tasks_clears_state_and_stops_all_motion_paths():
     assert node.subtask_verification_busy is False
     assert "selection" in calls
     assert "target" in calls
-    assert "search" in calls
     assert calls.count(("rotation", 0.0)) >= 3
     assert calls.count(("backup", 0.0)) >= 3
     assert calls.count(("pause", False)) >= 1

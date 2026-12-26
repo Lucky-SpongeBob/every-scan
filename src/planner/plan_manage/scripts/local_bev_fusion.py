@@ -4040,18 +4040,24 @@ def build_fused_local_bev(
         )
         if local_z_m is not None:
             candidate["local_z_m"] = round(local_z_m, 4)
+    # Panorama RGB ground estimation is useful supporting evidence, but it is
+    # a heuristic and can reject a valid scene whose walls and floor share a
+    # neutral colour.  Local BEV and LiDAR remain mandatory; the calibrated
+    # SegFormer road mask is applied as a hard filter later in the pipeline.
     ready = (
         local_evidence["available"]
         and lidar_evidence["available"]
-        and panorama_evidence is not None
     )
     missing_evidence = []
     if not local_evidence["available"]:
         missing_evidence.append("local_bev")
     if not lidar_evidence["available"]:
         missing_evidence.append("lidar")
-    if panorama_evidence is None:
-        missing_evidence.append("panorama_visual_ground")
+    optional_missing_evidence = (
+        []
+        if panorama_evidence is not None
+        else ["panorama_visual_ground"]
+    )
     result = {
         "ready": ready,
         "size": size,
@@ -4064,6 +4070,10 @@ def build_fused_local_bev(
             else float(local_bev_range_m)
         ),
         "missing_sources": missing_evidence,
+        "missing_optional_evidence": optional_missing_evidence,
+        "panorama_visual_available": (
+            panorama_evidence is not None
+        ),
         "source_masks": source_masks,
         "candidate_algorithm": "astra_cluster_waypoints",
         "astra_observed_mask": astra_grid["observed"],

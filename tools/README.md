@@ -551,7 +551,7 @@ normalized panorama bounding box in the same VLM response and keeps that box
 on the live panorama overlay. Target distance is estimated first from current
 LiDAR points projected inside that panorama box, with the VLM's
 `estimated_distance_m` as fallback. Objects at or below
-`SCAN_PANORAMA_TARGET_NEAR_DISTANCE` (default `3.0 m`) are reported as already
+`SCAN_PANORAMA_TARGET_NEAR_DISTANCE` (default `4.0 m`) are reported as already
 found: the box remains visible, but no radar/global-BEV projection, `OBSERVE`
 goal or SCAN approval is created. This avoids the floor-ray error for nearby
 objects on desks and tables, where the box-bottom ray would otherwise pass
@@ -559,9 +559,9 @@ through the tabletop and intersect distant floor. For farther targets, the box
 bearing is combined with the measured range to place the ground footprint; a
 connected, collision-free route candidate is selected as the green
 `OBSERVE` goal, preferring a `1.10 m` standoff while enforcing at least
-`0.70 m` target clearance. This near-target completion rule applies to both
-the standalone object-search button and ordinary single-target autonomous
-navigation: once the requested object is visibly confirmed inside the safe
+`0.70 m` target clearance. This near-target completion rule applies to
+single-target autonomous navigation: once the requested object is visibly
+confirmed inside the safe
 observation range, the program ends autonomous navigation even if the model
 also returned another road point. Tune distance and clearance with
 `SCAN_PANORAMA_TARGET_STANDOFF` and
@@ -569,6 +569,28 @@ also returned another road point. Tune distance and clearance with
 controlled by `SCAN_PANORAMA_TARGET_MIN_CONFIDENCE` (default `0.60`) and
 `SCAN_PANORAMA_TARGET_MAX_RANGE` (default `15.0`). The existing RViz approval
 step still precedes publishing the SCAN goal.
+
+Before an autonomous VLM request, the node now waits for both post-settle
+panorama frames and a complete stationary candidate warm-up. The latter must
+reach `SCAN_FUSED_STABILITY_CONFIRM_FRAMES` (default `4`) consecutive current
+fusion frames; a stop reset, motion, or missing fusion source clears the
+counter. For single-object search instructions such as `找到饮水机`, the main
+three-image decision's object box is never trusted directly. A dedicated
+independent one-image panorama confirmation is always sent at the largest
+native source resolution up to `SCAN_PANORAMA_TARGET_CONFIRM_WIDTH`
+(default `1920`). The source image is never upscaled to invent detail. The
+confirmation prompt includes defining visible structures and likely
+confusers for common objects, such as requiring an outlet/tray/button or
+top-mounted water bottle for a water dispenser rather than accepting a door,
+cabinet, or refrigerator. A matching target
+inside `SCAN_PANORAMA_TARGET_NEAR_DISTANCE` ends autonomous navigation
+immediately; unrelated nearby objects and mismatched labels are ignored.
+Set `SCAN_PANORAMA_TARGET_CONFIRM=0` to disable the extra confirmation,
+and use `SCAN_PANORAMA_TARGET_CONFIRM_JPEG_QUALITY` (default `92`) to tune
+its encoding quality. A confirmed target box remains on the stationary
+panorama after mission completion; transient odometry-state changes do not
+clear it. The old box is cleared when the next autonomous task starts or a
+new movement goal is published.
 When the campus network cannot open new TCP connections directly to A4000, the
 stack maintains dedicated SSH tunnels. On the workstation, A4000 stitch input
 `19996` maps to `127.0.0.1:9998` and the panorama stream `19997` maps to

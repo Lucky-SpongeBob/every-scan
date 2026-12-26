@@ -19,6 +19,7 @@ from panorama_candidates import (  # noqa: E402
     load_panorama_calibration,
     panorama_bbox_to_local_at_range,
     panorama_bbox_to_local_ground,
+    panorama_ground_evidence,
     panorama_point_to_local_ground,
     panorama_road_mask_to_local_points,
     project_panorama_candidates,
@@ -819,3 +820,24 @@ def test_panorama_road_projection_rejects_upward_ray_pixels():
         projection["rejected_upward"]
     ) > 0
     assert projection["reason"]
+
+
+def test_ground_reference_skips_vertical_colour_mode():
+    image = np.full(
+        (480, 960, 3),
+        190,
+        dtype=np.uint8,
+    )
+    # The dominant grey also fills the area above the horizon and is rejected
+    # as a wall.  A smaller lower-only floor colour mode must remain eligible.
+    image[240:, :330] = (134, 141, 145)
+
+    evidence = panorama_ground_evidence(
+        image,
+        max_range_m=3.0,
+        camera_height_m=0.45,
+        horizon_fraction=0.5,
+    )
+
+    assert evidence is not None
+    assert np.count_nonzero(evidence["reachable"]) > 0
