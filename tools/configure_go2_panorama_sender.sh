@@ -108,15 +108,7 @@ raise SystemExit(0 if json.load(sys.stdin).get("streaming") else 1)
   fi
 fi
 
-if [[ "$a4000_streaming" == "1" ]] &&
-  [[ "$container_state" == "true" ]] &&
-  (( FORCE_RESTART == 0 )); then
-  printf '全景相机发送端运行正常，当前路径: %s:%s\n' \
-    "$current_host" "$current_port"
-  exit 0
-fi
-
-remote_port_open() {
+remote_tcp_port_open() {
   local host=$1
   local port=$2
   ssh "${ssh_options[@]}" "$GO2_HOST" \
@@ -124,14 +116,68 @@ remote_port_open() {
     >/dev/null 2>&1
 }
 
+remote_udp_port_listening() {
+  local host=$1
+  local port=$2
+  ssh "${ssh_options[@]}" "$GO2_HOST" \
+    "ss -H -lun | awk '{print \$4}' | grep -Eq '^${host//./\\.}:${port}$'" \
+    >/dev/null 2>&1
+}
+
+a4000_udp_port_listening() {
+  ssh -o BatchMode=yes -o ConnectTimeout=5 \
+    "$A4000_SSH_TARGET" \
+    "ss -H -lun | awk '{print \$4}' | grep -Eq ':${A4000_PORT}$'" \
+    >/dev/null 2>&1
+}
+
+go2_can_reach_a4000() {
+  ssh "${ssh_options[@]}" "$GO2_HOST" \
+    "ping -c 1 -W 1 $(printf '%q' "$A4000_HOST")" \
+    >/dev/null 2>&1
+}
+
 desired_host=""
 desired_port=""
 desired_route=""
-if remote_port_open "$A4000_HOST" "$A4000_PORT"; then
+direct_ready=0
+if a4000_udp_port_listening && go2_can_reach_a4000; then
+  direct_ready=1
+elif remote_tcp_port_open "$A4000_HOST" "$A4000_PORT"; then
+  direct_ready=1
+fi
+
+reverse_ready=0
+if remote_udp_port_listening "127.0.0.1" "$REVERSE_PORT" ||
+  remote_tcp_port_open "127.0.0.1" "$REVERSE_PORT"; then
+  reverse_ready=1
+fi
+
+current_route_preferred=0
+if [[ "$a4000_streaming" == "1" &&
+      "$container_state" == "true" &&
+      "$FORCE_RESTART" == "0" ]]; then
+  if (( direct_ready == 1 )); then
+    if [[ "$current_host" == "$A4000_HOST" &&
+          "$current_port" == "$A4000_PORT" ]]; then
+      current_route_preferred=1
+    fi
+  else
+    current_route_preferred=1
+  fi
+fi
+
+if (( current_route_preferred == 1 )); then
+  printf '全景相机发送端运行正常，当前路径: %s:%s\n' \
+    "$current_host" "$current_port"
+  exit 0
+fi
+
+if (( direct_ready == 1 )); then
   desired_host=$A4000_HOST
   desired_port=$A4000_PORT
   desired_route="校园网直连"
-elif remote_port_open "127.0.0.1" "$REVERSE_PORT"; then
+elif (( reverse_ready == 1 )); then
   desired_host="127.0.0.1"
   desired_port=$REVERSE_PORT
   desired_route="工作站反向 SSH 通道"
