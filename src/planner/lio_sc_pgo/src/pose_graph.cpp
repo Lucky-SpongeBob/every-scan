@@ -272,13 +272,32 @@ ScanCandidate PoseGraph::findLoopCandidate() const {
   if (keyframes_.empty()) { return ScanCandidate{false, 0, 0, 0.0, "empty"}; }
   if (scan_context_->size() != global_keyframes_.size()) { return ScanCandidate{false, 0, 0, 0.0, "history-mismatch"}; }
   const std::size_t active_begin = global_keyframes_.size() - keyframes_.size();
-  const auto result = scan_context_->detectLoopClosureID(global_keyframes_.size() - 1, active_begin);
-  if (result.first < 0) { return ScanCandidate{false, 0, 0, 0.0, "scan-not-found"}; }
-  const std::size_t offset = static_cast<std::size_t>(result.first);
-  if (offset >= global_keyframes_.size() - 1) {
-    return ScanCandidate{false, offset, 0, result.second, "out-of-window"};
+  const auto matches = scan_context_->detectLoopCandidates(
+      global_keyframes_.size() - 1, active_begin, 8);
+  if (matches.empty()) { return ScanCandidate{false, 0, 0, 0.0, "scan-not-found"}; }
+  const gtsam::Pose3 &query_pose = optimized_poses_.back();
+  for (const auto &match : matches) {
+    const std::size_t offset = match.history_index;
+    if (offset >= global_keyframes_.size() - 1 || offset < active_begin) { continue; }
+    const std::size_t active_offset = offset - active_begin;
+    if (active_offset >= optimized_poses_.size()) { continue; }
+    const gtsam::Pose3 &candidate_pose = optimized_poses_[active_offset];
+    const gtsam::Point3 delta =
+        candidate_pose.translation() - query_pose.translation();
+    const double horizontal_distance = std::hypot(delta.x(), delta.y());
+    if (config_.loop_max_predicted_distance_m > 0.0 &&
+        horizontal_distance > config_.loop_max_predicted_distance_m) {
+      continue;
+    }
+    return ScanCandidate{
+        true, offset, global_keyframes_[offset].index,
+        static_cast<double>(match.yaw_radians), {}};
   }
-  return ScanCandidate{true, offset, global_keyframes_[offset].index, static_cast<double>(result.second), {}};
+  return ScanCandidate{
+      false, matches.front().history_index,
+      global_keyframes_[matches.front().history_index].index,
+      static_cast<double>(matches.front().yaw_radians),
+      "candidate-too-far"};
 }
 ScanCandidate PoseGraph::findRelocalizationCandidate(const PointCloudPtr &query) const {
   if (scan_context_->size() != global_keyframes_.size()) { return ScanCandidate{false, 0, 0, 0.0, "history-mismatch"}; }

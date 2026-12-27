@@ -48,5 +48,13 @@ int main() {
   sensor_msgs::PointCloud2ConstIterator<float> filtered_z(filtered, "z");
   require(*filtered_x == 3.0f && *filtered_y == 4.0f && *filtered_z == 1.0f,
           "filtered cloud must preserve exact XYZ coordinates");
+  CloudFilterConfig range_filter;
+  range_filter.min_range_m = 0.5;
+  range_filter.max_range_m = 6.0;
+  range_filter.min_z_m = 0.0;
+  range_filter.max_z_m = 2.0;
+  const auto range_filtered = filterCloud(cloud, range_filter);
+  require(range_filtered.width == 1 && range_filtered.height == 1,
+          "metric range filter must remove points outside the configured annulus");
   return 0;
 }

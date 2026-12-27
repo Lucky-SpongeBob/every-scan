@@ -25,6 +25,7 @@ struct PoseGraphConfig {
   double odom_rotation_variance_per_rad2{2.5e-3};
   double loop_noise_variance{1e-4};
   double loop_cauchy_scale{1.0};
+  double loop_max_predicted_distance_m{4.0};
   double scan_context_lidar_height{0.22};
   double scan_context_max_radius{25.0};
   double scan_context_distance_threshold{0.30};

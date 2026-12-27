@@ -195,6 +195,10 @@ The displayable Geometric Global BEV subscribes directly to the fused dual-LiDAR
 topic `/LIO/clouds_lidar` (Mid-360 plus L1), transforms `body` points into the
 level `base` frame, and interpolates odometry at the cloud timestamp. It does
 not inherit inflation or stale obstacle cells from `/grid_map/occupancy`.
+Each sweep is range/height filtered and isolated elevated returns without local
+multi-point support are discarded before ray insertion. The bridge uses a
+`0.12 s` L1 freshness window so an older L1 sweep is not blended with a newer
+MID-360 pose while the robot is moving.
 Each fused LiDAR scan supplies hit updates for elevated obstacles and miss
 updates along free-space rays plus observed ground returns. Probabilities are
 clamped, allowing later free rays to clear temporary obstacles. The local BEV
@@ -208,6 +212,10 @@ observations before they are cleared. `cartographer_bev_map.py` contains this
 ROS-free mapping logic and `test_cartographer_bev_map.py` covers ray insertion,
 overlap preservation, completed-submap history, confidence-gated updates and
 stale-obstacle clearing.
+The bridge also forwards `/LIO/pose_reset_epoch`. When SC-PGO intentionally
+rebuilds FAST-LIO after loop recovery or relocalization, BEV clears only its
+cross-epoch odometry queue and seals the active local submap; completed global
+history stays in place and corrected post-reset scans are registered into it.
 For the VLM-facing geometric layers, cleaning runs at the `0.1 m` metric grid
 resolution: isolated elevated returns, short one-cell spurs and tiny
 disconnected obstacle fragments are suppressed, while continuous walls,

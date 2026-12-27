@@ -43,6 +43,8 @@ def test_task_cancel_is_forwarded_from_workstation_to_go2():
 def test_rviz_profile_includes_rendered_occupancy_and_inflation_maps():
     assert "/LIO/clouds_lidar" in SCAN_RVIZ_TOPICS
     assert "/LIO/odom_vehicle" in SCAN_RVIZ_TOPICS
+    assert "/LIO/pose_reset_epoch" in SCAN_RVIZ_TOPICS
+    assert "/LIO/pose_reset_epoch" in PRIORITY_FAST_TOPICS
     assert "/grid_map/occupancy" in SCAN_RVIZ_TOPICS
     assert "/grid_map/occupancy_inflate" in SCAN_RVIZ_TOPICS
 

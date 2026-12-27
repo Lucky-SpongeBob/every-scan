@@ -10,6 +10,7 @@ sys.path.insert(0, str(SCRIPTS))
 from cartographer_bev_map import (  # noqa: E402
     CartographerBEVMapper,
     IncrementalGlobalBEV,
+    filter_mapping_points,
     project_scan_to_local_view,
 )
 
@@ -42,6 +43,41 @@ def test_ray_insertion_marks_road_and_obstacle():
         int(round(center - 2.0 * pixels_per_m)),
         center,
     ] == 255
+
+
+def test_raw_mapping_filter_removes_range_height_and_isolated_returns():
+    wall = np.column_stack(
+        (
+            np.linspace(1.5, 3.0, 40),
+            np.full(40, 2.0),
+            np.full(40, 0.55),
+        )
+    )
+    ground = np.column_stack(
+        (
+            np.linspace(0.5, 4.0, 80),
+            np.linspace(-1.0, 1.0, 80),
+            np.full(80, -0.22),
+        )
+    )
+    noise = np.array(
+        [
+            [0.05, 0.0, 0.55],
+            [15.0, 0.0, 0.55],
+            [1.0, 1.0, 3.0],
+            [5.0, -4.0, 0.70],
+        ]
+    )
+    filtered, stats = filter_mapping_points(
+        np.vstack((wall, ground, noise)),
+        max_range_m=12.0,
+    )
+    assert filtered is not None
+    assert stats["reason"] == "accepted"
+    assert len(filtered) == len(wall) + len(ground)
+    assert not np.any(
+        np.all(np.isclose(filtered, [5.0, -4.0, 0.70]), axis=1)
+    )
 
 
 def test_local_pointcloud_projection_keeps_obstacles_behind_robot():
@@ -89,6 +125,31 @@ def test_recenter_preserves_overlapping_submap_cells():
     )
     assert inside[0]
     assert scores[0] == 2.5
+
+
+def test_pose_reset_seals_active_submap_without_deleting_history():
+    mapper = CartographerBEVMapper(
+        local_resolution=0.1,
+        local_size_m=6.0,
+        global_size_m=20.0,
+        ray_angle_bins=72,
+    )
+    scan = np.zeros((40, 3), dtype=np.float64)
+    scan[:20, 0] = 3.0
+    scan[:20, 2] = 0.0
+    scan[20:, 0] = 2.0
+    scan[20:, 2] = 0.5
+    assert mapper.insert_scan(scan, (0.0, 0.0, 0.1, 0.0))
+    assert mapper.reset_active_submap("test-epoch") is True
+    assert len(mapper.finished_submaps) == 1
+    assert mapper.local_grid is None
+    assert mapper.insert_scan(scan, (2.0, 0.0, 0.1, 0.0))
+    scores, inside = mapper.sample_global(
+        np.asarray([2.05]),
+        np.asarray([0.05]),
+    )
+    assert inside[0]
+    assert scores[0] >= mapper.occupied_threshold
 
 
 def test_miss_updates_can_clear_stale_obstacle():

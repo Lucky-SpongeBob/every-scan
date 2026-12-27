@@ -37,3 +37,15 @@ require_text(
   "${bridge_config}"
   "align_base_on_start: false"
   "lio_bridge must preserve the calibrated base alignment across restarts")
+require_text(
+  "${bridge_config}"
+  "secondary_cloud_max_age: 0.12"
+  "L1 fusion must reject sweeps that cannot be aligned to the current motion pose")
+require_text(
+  "${bridge_config}"
+  "cloud_min_range_m: 0.20"
+  "raw fused clouds must reject self-returns and metric outliers")
+require_text(
+  "${bridge_config}"
+  "cloud_max_range_m: 20.0"
+  "raw fused clouds must have a bounded observation range")

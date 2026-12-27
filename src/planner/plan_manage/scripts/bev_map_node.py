@@ -16,14 +16,20 @@ from bev_astar import plan_bev_path
 from cartographer_bev_map import (
     CartographerBEVMapper,
     IncrementalGlobalBEV,
+    filter_mapping_points,
 )
 from geometry_msgs.msg import Point, PoseStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import (
+    DurabilityPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from rclpy.time import Time
 from sensor_msgs.msg import Image, PointCloud2
-from std_msgs.msg import String
+from std_msgs.msg import String, UInt64
 from tf2_ros import Buffer, StaticTransformBroadcaster, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -520,6 +526,11 @@ class BevMapNode(Node):
         self.global_last_cloud_stamp = None
         self.global_last_update_result = {}
         self.global_incremental_status = {}
+        self.pose_reset_epoch = None
+        self.pose_reset_count = 0
+        self.pose_reset_pending = False
+        self.pose_reset_min_cloud_stamp_ns = None
+        self.pose_reset_status = {}
         self.pending_plan_goal = None
         self.global_path_world = None
         self.global_waypoints_world = None
@@ -539,6 +550,17 @@ class BevMapNode(Node):
             args.odom_topic,
             self.odom_callback,
             qos_profile_sensor_data,
+        )
+        reset_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(
+            UInt64,
+            args.pose_reset_epoch_topic,
+            self.pose_reset_callback,
+            reset_qos,
         )
         self.create_subscription(
             String,
@@ -619,6 +641,25 @@ class BevMapNode(Node):
         sample = self._odom_sample(message)
         with self.lock:
             self.latest_odom = message
+            if (
+                self.pose_reset_pending
+                and sample is not None
+            ):
+                self.pose_reset_pending = False
+                margin_ns = int(
+                    round(
+                        min(
+                            0.05,
+                            float(
+                                self.args.global_pose_max_skew_s
+                            ),
+                        )
+                        * 1e9
+                    )
+                )
+                self.pose_reset_min_cloud_stamp_ns = int(
+                    sample[0] - margin_ns
+                )
             if sample is not None:
                 if (
                     self.odom_history
@@ -645,6 +686,43 @@ class BevMapNode(Node):
                         self.odom_history[index] = sample
                     else:
                         self.odom_history.insert(index, sample)
+
+    def pose_reset_callback(self, message):
+        epoch = int(message.data)
+        with self.lock:
+            if self.pose_reset_epoch is None:
+                self.pose_reset_epoch = epoch
+                return
+            if epoch == self.pose_reset_epoch:
+                return
+            self.pose_reset_epoch = epoch
+            self.pose_reset_count += 1
+            self.pose_reset_pending = True
+            self.pose_reset_min_cloud_stamp_ns = None
+            # Never interpolate an observation across a coordinate
+            # discontinuity. The next odometry sample only establishes the
+            # timestamp baseline; historical global observations remain.
+            self.odom_history.clear()
+            self.latest_odom = None
+            self.latest_cloud = None
+            self.global_last_cloud_stamp = None
+            self.global_last_update_monotonic = None
+            self.pose_reset_status = {
+                "epoch": epoch,
+                "resets": int(self.pose_reset_count),
+                "history_preserved": True,
+            }
+        archived = False
+        if hasattr(self, "global_mapper"):
+            archived = self.global_mapper.reset_active_submap(
+                "pose-reset-%d" % epoch
+            )
+        self.get_logger().warning(
+            "LIO pose reset epoch %d: cleared cross-epoch odometry and "
+            "sealed the active local submap (archived=%s); historical "
+            "global BEV retained"
+            % (epoch, archived)
+        )
 
     def zoom_callback(self, message):
         command = message.data.strip().lower()
@@ -1038,6 +1116,18 @@ class BevMapNode(Node):
             history = list(
                 getattr(self, "odom_history", ())
             )
+            minimum_cloud_stamp_ns = getattr(
+                self,
+                "pose_reset_min_cloud_stamp_ns",
+                None,
+            )
+        cloud_stamp = _message_stamp_ns(cloud)
+        if (
+            cloud_stamp is not None
+            and minimum_cloud_stamp_ns is not None
+            and cloud_stamp < minimum_cloud_stamp_ns
+        ):
+            return None
         if fallback_pose is None and latest_odom is not None:
             anchor = self._pose_anchor(latest_odom)
             position = latest_odom.pose.pose.position
@@ -1057,7 +1147,6 @@ class BevMapNode(Node):
                 0.0,
             )
 
-        cloud_stamp = _message_stamp_ns(cloud)
         if cloud_stamp is None or not history:
             return tuple(float(value) for value in fallback_pose)
 
@@ -1245,6 +1334,50 @@ class BevMapNode(Node):
                 ),
             )
             return False
+        filtered_points, raw_filter = filter_mapping_points(
+            points_base,
+            min_range_m=float(
+                self.args.global_lidar_min_range_m
+            ),
+            max_range_m=float(
+                self.args.global_lidar_max_range_m
+            ),
+            ground_tolerance_m=float(
+                self.global_mapper.ground_tolerance
+            ),
+            obstacle_height_m=float(
+                self.global_mapper.obstacle_height
+            ),
+            max_height_m=float(
+                self.args.global_lidar_max_height_m
+            ),
+            support_cell_m=float(
+                getattr(
+                    self.args,
+                    "global_obstacle_support_cell_m",
+                    0.12,
+                )
+            ),
+            min_support_points=int(
+                getattr(
+                    self.args,
+                    "global_min_support_points",
+                    2,
+                )
+            ),
+            min_output_points=20,
+        )
+        if filtered_points is None:
+            self._record_global_update(
+                False,
+                reason=raw_filter.get(
+                    "reason",
+                    "raw_mapping_filter_rejected",
+                ),
+                raw_filter=dict(raw_filter),
+            )
+            return False
+        points_base = filtered_points
 
         mapper_pose = (
             pose[0],
@@ -1269,6 +1402,7 @@ class BevMapNode(Node):
                 getattr(cloud.header, "frame_id", "")
             ),
             cloud_stamp_ns=cloud_stamp,
+            raw_filter=dict(raw_filter),
             **dict(self.global_mapper.last_update),
         )
         return True
@@ -1871,6 +2005,9 @@ class BevMapNode(Node):
             incremental_status = dict(
                 self.global_incremental_status
             )
+            reset_epoch = self.pose_reset_epoch
+            reset_count = int(self.pose_reset_count)
+            reset_status = dict(self.pose_reset_status)
         global_meta = {
             "stamp": (
                 message.header.stamp.sec
@@ -1912,6 +2049,12 @@ class BevMapNode(Node):
                 "internal_global_history_retained": True,
             },
             "incremental_global": incremental_status,
+            "mapping_correction": {
+                "pose_reset_epoch": reset_epoch,
+                "pose_reset_count": reset_count,
+                "pose_reset": reset_status,
+                "history_preserved": True,
+            },
             "revision": int(self.global_mapper.revision),
             "last_update": update_result,
         }
@@ -2190,6 +2333,10 @@ def main():
         ),
     )
     parser.add_argument("--odom-topic", default="/LIO/odom_vehicle")
+    parser.add_argument(
+        "--pose-reset-epoch-topic",
+        default="/LIO/pose_reset_epoch",
+    )
     parser.add_argument("--image-topic", default="/bev_map/image")
     parser.add_argument(
         "--global-image-topic",
@@ -2235,6 +2382,16 @@ def main():
     )
     parser.add_argument(
         "--global-ray-angle-bins", type=int, default=720
+    )
+    parser.add_argument(
+        "--global-obstacle-support-cell-m",
+        type=float,
+        default=0.12,
+    )
+    parser.add_argument(
+        "--global-min-support-points",
+        type=int,
+        default=2,
     )
     parser.add_argument(
         "--global-focus-range-m",
@@ -2321,6 +2478,8 @@ def main():
         > args.global_map_size_m
         or args.global_lidar_max_height_m <= 0.25
         or args.global_ray_angle_bins < 72
+        or args.global_obstacle_support_cell_m <= 0.0
+        or args.global_min_support_points < 1
         or args.global_focus_range_m < 8.0
         or args.global_focus_range_m > args.global_map_size_m
         or args.global_corridor_half_width_m <= 0.2

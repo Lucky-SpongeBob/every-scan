@@ -282,24 +282,58 @@ void SCManager::popOldest(std::size_t count)
 std::pair<int, float> SCManager::detectLoopClosureID(
   std::size_t query_index, std::size_t history_begin)
 {
+  const std::vector<ScanContextMatch> candidates =
+    detectLoopCandidates(query_index, history_begin, 1);
+  if (candidates.empty())
+  {
+    return {-1, 0.0f};
+  }
+  return {
+    static_cast<int>(candidates.front().history_index),
+    candidates.front().yaw_radians};
+}
+
+std::vector<ScanContextMatch> SCManager::detectLoopCandidates(
+  std::size_t query_index,
+  std::size_t history_begin,
+  std::size_t max_candidates) const
+{
   if (query_index >= polarcontexts_.size() ||
     query_index >= ringkey_vectors_.size() ||
     query_index < static_cast<std::size_t>(exclude_recent_))
   {
-    return {-1, 0.0f};
+    return {};
   }
 
   const std::size_t history_count =
     query_index - static_cast<std::size_t>(exclude_recent_) + 1;
-  return detectLoopClosureIDForDescriptor(
+  return detectCandidatesForDescriptor(
     polarcontexts_[query_index],
     ringkey_vectors_[query_index],
-    history_begin, history_count);
+    history_begin,
+    history_count,
+    max_candidates);
 }
 
 std::pair<int, float> SCManager::detectLoopClosureIDForScan(
   const pcl::PointCloud<SCPointType> & scan,
   int exclude_recent) const
+{
+  const std::vector<ScanContextMatch> candidates =
+    detectLoopCandidatesForScan(scan, exclude_recent, 1);
+  if (candidates.empty())
+  {
+    return {-1, 0.0f};
+  }
+  return {
+    static_cast<int>(candidates.front().history_index),
+    candidates.front().yaw_radians};
+}
+
+std::vector<ScanContextMatch> SCManager::detectLoopCandidatesForScan(
+  const pcl::PointCloud<SCPointType> & scan,
+  int exclude_recent,
+  std::size_t max_candidates) const
 {
   const int excluded = exclude_recent < 0
     ? exclude_recent_
@@ -307,7 +341,7 @@ std::pair<int, float> SCManager::detectLoopClosureIDForScan(
   if (scan.empty() || excluded < 0 ||
     polarcontexts_.size() <= static_cast<std::size_t>(excluded))
   {
-    return {-1, 0.0f};
+    return {};
   }
 
   const Eigen::MatrixXd descriptor = makeScancontext(scan);
@@ -315,21 +349,27 @@ std::pair<int, float> SCManager::detectLoopClosureIDForScan(
     eig2stdvec(makeRingkeyFromScancontext(descriptor));
   const std::size_t history_count =
     polarcontexts_.size() - static_cast<std::size_t>(excluded);
-  return detectLoopClosureIDForDescriptor(
-    descriptor, query_key, 0, history_count);
+  return detectCandidatesForDescriptor(
+    descriptor,
+    query_key,
+    0,
+    history_count,
+    max_candidates);
 }
 
-std::pair<int, float> SCManager::detectLoopClosureIDForDescriptor(
+std::vector<ScanContextMatch> SCManager::detectCandidatesForDescriptor(
   const Eigen::MatrixXd & query_descriptor,
   const std::vector<float> & query_key,
   std::size_t history_begin,
-  std::size_t history_end) const
+  std::size_t history_end,
+  std::size_t max_candidates) const
 {
-  if (history_begin >= history_end ||
+  if (max_candidates == 0 ||
+    history_begin >= history_end ||
     history_end > polarcontexts_.size() ||
     history_end > ringkey_vectors_.size())
   {
-    return {-1, 0.0f};
+    return {};
   }
 
   KeyMat history_keys(
@@ -350,12 +390,11 @@ std::pair<int, float> SCManager::detectLoopClosureIDForDescriptor(
 
   const std::size_t found_count = result_set.size();
   if (found_count == 0) {
-    return {-1, 0.0f};
+    return {};
   }
 
-  double best_distance = std::numeric_limits<double>::infinity();
-  std::size_t best_index = 0;
-  int best_shift = 0;
+  std::vector<ScanContextMatch> matches;
+  matches.reserve(max_candidates);
   for (std::size_t candidate_idx = 0;
     candidate_idx < found_count; ++candidate_idx)
   {
@@ -364,25 +403,33 @@ std::pair<int, float> SCManager::detectLoopClosureIDForDescriptor(
     const auto match = distanceBtnScanContext(
       query_descriptor,
       polarcontexts_[history_index]);
-    if (match.first < best_distance) {
-      best_distance = match.first;
-      best_index = history_index;
-      best_shift = match.second;
+    if (std::isfinite(match.first) &&
+      match.first < distance_threshold_)
+    {
+      matches.push_back(ScanContextMatch{
+        history_index,
+        match.first,
+        static_cast<float>(
+          static_cast<double>(match.second) *
+          kUnitSectorAngleDegrees * kPi / 180.0)});
     }
   }
-
-  if (!std::isfinite(best_distance) ||
-    best_distance >= distance_threshold_)
+  std::sort(
+    matches.begin(),
+    matches.end(),
+    [](const ScanContextMatch & left, const ScanContextMatch & right)
+    {
+      if (left.distance != right.distance)
+      {
+        return left.distance < right.distance;
+      }
+      return left.history_index < right.history_index;
+    });
+  if (matches.size() > max_candidates)
   {
-    return {-1, 0.0f};
+    matches.resize(max_candidates);
   }
-
-  const float yaw_difference_radians = static_cast<float>(
-    static_cast<double>(best_shift) * kUnitSectorAngleDegrees *
-    kPi / 180.0);
-  return {
-    static_cast<int>(best_index),
-    yaw_difference_radians};
+  return matches;
 }
 
 std::size_t SCManager::size() const

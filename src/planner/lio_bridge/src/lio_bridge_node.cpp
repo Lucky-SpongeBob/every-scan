@@ -62,6 +62,8 @@ public:
     output_cloud_topic_ = declare_parameter<std::string>("output_cloud_topic", "/LIO/clouds_lidar");
     cloud_min_z_ = declare_parameter<double>("cloud_min_z", -std::numeric_limits<double>::infinity());
     cloud_max_z_ = declare_parameter<double>("cloud_max_z", std::numeric_limits<double>::infinity());
+    cloud_min_range_m_ = declare_parameter<double>("cloud_min_range_m", 0.20);
+    cloud_max_range_m_ = declare_parameter<double>("cloud_max_range_m", 20.0);
     output_frame_id_ = declare_parameter<std::string>("output_frame_id", "world");
     output_child_frame_id_ = declare_parameter<std::string>("output_child_frame_id", "base");
     velocity_config.window_sec = declare_parameter<double>("velocity_window_sec", 1.0);
@@ -93,6 +95,10 @@ public:
       throw std::invalid_argument("velocity and timestamp-gap parameters must be positive");
     }
     if (cloud_min_z_ >= cloud_max_z_) throw std::invalid_argument("cloud_min_z must be smaller than cloud_max_z");
+    if (!std::isfinite(cloud_min_range_m_) || !std::isfinite(cloud_max_range_m_) ||
+        cloud_min_range_m_ <= 0.0 || cloud_max_range_m_ <= cloud_min_range_m_) {
+      throw std::invalid_argument("cloud range limits must be finite and ordered");
+    }
     if (secondary_cloud_max_age_ <= 0.0) throw std::invalid_argument("secondary_cloud_max_age must be positive");
     if (health_timeout_sec_ <= 0.0 || max_pose_magnitude_m_ <= 0.0 || max_step_distance_m_ <= 0.0 ||
         max_step_speed_mps_ <= 0.0) {
@@ -548,7 +554,12 @@ private:
     uint64_t secondary_points = 0;
     if (secondary_cloud_enabled_ && mergeSecondaryCloud(*msg, fused, secondary_points)) { output = &fused; }
     if (std::isfinite(cloud_max_z_) || std::isfinite(cloud_min_z_)) {
-      filtered = filterCloudByZ(*output, cloud_min_z_, cloud_max_z_);
+      CloudFilterConfig filter_config;
+      filter_config.min_range_m = cloud_min_range_m_;
+      filter_config.max_range_m = cloud_max_range_m_;
+      filter_config.min_z_m = cloud_min_z_;
+      filter_config.max_z_m = cloud_max_z_;
+      filtered = filterCloud(*output, filter_config);
       output = &filtered;
     }
     const uint64_t point_count = static_cast<uint64_t>(output->width) * output->height;
@@ -651,6 +662,8 @@ private:
   std::string output_cloud_topic_;
   double cloud_min_z_;
   double cloud_max_z_;
+  double cloud_min_range_m_;
+  double cloud_max_range_m_;
   std::string output_frame_id_;
   std::string output_child_frame_id_;
   double health_timeout_sec_;

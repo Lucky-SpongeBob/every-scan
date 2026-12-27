@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -165,13 +166,24 @@ bool mergeClouds(const sensor_msgs::msg::PointCloud2 &primary, const sensor_msgs
   writeXyzIntensityCloud(primary.header, points, output);
   return true;
 }
-sensor_msgs::msg::PointCloud2 filterCloudByZ(const sensor_msgs::msg::PointCloud2 &input, double min_z, double max_z) {
+sensor_msgs::msg::PointCloud2 filterCloud(
+    const sensor_msgs::msg::PointCloud2 &input,
+    const CloudFilterConfig &config) {
   if (!hasXyz(input)) { return input; }
   std::vector<std::array<float, 4>> points;
   points.reserve(static_cast<std::size_t>(input.width) * input.height);
+  const double min_range_squared =
+      config.min_range_m * config.min_range_m;
+  const double max_range_squared =
+      config.max_range_m * config.max_range_m;
   try {
     forEachXyzIntensity(input, [&](float x, float y, float z, float intensity) {
-      if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && z >= min_z && z <= max_z) {
+      const double range_squared =
+          static_cast<double>(x) * x + static_cast<double>(y) * y;
+      if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+          range_squared >= min_range_squared &&
+          range_squared <= max_range_squared &&
+          z >= config.min_z_m && z <= config.max_z_m) {
         points.push_back({x, y, z, intensity});
       }
     });
@@ -179,5 +191,17 @@ sensor_msgs::msg::PointCloud2 filterCloudByZ(const sensor_msgs::msg::PointCloud2
   sensor_msgs::msg::PointCloud2 output;
   writeXyzIntensityCloud(input.header, points, output);
   return output;
+}
+
+sensor_msgs::msg::PointCloud2 filterCloudByZ(
+    const sensor_msgs::msg::PointCloud2 &input,
+    double min_z,
+    double max_z) {
+  CloudFilterConfig config;
+  config.min_range_m = 0.0;
+  config.max_range_m = std::numeric_limits<double>::infinity();
+  config.min_z_m = min_z;
+  config.max_z_m = max_z;
+  return filterCloud(input, config);
 }
 } // namespace lio_bridge

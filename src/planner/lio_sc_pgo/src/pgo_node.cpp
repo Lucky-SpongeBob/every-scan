@@ -6,6 +6,7 @@
 #include "recovery.hpp"
 #include "registration.hpp"
 #include "reporting.hpp"
+#include "scan_filter.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <atomic>
@@ -207,6 +208,8 @@ private:
     graph_config.scan_context_distance_threshold = declare_parameter<double>("scan_context_distance_threshold", 0.30);
     graph_config.scan_context_exclude_recent = declare_parameter<int>("scan_context_exclude_recent", 30);
     graph_config.loop_history_search_radius = declare_parameter<int>("loop_history_search_radius", 25);
+    graph_config.loop_max_predicted_distance_m =
+        declare_parameter<double>("loop_max_predicted_distance_m", 4.0);
     icp_voxel_size_ = declare_parameter<double>("icp_voxel_size", 0.4);
     const std::string registration_method = declare_parameter<std::string>("registration_method", "gicp");
     if (!parseRegistrationMethod(registration_method, icp_config_.method)) {
@@ -224,6 +227,10 @@ private:
         declare_parameter<int>("gicp_max_inner_iterations", 20);
     loop_fitness_score_threshold_ = declare_parameter<double>("loop_fitness_score_threshold", 0.05);
     loop_min_inlier_ratio_ = declare_parameter<double>("loop_min_inlier_ratio", 0.45);
+    loop_max_correction_translation_m_ =
+        declare_parameter<double>("loop_max_correction_translation_m", 2.0);
+    loop_max_correction_rotation_deg_ =
+        declare_parameter<double>("loop_max_correction_rotation_deg", 20.0);
     loop_detection_period_sec_ = declare_parameter<double>("loop_detection_period_sec", 1.0);
     LoopConsensusConfig loop_consensus_config;
     const int loop_consensus_count = declare_parameter<int>("loop_consensus_count", 2);
@@ -233,6 +240,11 @@ private:
         declare_parameter<double>("loop_consensus_translation_m", 0.20);
     loop_consensus_config.max_rotation_rad =
         declare_parameter<double>("loop_consensus_rotation_deg", 3.0) * kPi / 180.0;
+    loop_consensus_config.candidate_position_translation_m =
+        declare_parameter<double>("loop_consensus_candidate_distance_m", 1.0);
+    loop_consensus_config.candidate_position_rotation_rad =
+        declare_parameter<double>("loop_consensus_candidate_angle_deg", 20.0) *
+        kPi / 180.0;
     loop_consensus_.configure(loop_consensus_config);
     graph_config.prior_variance = declare_parameter<double>("prior_variance", 1e-12);
     graph_config.odom_translation_variance = declare_parameter<double>("odom_translation_variance", 1e-4);
@@ -242,6 +254,29 @@ private:
     graph_config.odom_rotation_variance_per_rad2 = declare_parameter<double>("odom_rotation_variance_per_rad2", 2.5e-3);
     graph_config.loop_noise_variance = declare_parameter<double>("loop_noise_variance", 1e-4);
     graph_config.loop_cauchy_scale = declare_parameter<double>("loop_cauchy_scale", 1.0);
+    mapping_scan_filter_config_.min_range_m =
+        declare_parameter<double>("mapping_min_range_m", 0.25);
+    mapping_scan_filter_config_.max_range_m = max_cloud_range_;
+    mapping_scan_filter_config_.min_z_m =
+        declare_parameter<double>("mapping_min_z_m", -0.55);
+    mapping_scan_filter_config_.max_z_m =
+        declare_parameter<double>("mapping_max_z_m", 2.5);
+    mapping_scan_filter_config_.min_points =
+        static_cast<std::size_t>(
+            declare_parameter<int>("mapping_min_points", 100));
+    mapping_scan_filter_config_.azimuth_bins =
+        declare_parameter<int>("mapping_azimuth_bins", 60);
+    mapping_scan_filter_config_.min_occupied_azimuth_bins =
+        declare_parameter<int>(
+            "mapping_min_occupied_azimuth_bins", 12);
+    mapping_scan_filter_config_.scan_context_lidar_height =
+        graph_config.scan_context_lidar_height;
+    mapping_scan_filter_config_.min_elevated_height_m =
+        declare_parameter<double>(
+            "mapping_min_elevated_height_m", 0.25);
+    mapping_scan_filter_config_.min_elevated_points =
+        static_cast<std::size_t>(
+            declare_parameter<int>("mapping_min_elevated_points", 30));
     input_timeout_sec_ = declare_parameter<double>("input_timeout_sec", 0.6);
     max_input_position_m_ = declare_parameter<double>("max_input_position_m", 1000.0);
     max_input_step_m_ = declare_parameter<double>("max_input_step_m", 3.0);
@@ -282,8 +317,18 @@ private:
         icp_config_.transformation_epsilon <= 0.0 || icp_config_.euclidean_fitness_epsilon <= 0.0 ||
         icp_config_.gicp_correspondence_randomness < 2 || icp_config_.gicp_max_inner_iterations <= 0 ||
         loop_fitness_score_threshold_ <= 0.0 || loop_min_inlier_ratio_ < 0.0 || loop_min_inlier_ratio_ > 1.0 ||
+        graph_config.loop_max_predicted_distance_m < 0.0 ||
+        loop_max_correction_translation_m_ <= 0.0 || loop_max_correction_rotation_deg_ <= 0.0 ||
         loop_detection_period_sec_ <= 0.0) {
       throw std::invalid_argument("invalid ICP or loop parameters");
+    }
+    if (mapping_scan_filter_config_.min_range_m <= 0.0 ||
+        mapping_scan_filter_config_.max_range_m <= mapping_scan_filter_config_.min_range_m ||
+        mapping_scan_filter_config_.max_z_m <= mapping_scan_filter_config_.min_z_m ||
+        mapping_scan_filter_config_.min_points == 0 ||
+        mapping_scan_filter_config_.min_occupied_azimuth_bins < 1 ||
+        mapping_scan_filter_config_.min_elevated_points == 0) {
+      throw std::invalid_argument("invalid raw mapping scan filter parameters");
     }
     if (graph_config.prior_variance <= 0.0 || graph_config.odom_translation_variance <= 0.0 ||
         graph_config.odom_rotation_variance <= 0.0 || graph_config.odom_translation_variance_per_m2 < 0.0 ||
@@ -674,8 +719,15 @@ private:
     parsed->width = static_cast<std::uint32_t>(parsed->points.size());
     parsed->height = 1;
     parsed->is_dense = parsed_xyz.is_dense;
-    parsed = cropRange(*parsed, max_cloud_range_);
-    if (parsed->empty()) { return; }
+    const MappingScanFilterResult mapping_filter =
+        filterMappingScan(*parsed, mapping_scan_filter_config_);
+    const bool mapping_scan_informative = mapping_filter.accepted;
+    PointCloud::Ptr observation_cloud =
+        mapping_scan_informative
+            ? mapping_filter.cloud
+            : cropRange(*parsed, max_cloud_range_);
+    if (!observation_cloud || observation_cloud->empty()) { return; }
+    parsed = observation_cloud;
     bool keyframe_added = false;
     bool relocalization_required = false;
     {
@@ -694,6 +746,7 @@ private:
             cloud_stamp_sec <= last_observation_->cloud_stamp_sec) {
           return;
         }
+        if (!mapping_scan_informative) { return; }
         const PointCloud::Ptr anchor_cloud = voxelFilter(parsed, keyframe_voxel_size_);
         if (anchor_cloud->empty()) { return; }
         const gtsam::Pose3 anchor_pose = reset_request_->anchor_pose;
@@ -715,7 +768,8 @@ private:
         invalidateTrackingLocked();
       }
       if (!anchored_new_session) {
-        bool should_make_keyframe = graph_->activeEmpty();
+        bool should_make_keyframe =
+            graph_->activeEmpty() && mapping_scan_informative;
         if (last_observation_) {
           const double dt = stamp_sec - last_observation_->stamp_sec;
           const PoseDelta step = poseDelta(last_observation_->pose, raw_pose);
@@ -739,6 +793,7 @@ private:
                 from_last_keyframe.translation >= keyframe_distance_ ||
                 from_last_keyframe.rotation >= keyframe_angle_deg_ * kPi / 180.0;
           }
+          if (!mapping_scan_informative) { should_make_keyframe = false; }
         }
         if (recovery_.isRunning()) {
           if (should_make_keyframe) {
@@ -937,6 +992,7 @@ private:
       }
       if (!candidate.valid) {
         loop_consensus_.reset();
+        last_loop_decision_ = candidate.failure.empty() ? "candidate-rejected" : candidate.failure;
         return;
       }
       candidate_index = candidate.keyframe_index;
@@ -961,7 +1017,8 @@ private:
     return voxelFilter(keyframe_cloud, icp_voxel_size_);
   }
   bool snapshotLoopClouds(std::uint64_t generation, std::size_t candidate_index, std::size_t query_index,
-                          gtsam::Pose3 &predicted_relative, PointCloud::Ptr &source, PointCloud::Ptr &target) {
+                          gtsam::Pose3 &predicted_relative, gtsam::Pose3 &candidate_pose,
+                          PointCloud::Ptr &source, PointCloud::Ptr &target) {
     SubmapView submap;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -971,6 +1028,7 @@ private:
         return false;
       }
     }
+    candidate_pose = submap.candidate_pose;
     source = icpSource(source);
     target = buildSubmapCloud(submap);
     return !source->empty() && !target->empty();
@@ -978,9 +1036,14 @@ private:
   void verifyAndAddLoop(std::uint64_t generation, std::size_t candidate_index, std::size_t query_index,
                         double yaw_radians) {
     gtsam::Pose3 predicted_relative;
+    gtsam::Pose3 candidate_pose;
     PointCloud::Ptr source;
     PointCloud::Ptr target;
-    if (!snapshotLoopClouds(generation, candidate_index, query_index, predicted_relative, source, target)) { return; }
+    if (!snapshotLoopClouds(
+            generation, candidate_index, query_index,
+            predicted_relative, candidate_pose, source, target)) {
+      return;
+    }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       ++icp_attempts_;
@@ -991,6 +1054,12 @@ private:
         alignment.accepted ? poseDelta(predicted_relative, alignment.relative_pose) : PoseDelta{};
     const gtsam::Pose3 consensus_residual =
         alignment.accepted ? predicted_relative.between(alignment.relative_pose) : gtsam::Pose3();
+    const bool correction_too_large =
+        alignment.accepted &&
+        (residual.translation > loop_max_correction_translation_m_ ||
+         residual.rotation >
+             loop_max_correction_rotation_deg_ * kPi / 180.0);
+    bool relocalization_requested = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       if (!recovery_.isRunning() || generation != graph_generation_ ||
@@ -1008,7 +1077,8 @@ private:
         return;
       }
       const LoopConsensusResult consensus =
-          loop_consensus_.observe(candidate_index, query_index, consensus_residual);
+          loop_consensus_.observe(
+              candidate_index, query_index, consensus_residual, candidate_pose);
       last_loop_decision_ = consensus.decision;
       if (!consensus.confirmed) {
         RCLCPP_DEBUG(get_logger(),
@@ -1020,11 +1090,32 @@ private:
         return;
       }
       loop_consensus_.reset();
-      graph_->queueLoop(candidate_index, query_index, alignment.relative_pose, alignment.covariance);
-      ++accepted_loops_total_;
       last_loop_yaw_deg_ = yaw_radians * 180.0 / kPi;
       last_loop_residual_translation_m_ = residual.translation;
       last_loop_residual_rotation_deg_ = residual.rotation * 180.0 / kPi;
+      if (correction_too_large) {
+        last_loop_decision_ = "relocalization-required";
+        relocalization_requested = requestRecoveryLocked(
+            "consistent loop correction exceeded local bound: " +
+            std::to_string(residual.translation) + " m / " +
+            std::to_string(residual.rotation * 180.0 / kPi) + " deg");
+        if (!relocalization_requested) { return; }
+      } else {
+        graph_->queueLoop(
+            candidate_index, query_index, alignment.relative_pose,
+            alignment.covariance);
+        ++accepted_loops_total_;
+      }
+    }
+    if (relocalization_requested) {
+      RCLCPP_WARN(
+          get_logger(),
+          "Verified SC loop %zu <-> %zu requires global relocalization: "
+          "residual %.3f m / %.1f deg",
+          candidate_index, query_index, residual.translation,
+          residual.rotation * 180.0 / kPi);
+      wakeLoopWorker();
+      return;
     }
     RCLCPP_INFO(get_logger(),
                 "Accepted confirmed SC loop %zu <-> %zu: yaw shift %.1f deg, "
@@ -1252,7 +1343,10 @@ private:
   IcpRegistrationConfig icp_config_;
   double loop_fitness_score_threshold_{0.05};
   double loop_min_inlier_ratio_{0.45};
+  double loop_max_correction_translation_m_{2.0};
+  double loop_max_correction_rotation_deg_{20.0};
   double loop_detection_period_sec_{1.0};
+  MappingScanFilterConfig mapping_scan_filter_config_;
   LoopConsensusGate loop_consensus_;
   bool persistent_map_load_enabled_{false};
   bool persistent_map_save_enabled_{false};

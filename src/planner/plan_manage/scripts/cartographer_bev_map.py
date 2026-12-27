@@ -28,6 +28,108 @@ def estimate_ground_z(points_z):
     return float(values[int(np.argmax(counts))])
 
 
+def filter_mapping_points(
+    points,
+    *,
+    min_range_m=0.25,
+    max_range_m=12.0,
+    ground_tolerance_m=0.14,
+    obstacle_height_m=0.20,
+    max_height_m=1.60,
+    support_cell_m=0.12,
+    min_support_points=2,
+    min_output_points=20,
+):
+    """Filter one raw mapping sweep before any BEV or ray update.
+
+    Invalid coordinates, radial outliers, below-floor returns and ceilings are
+    removed first.  Elevated returns without local spatial support are then
+    discarded: this suppresses single-ray noise and small moving artifacts
+    while continuous walls and furniture surfaces retain their dense cells.
+    """
+    values = np.asarray(points, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 3:
+        return None, {"reason": "invalid_shape"}
+    valid = np.isfinite(values).all(axis=1)
+    values = values[valid]
+    if values.shape[0] == 0:
+        return None, {"reason": "no_finite_points"}
+    ranges = np.hypot(values[:, 0], values[:, 1])
+    range_valid = (
+        (ranges >= float(min_range_m))
+        & (ranges <= float(max_range_m))
+    )
+    values = values[range_valid]
+    if values.shape[0] < int(min_output_points):
+        return None, {"reason": "too_few_points_after_range_filter"}
+    ground_z = estimate_ground_z(values[:, 2])
+    if ground_z is None or not math.isfinite(ground_z):
+        return None, {"reason": "ground_unavailable"}
+    height_valid = (
+        (values[:, 2] >= ground_z - 0.25)
+        & (values[:, 2] <= ground_z + float(max_height_m))
+    )
+    values = values[height_valid]
+    if values.shape[0] < int(min_output_points):
+        return None, {"reason": "too_few_points_after_height_filter"}
+    ground = (
+        np.abs(values[:, 2] - ground_z)
+        <= float(ground_tolerance_m)
+    )
+    obstacle = values[:, 2] > ground_z + float(obstacle_height_m)
+    keep = ground.copy()
+    supported_cells = 0
+    if np.any(obstacle):
+        obstacle_indices = np.flatnonzero(obstacle)
+        cell_size = max(0.02, float(support_cell_m))
+        cells = np.floor(
+            values[obstacle_indices, :2] / cell_size
+        ).astype(np.int64)
+        unique_cells, inverse, counts = np.unique(
+            cells,
+            axis=0,
+            return_inverse=True,
+            return_counts=True,
+        )
+        supported = set()
+        for cell, count in zip(unique_cells, counts):
+            if int(count) < int(min_support_points):
+                continue
+            cell_x, cell_y = int(cell[0]), int(cell[1])
+            supported.add((cell_x, cell_y))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    supported.add((cell_x + dx, cell_y + dy))
+        cell_support = np.array(
+            [
+                (int(cell[0]), int(cell[1])) in supported
+                for cell in cells
+            ],
+            dtype=bool,
+        )
+        achieved = np.unique(inverse[cell_support])
+        supported_cells = int(achieved.size)
+        supported_indices = obstacle_indices[cell_support]
+        keep[supported_indices] = True
+    output = values[keep]
+    if output.shape[0] < int(min_output_points):
+        return None, {"reason": "too_few_points_after_outlier_filter"}
+    stats = {
+        "reason": "accepted",
+        "input_points": int(np.asarray(points).shape[0]),
+        "output_points": int(output.shape[0]),
+        "ground_z": round(float(ground_z), 4),
+        "ground_points": int(np.count_nonzero(ground)),
+        "obstacle_points": int(
+            np.count_nonzero(output[:, 2] > ground_z + float(obstacle_height_m))
+        ),
+        "supported_obstacle_cells": supported_cells,
+        "min_range_m": float(min_range_m),
+        "max_range_m": float(max_range_m),
+    }
+    return output, stats
+
+
 def project_scan_to_local_view(
     points_body,
     sensor_pose,
@@ -623,6 +725,29 @@ class CartographerBEVMapper:
             "local_hit_cells": local_hits,
             "local_recentered": bool(recentered),
             "changed_cells": changed_cells,
+        }
+        return True
+
+    def reset_active_submap(self, reason="pose-reset"):
+        """Seal the current local grid after a coordinate discontinuity.
+
+        Historical submaps stay in the global composite.  A fresh active grid
+        is then created from post-reset scans, so observations from two
+        incompatible local frames are never recentered into one another.
+        """
+        if self.local_grid is None:
+            return False
+        old_bounds = self._grid_active_bounds(self.local_grid)
+        if old_bounds is not None:
+            self.finished_submaps.append(self.local_grid)
+            self.finished_submap_bounds.append(old_bounds)
+        self.local_grid = None
+        self._active_bounds = None
+        self.revision += 1
+        self.last_update = {
+            "pose_reset": True,
+            "reason": str(reason),
+            "archived_submaps": len(self.finished_submaps),
         }
         return True
 

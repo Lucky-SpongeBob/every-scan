@@ -25,17 +25,23 @@ lio_sc_pgo:
     keyframe_voxel_size: 0.4
     max_cloud_range: 25.0
     # Fixed-lag bound for keyframe clouds, Scan Context, and the GTSAM graph.
-    max_keyframes: 500
-    max_global_keyframes: 2000
+    # 1000 keyframes cover roughly 500 m at the default 0.5 m spacing.
+    # ISAM2 adds these incrementally; compaction still bounds long sessions.
+    max_keyframes: 1000
+    max_global_keyframes: 4000
 
     # Go2 body-frame cloud is about 0.22 m above the floor.
     scan_context_lidar_height: 0.22
     scan_context_max_radius: 25.0
-    scan_context_distance_threshold: 0.30
-    scan_context_exclude_recent: 30
+    scan_context_distance_threshold: 0.28
+    scan_context_exclude_recent: 40
 
     # Public SC-PGO ICP settings.
     loop_history_search_radius: 25
+    # Scan Context can return several visually similar corridors. Re-rank and
+    # reject any historical keyframe more than this far from the pose-graph
+    # prediction unless global relocalization is explicitly in progress.
+    loop_max_predicted_distance_m: 4.0
     icp_voxel_size: 0.4
     # GICP uses local surface covariance for loop/relocalization alignment.
     # If it cannot produce an accepted result, the verified point-to-point
@@ -51,14 +57,23 @@ lio_sc_pgo:
     icp_transformation_epsilon: 1.0e-6
     icp_euclidean_fitness_epsilon: 1.0e-6
     # Mean squared nearest-neighbour error over inliers, in m^2.
-    loop_fitness_score_threshold: 0.05
-    loop_min_inlier_ratio: 0.45
+    loop_fitness_score_threshold: 0.03
+    loop_min_inlier_ratio: 0.55
+    # A local loop should only remove accumulated drift, never teleport the
+    # robot between visually similar parts of the building. Larger corrections
+    # must pass the independent live-scan relocalization path.
+    loop_max_correction_translation_m: 2.0
+    loop_max_correction_rotation_deg: 20.0
     # Require independent keyframes to report the same loop correction before
     # adding a factor to GTSAM. This rejects one-frame symmetric-corridor
     # matches while still allowing count=1 for controlled diagnostics.
-    loop_consensus_count: 2
+    loop_consensus_count: 3
     loop_consensus_translation_m: 0.20
     loop_consensus_rotation_deg: 3.0
+    # Adjacent keyframes from the same revisited area are valid consensus
+    # observations; requiring one exact historical index drops real loops.
+    loop_consensus_candidate_distance_m: 1.0
+    loop_consensus_candidate_angle_deg: 20.0
     # Also used as the retry period while stationary relocalization is required.
     loop_detection_period_sec: 1.0
 
@@ -77,14 +92,18 @@ lio_sc_pgo:
     max_input_step_m: 3.0
     max_input_gap_sec: 2.0
     input_timeout_sec: 0.6
-    pose_reset_translation_m: 0.25
-    pose_reset_rotation_deg: 5.0
+    pose_reset_translation_m: 0.12
+    pose_reset_rotation_deg: 3.0
 
     # A correction larger than the continuity gate freezes corrected output
     # until a live scan relocalizes against the frozen historical submap.
     relocalization_enabled: true
-    relocalization_fitness_threshold: 0.04
-    relocalization_min_inlier_ratio: 0.55
+    # Startup relocalization compares a frozen live scan against the persisted
+    # global map. That map is older and sparser than ordinary loop targets, so
+    # the inlier ratio remains strict while the fitness gate allows its observed
+    # 0.049-0.051 registration residual without relaxing ordinary loops.
+    relocalization_fitness_threshold: 0.055
+    relocalization_min_inlier_ratio: 0.58
     relocalization_consensus_count: 2
     relocalization_consensus_translation_m: 0.20
     relocalization_consensus_rotation_deg: 3.0
@@ -93,3 +112,15 @@ lio_sc_pgo:
     relocalization_stationary_rotation_deg: 1.5
     relocalization_stationary_chassis_speed_mps: 0.05
     chassis_speed_max_age_sec: 0.30
+
+    # Filter raw Mid-360 geometry before creating keyframes or descriptors.
+    # Removes sensor-end outliers, ceilings and degenerate ground-only scans
+    # that otherwise create false Scan Context matches in long corridors.
+    mapping_min_range_m: 0.25
+    mapping_min_z_m: -0.55
+    mapping_max_z_m: 2.5
+    mapping_min_points: 100
+    mapping_azimuth_bins: 60
+    mapping_min_occupied_azimuth_bins: 12
+    mapping_min_elevated_height_m: 0.25
+    mapping_min_elevated_points: 30

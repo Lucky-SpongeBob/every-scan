@@ -230,6 +230,8 @@ def _global_node(
         global_corridor_half_width_m=0.95,
         global_corridor_obstacle_margin_m=0.30,
         global_corridor_directional_length_m=1.20,
+        global_obstacle_support_cell_m=0.12,
+        global_min_support_points=2,
         map_robot_clearance_m=0.42,
     )
     node.global_mapper = CartographerBEVMapper(
@@ -259,6 +261,11 @@ def _global_node(
     node.global_last_cloud_stamp = None
     node.global_last_update_result = {}
     node.global_incremental_status = {}
+    node.pose_reset_epoch = 0
+    node.pose_reset_count = 0
+    node.pose_reset_pending = False
+    node.pose_reset_min_cloud_stamp_ns = None
+    node.pose_reset_status = {}
     return node
 
 
@@ -344,6 +351,35 @@ def test_global_bev_requires_confirmation_and_free_rays_clear_stale_back_obstacl
     )
     assert inside[0]
     assert cleared[0] <= node.global_mapper.free_threshold
+
+
+def test_pose_reset_archives_active_submap_and_rejects_cross_epoch_cloud():
+    node = _global_node()
+    scan = _ground_scan((2.0, 0.0))
+    assert node.global_mapper.insert_scan(scan, (0.0, 0.0, 0.0, 0.0))
+    node.odom_history.append((5_000_000_000, 0.0, 0.0, 0.0, 0.0))
+    messages = []
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda message: messages.append(message)
+    )
+
+    node.pose_reset_callback(SimpleNamespace(data=1))
+
+    assert node.pose_reset_epoch == 1
+    assert node.pose_reset_count == 1
+    assert node.pose_reset_pending is True
+    assert not node.odom_history
+    assert node.global_mapper.local_grid is None
+    assert len(node.global_mapper.finished_submaps) == 1
+    assert messages
+
+    node.pose_reset_pending = False
+    node.pose_reset_min_cloud_stamp_ns = 6_000_000_000
+    node.odom_history.append((6_000_000_000, 0.0, 0.0, 0.0, 0.0))
+    stale = _pointcloud(scan, frame_id="base", stamp_ns=5_500_000_000)
+    current = _pointcloud(scan, frame_id="base", stamp_ns=6_100_000_000)
+    assert node._pose_for_cloud(stale, (0.0, 0.0, 0.0)) is None
+    assert node._pose_for_cloud(current, (0.0, 0.0, 0.0)) is not None
 
 
 def test_global_layers_render_finished_history_with_clean_metric_masks():

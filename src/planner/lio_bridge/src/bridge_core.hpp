@@ -67,5 +67,14 @@ struct CloudTransform {
 bool mergeClouds(const sensor_msgs::msg::PointCloud2 &primary, const sensor_msgs::msg::PointCloud2 &secondary,
                  const CloudTransform &secondary_transform, sensor_msgs::msg::PointCloud2 &output,
                  std::uint64_t &secondary_point_count);
+struct CloudFilterConfig {
+  double min_range_m{0.20};
+  double max_range_m{20.0};
+  double min_z_m{-0.45};
+  double max_z_m{1.0};
+};
+sensor_msgs::msg::PointCloud2 filterCloud(
+    const sensor_msgs::msg::PointCloud2 &input,
+    const CloudFilterConfig &config);
 sensor_msgs::msg::PointCloud2 filterCloudByZ(const sensor_msgs::msg::PointCloud2 &input, double min_z, double max_z);
 } // namespace lio_bridge

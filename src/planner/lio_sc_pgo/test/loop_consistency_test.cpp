@@ -40,5 +40,16 @@ int main() {
   result = gate.observe(11, 104, residual);
   require(!result.confirmed && result.observations == 1,
           "a duplicate query keyframe must not confirm a loop");
+
+  gate.reset();
+  const gtsam::Pose3 candidate_a(
+      gtsam::Rot3(), gtsam::Point3(4.0, 2.0, 0.0));
+  const gtsam::Pose3 candidate_b(
+      gtsam::Rot3(), gtsam::Point3(4.25, 2.0, 0.0));
+  result = gate.observe(20, 200, residual, candidate_a);
+  require(!result.confirmed, "nearby-place consensus must start pending");
+  result = gate.observe(21, 201, residual, candidate_b);
+  require(result.confirmed && result.observations == 2,
+          "adjacent keyframes at the same physical place must share consensus");
   return 0;
 }

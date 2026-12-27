@@ -104,5 +104,37 @@ int main(int argc, char **argv) {
   require(recovery_candidate.valid,
           "recovery must retain a candidate when history is shorter than exclude_recent");
 
+  PoseGraphConfig gated_loop_config;
+  gated_loop_config.max_active_keyframes = 8;
+  gated_loop_config.max_global_keyframes = 16;
+  gated_loop_config.scan_context_exclude_recent = 2;
+  gated_loop_config.loop_max_predicted_distance_m = 0.50;
+  PoseGraph gated_loop_graph(gated_loop_config);
+  const std::vector<double> far_positions{0.0, 0.5, 1.0, 2.0, 5.0, 10.0};
+  for (const double position : far_positions) {
+    const gtsam::Pose3 pose(
+        gtsam::Rot3(), gtsam::Point3(position, 0.0, 0.0));
+    require(gated_loop_graph.addKeyframe(pose, small_cloud),
+            "spatially gated keyframe insertion should succeed");
+  }
+  const ScanCandidate distant =
+      gated_loop_graph.findLoopCandidate();
+  require(!distant.valid && distant.failure == "candidate-too-far",
+          "a visually similar corridor far from the graph prediction must be rejected");
+
+  PoseGraph nearby_loop_graph(gated_loop_config);
+  const std::vector<double> nearby_positions{
+      0.0, 0.20, 0.40, 0.30, 0.20, 0.10};
+  for (const double position : nearby_positions) {
+    const gtsam::Pose3 pose(
+        gtsam::Rot3(), gtsam::Point3(position, 0.0, 0.0));
+    require(nearby_loop_graph.addKeyframe(pose, small_cloud),
+            "nearby keyframe insertion should succeed");
+  }
+  const ScanCandidate nearby =
+      nearby_loop_graph.findLoopCandidate();
+  require(nearby.valid,
+          "a loop candidate close to the graph prediction must remain eligible");
+
   return 0;
 }

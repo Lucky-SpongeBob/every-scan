@@ -36,7 +36,7 @@ from geometry_msgs.msg import (
 )
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import JointState, PointCloud2
-from std_msgs.msg import Bool, Float32, String
+from std_msgs.msg import Bool, Float32, String, UInt64
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
@@ -79,6 +79,12 @@ UPLINK = [
     Topic("/tf", "tf2_msgs/msg/TFMessage", TFMessage, "tf"),
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
+    Topic(
+        "/LIO/pose_reset_epoch",
+        "std_msgs/msg/UInt64",
+        UInt64,
+        "latched",
+    ),
     Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
     Topic(
         BATTERY_TOPIC,
@@ -163,6 +169,7 @@ PRIORITY_FAST_TOPICS = frozenset(
         "/tf",
         "/tf_static",
         "/LIO/odom_vehicle",
+        "/LIO/pose_reset_epoch",
         BATTERY_TOPIC,
         "/planning/navigation_status",
     }
@@ -173,6 +180,7 @@ SCAN_RVIZ_TOPICS = frozenset(
         "/tf",
         "/tf_static",
         "/LIO/odom_vehicle",
+        "/LIO/pose_reset_epoch",
         BATTERY_TOPIC,
         "/planning/navigation_status",
         "/LIO/clouds_lidar",

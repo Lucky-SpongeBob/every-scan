@@ -38,7 +38,7 @@ def generate_launch_description():
         "drift_settle_after_reset_sec": "4.0",
         "secondary_cloud_enabled": "true",
         "secondary_cloud_topic": "/utlidar/cloud_base",
-        "secondary_cloud_max_age": "0.20",
+        "secondary_cloud_max_age": "0.12",
         "secondary_transform_x": "0.068127",
         "secondary_transform_y": "-0.025234",
         "secondary_transform_z": "-0.076623",

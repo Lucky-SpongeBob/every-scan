@@ -36,7 +36,8 @@ add_executable(lio_sc_pgo_node
   src/map_store.cpp
   src/pose_graph.cpp
   src/registration.cpp
-  src/reporting.cpp)
+  src/reporting.cpp
+  src/scan_filter.cpp)
 target_include_directories(lio_sc_pgo_node PRIVATE
   ${PCL_INCLUDE_DIRS}
   ${GTSAM_INCLUDE_DIR})
@@ -119,6 +120,20 @@ if(BUILD_TESTING)
     target_link_options(test_registration PRIVATE "-Wl,--disable-new-dtags")
   endif()
   add_test(NAME registration COMMAND test_registration)
+
+  add_executable(test_scan_filter
+    test/scan_filter_test.cpp
+    src/scan_filter.cpp)
+  target_include_directories(test_scan_filter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PCL_INCLUDE_DIRS}
+    ${GTSAM_INCLUDE_DIR})
+  target_link_libraries(test_scan_filter gtsam ${PCL_LIBRARIES})
+  if(UNIX)
+    target_link_options(test_scan_filter PRIVATE "-Wl,--disable-new-dtags")
+  endif()
+  add_test(NAME scan_filter COMMAND test_scan_filter)
 
   add_executable(test_map_store
     test/map_store_test.cpp

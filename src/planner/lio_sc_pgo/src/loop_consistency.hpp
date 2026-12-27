@@ -11,6 +11,9 @@ struct LoopConsensusConfig {
   std::size_t confirmations{2};
   double max_translation_m{0.20};
   double max_rotation_rad{3.0 * 3.14159265358979323846 / 180.0};
+  double candidate_position_translation_m{1.0};
+  double candidate_position_rotation_rad{
+      20.0 * 3.14159265358979323846 / 180.0};
 };
 
 struct LoopConsensusResult {
@@ -31,6 +34,11 @@ public:
   void reset();
   LoopConsensusResult observe(std::size_t candidate_index, std::size_t query_index,
                               const gtsam::Pose3 &residual_pose);
+  LoopConsensusResult observe(
+      std::size_t candidate_index,
+      std::size_t query_index,
+      const gtsam::Pose3 &residual_pose,
+      const std::optional<gtsam::Pose3> &candidate_pose);
   std::size_t pendingCount() const noexcept { return pending_.has_value() ? pending_->observations : 0; }
 
 private:
@@ -40,6 +48,7 @@ private:
     std::size_t last_query_index{0};
     std::size_t observations{0};
     gtsam::Pose3 first_residual;
+    std::optional<gtsam::Pose3> candidate_pose;
   };
 
   LoopConsensusConfig config_;
