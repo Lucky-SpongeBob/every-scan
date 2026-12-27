@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
+import pytest
 from builtin_interfaces.msg import Time
 from std_msgs.msg import Header
 
@@ -77,6 +78,8 @@ from vlm_pixel_shadow import (  # noqa: E402
     parse_panorama_target_response,
     parse_panorama_target_detection,
     plan_agent_candidate_global_route,
+    return_to_origin_completion_status,
+    return_to_origin_request,
     select_exploration_route_decision,
     semantic_target_matches_instruction,
     snap_panorama_point_to_mask,
@@ -2275,6 +2278,161 @@ def test_panorama_road_candidate_maps_through_calibration_and_bev():
     assert candidate["global_plan_waypoints"]
 
 
+def test_panorama_road_candidate_uses_fused_candidate_anchor_alignment():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_vlm_image_width=360,
+        panorama_road_min_range_m=0.35,
+        panorama_road_anchor_bandwidth_m=2.5,
+        panorama_road_anchor_max_residual_m=1.5,
+        panorama_road_anchor_max_correction_m=0.9,
+        panorama_road_anchor_min_count=1,
+        geometric_click_min_range_m=0.35,
+        geometric_click_max_range_m=5.5,
+        geometric_click_clearance_m=0.28,
+        geometric_click_semantic_clearance_m=0.50,
+        geometric_click_snap_max_m=1.25,
+        global_plan_robot_radius_m=0.12,
+        frame_id="world",
+        distance_frame="body",
+    )
+    node.panorama_calibration = _test_panorama_calibration()
+    # A ten-centimetre ground-height error creates the same kind of mapping
+    # drift as a slightly stale ground estimate in the live stack.
+    node.latest_fused_ground_height_m = -0.35
+    node.panorama_road_mask_for_frame = lambda *_args, **_kwargs: (
+        (_ for _ in ()).throw(
+            AssertionError("captured VLM mask must be reused")
+        )
+    )
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    selected_true = np.array([2.35, -0.72], dtype=np.float64)
+    selected_u, selected_v, valid = project_body_points_to_panorama(
+        node.panorama_calibration,
+        np.array([selected_true[0], selected_true[1], -0.45]).reshape(
+            1, 3
+        ),
+        360,
+        180,
+    )
+    assert bool(valid[0])
+    panorama_x = float(selected_u[0] / 360.0)
+    panorama_y = float(selected_v[0] / 179.0)
+    snapshot = {
+        "image": np.zeros((180, 360, 3), dtype=np.uint8),
+        "header": header,
+        "age_s": 0.05,
+    }
+    road_mask = np.zeros((180, 360), dtype=bool)
+    pixel_x = int(round(panorama_x * 359))
+    pixel_y = int(round(panorama_y * 179))
+    road_mask[
+        pixel_y - 3 : pixel_y + 4,
+        pixel_x - 3 : pixel_x + 4,
+    ] = True
+
+    alignment_candidates = []
+    for candidate_id, point in enumerate(
+        (
+            (2.15, -0.20),
+            (2.05, -1.10),
+            (1.15, 0.25),
+        ),
+        start=1,
+    ):
+        u, v, anchor_valid = project_body_points_to_panorama(
+            node.panorama_calibration,
+            np.array([point[0], point[1], -0.45]).reshape(1, 3),
+            360,
+            180,
+        )
+        assert bool(anchor_valid[0])
+        alignment_candidates.append(
+            {
+                "id": candidate_id,
+                "candidate_source": "astra_kmeans",
+                "fusion_confidence": 0.95,
+                "forward_m": point[0],
+                "left_m": point[1],
+                "local_z_m": -0.45,
+                "panorama_x": float(u[0] / 360.0),
+                "panorama_y": float(v[0] / 179.0),
+            }
+        )
+
+    def fake_world_mapping(
+        forward,
+        left,
+        stamp,
+        max_distance_m=None,
+    ):
+        return np.array([float(forward), float(left), 0.0]), {
+            "panorama_forward_m": round(float(forward), 3),
+            "panorama_left_m": round(float(left), 3),
+            "tf_latest": False,
+            "ground_source": "ground_plane",
+            "robot_origin": [0.0, 0.0, 0.0],
+            "target_distance_m": round(
+                math.hypot(float(forward), float(left)),
+                3,
+            ),
+        }
+
+    node.panorama_target_to_world = fake_world_mapping
+    masks = {
+        "walkable": np.ones((100, 100), dtype=np.uint8) * 255,
+        "obstacle": np.zeros((100, 100), dtype=np.uint8),
+        "unknown": np.zeros((100, 100), dtype=np.uint8),
+    }
+    layout = {
+        "map_rect": [0, 0, 100, 100],
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "view_range_m": 10.0,
+        "robot_x": 0.0,
+        "robot_y": 0.0,
+        "robot_yaw": 0.0,
+        "robot_z": 0.0,
+    }
+    candidate, error = node.resolve_panorama_road_candidate(
+        {
+            "route_source": "panorama_road",
+            "panorama_x": panorama_x,
+            "panorama_y": panorama_y,
+        },
+        snapshot,
+        masks,
+        layout,
+        [],
+        road_mask_override=road_mask,
+        alignment_candidates=alignment_candidates,
+    )
+
+    assert error == ""
+    assert candidate is not None
+    alignment = candidate["panorama_candidate_alignment"]
+    assert alignment["used_anchor_count"] == 3
+    assert alignment["used_candidate_ids"] == [1, 2, 3]
+    assert alignment["reason"] == "aligned_with_fused_candidates"
+    raw_xy = np.asarray(alignment["raw_local_xy"], dtype=np.float64)
+    aligned_xy = np.asarray(
+        alignment["corrected_local_xy"],
+        dtype=np.float64,
+    )
+    assert np.linalg.norm(aligned_xy - selected_true) < np.linalg.norm(
+        raw_xy - selected_true
+    )
+    assert candidate["forward_m"] == pytest.approx(
+        aligned_xy[0],
+        abs=2e-3,
+    )
+    assert candidate["left_m"] == pytest.approx(
+        aligned_xy[1],
+        abs=2e-3,
+    )
+
+
 def test_front_camera_query_overlay_uses_shared_candidate_ids():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.args = SimpleNamespace(frame_id="world")
@@ -2563,6 +2721,9 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         fallback_decision=None,
         confirmation_decision=None,
         include_candidates=True,
+        navigation_instruction="找到有编号的椅子并靠近",
+        previous_mission_start_pose=None,
+        session_start_pose=None,
     ):
         node = VlmPixelShadow.__new__(VlmPixelShadow)
         node.lock = threading.Lock()
@@ -2630,7 +2791,11 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             [panorama_candidate] if include_candidates else []
         )
         node.selection_mode = "agent"
-        node.navigation_instruction = "找到有编号的椅子并靠近"
+        node.navigation_instruction = navigation_instruction
+        node.previous_mission_start_pose = (
+            previous_mission_start_pose
+        )
+        node.session_start_pose = session_start_pose
         node.mission_start_pose = None
         node.instruction_tasks = []
         node.subtask_index = -1
@@ -2808,11 +2973,14 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             "global_plan_length_m": 2.5,
             "global_plan_message": "ok",
         }
-        node.resolve_panorama_road_candidate = (
-            lambda *_args, **_kwargs: (
-                dict(road_candidate),
-                "",
+        def fake_resolve_panorama_road_candidate(*args, **kwargs):
+            node.last_resolver_alignment_candidates = kwargs.get(
+                "alignment_candidates"
             )
+            return dict(road_candidate), ""
+
+        node.resolve_panorama_road_candidate = (
+            fake_resolve_panorama_road_candidate
         )
         node.ground_plane = lambda: (
             np.asarray([0.0, 0.0, 1.0]),
@@ -2971,6 +3139,10 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         road_node.selected_panorama_target["candidate_id"]
         == "ROAD"
     )
+    assert [
+        item["id"]
+        for item in road_node.last_resolver_alignment_candidates
+    ] == [5]
 
     _, near_target_result, calls = run_query(
         "geometric",
@@ -3334,6 +3506,21 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         unavailable_fallback["selection_fallback"]["used"]
         is False
     )
+
+    _, return_result, calls = run_query(
+        "geometric",
+        navigation_instruction="回到一开始出发的地方",
+        previous_mission_start_pose=(0.50, 0.50, 0.0),
+        session_start_pose=(0.50, 0.50, 0.0),
+    )
+    assert calls == 1
+    assert return_result["mission_complete"] is True
+    assert return_result["action"] == "mission_complete"
+    assert (
+        return_result["mission_completion_source"]
+        == "return_to_origin_tolerance"
+    )
+    assert return_result["return_to_origin"]["within_tolerance"] is True
 
     _, forced_result, calls = run_query(
         "geometric",
@@ -3813,6 +4000,140 @@ def test_single_target_instruction_skips_decomposition():
     assert result["decompose"] is False
     assert result["subtasks"] == []
     assert result["reason"] == "单一目标，不需要拆分"
+
+
+def test_return_to_origin_accepts_nearby_area_not_exact_pose():
+    subtask = {
+        "task": "沿着历史轨迹向反方向移动，寻找最初的出发位置",
+        "success": "已回到出发点附近并停稳",
+    }
+    instruction = "回到一开始出发的地方"
+
+    assert return_to_origin_request(subtask, instruction) is True
+    assert (
+        return_to_origin_request(
+            {
+                "task": "走到走廊尽头",
+                "success": "在墙前安全停稳",
+            },
+            instruction,
+        )
+        is False
+    )
+    status = return_to_origin_completion_status(
+        (-1.02, -0.12, 2.4),
+        subtask,
+        instruction,
+        previous_mission_start_pose=(0.44, 0.19, -0.1),
+        session_start_pose=(0.50, 0.10, 0.0),
+        accept_radius_m=1.8,
+    )
+
+    assert status["applicable"] is True
+    assert status["reference_source"] == "previous_mission_start"
+    assert status["distance_m"] == pytest.approx(1.493, abs=2e-3)
+    assert status["within_tolerance"] is True
+
+    too_far = return_to_origin_completion_status(
+        (-2.50, 1.50, 0.0),
+        subtask,
+        instruction,
+        previous_mission_start_pose=(0.44, 0.19, 0.0),
+        accept_radius_m=1.8,
+    )
+    assert too_far["within_tolerance"] is False
+    assert too_far["reason"] == "outside_return_start_tolerance"
+
+
+def test_direct_return_mission_finishes_before_vlm_observation_gate():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        agent_return_start_accept_radius_m=1.8,
+    )
+    node.auto_active = True
+    node.busy = False
+    node.rotation_active = False
+    node.backup_active = False
+    node.pending_rotation = None
+    node.pending_backup = None
+    node.subtask_index = -1
+    node.instruction_tasks = []
+    node.auto_action = "goal"
+    node.navigation_instruction = "回到一开始出发的地方"
+    node.previous_mission_start_pose = (0.44, 0.19, 0.0)
+    node.session_start_pose = (0.50, 0.10, 0.0)
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(
+                    x=-1.02,
+                    y=-0.12,
+                    z=0.0,
+                ),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.finish_auto = MagicMock()
+    node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
+
+    completed = node.complete_return_origin_mission_if_ready(
+        "stationary",
+        1.0,
+    )
+
+    assert completed is True
+    node.finish_auto.assert_called_once()
+    assert node.finish_auto.call_args.kwargs["completed"] is True
+    assert "距参考起点 1.49 米" in node.finish_auto.call_args.args[0]
+
+
+def test_programmatic_cancel_stops_scan_without_cancelling_completed_mission():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.navigation_cancel_pub = MagicMock()
+    node.cancel_all_tasks = MagicMock()
+
+    assert node.publish_navigation_cancel() is True
+    node.navigation_cancel_pub.publish.assert_called_once()
+    node.task_cancel_callback(SimpleNamespace(data=True))
+    node.cancel_all_tasks.assert_not_called()
+
+    node.task_cancel_callback(SimpleNamespace(data=True))
+    node.cancel_all_tasks.assert_called_once_with()
+
+
+def test_completed_autonomous_mission_cancels_active_scan_execution():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.auto_action_started_at = 1.0
+    node.auto_action = "goal"
+    node.auto_message = ""
+    node.mission_completed = False
+    node.auto_rotation_count = 0
+    node.auto_rotation_total_deg = 0.0
+    node.auto_rotation_anchor = None
+    node.navigation_cancel_pub = MagicMock()
+    node.publish_auto_status = MagicMock()
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+
+    node.finish_auto("任务完成", completed=True)
+
+    assert node.mission_completed is True
+    assert node.auto_active is False
+    node.navigation_cancel_pub.publish.assert_called_once()
+    assert node.navigation_cancel_pub.publish.call_args.args[0].data is True
 
 
 def test_multi_stage_instruction_is_decomposed_and_normalized():
@@ -6202,7 +6523,114 @@ def test_subtask_verification_uses_all_three_core_observations():
     assert "GEOMETRIC GLOBAL BEV" in images[1]["label"]
     assert "PANORAMA" in images[2]["label"]
     assert "几何图和全景必须联合判断" in prompt
-    assert "三张图必须相互支持后才能判定完成" in prompt
+    assert "返回历史固定位置时" in prompt
+
+
+def test_subtask_verification_completes_near_return_start():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        vlm_image_width=64,
+        vlm_jpeg_quality=80,
+        front_wall_stop_distance=0.8,
+        front_min_safe_distance=0.45,
+        agent_return_start_accept_radius_m=1.8,
+    )
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    subtask = {
+        "task": "沿着历史轨迹向反方向移动，寻找最初的出发位置",
+        "success": "已经回到最初的出发位置附近并停稳",
+        "completed": False,
+    }
+    node.latest_image = np.zeros((32, 64, 3), dtype=np.uint8)
+    node.latest_image_header = header
+    node.navigation_instruction = "回到一开始出发的地方"
+    node.subtask_start_pose = (5.0, 3.0, 0.0)
+    node.previous_mission_start_pose = (0.44, 0.19, -0.1)
+    node.session_start_pose = (0.50, 0.10, 0.0)
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(
+                    x=-1.02,
+                    y=-0.12,
+                    z=0.0,
+                ),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    w=1.0,
+                ),
+            )
+        )
+    )
+    node.instruction_tasks = [subtask]
+    node.front_clearance = lambda: {"distance_m": 0.50}
+    node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
+    node.snapshot_vlm_bev = lambda: {
+        "candidates": [],
+        "semantic_objects": [],
+        "using_hsgm": True,
+    }
+
+    def fake_global(
+        images,
+        snapshot,
+        reference_stamp,
+        **kwargs
+    ):
+        images.append(
+            {
+                "label": "IMAGE 2 GEOMETRIC GLOBAL BEV",
+                "jpeg": b"geometry",
+            }
+        )
+        return {
+            "geometry_number": 2,
+            "semantic_number": None,
+            "panorama_number": 3,
+            "prompt_block": "返回起点时依据距离容差和停稳状态判断。",
+        }
+
+    def fake_panorama(
+        images,
+        reference_stamp,
+        candidates=None,
+        **kwargs
+    ):
+        images.append(
+            {
+                "label": "IMAGE 3 PANORAMA",
+                "jpeg": b"panorama",
+            }
+        )
+        return "全景说明", []
+
+    node.append_autonomous_global_bev_observations = fake_global
+    node.append_vlm_panorama = fake_panorama
+    with patch(
+        "vlm_pixel_shadow.query_json",
+        return_value={
+            "completed": False,
+            "bev_structure_matches": False,
+            "target_object_visible": False,
+            "confidence": 0.75,
+            "reason": "尚未精确重合",
+        },
+    ) as query_mock:
+        result = node.verify_subtask_completion(0, subtask)
+
+    assert result["completed"] is True
+    assert result["vlm_completed"] is False
+    assert result["completion_override"] == (
+        "return_to_origin_tolerance"
+    )
+    assert result["return_to_origin"]["within_tolerance"] is True
+    assert "已进入出发区域附近" in result["reason"]
+    prompt = query_mock.call_args[0][1]
+    assert "允许进入其 1.80 米范围内" in prompt
+    assert "必须判定 completed=true" in prompt
 
 
 def test_selected_target_is_drawn_on_semantic_and_geometric_bevs():

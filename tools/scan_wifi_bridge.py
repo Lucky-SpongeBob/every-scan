@@ -128,12 +128,12 @@ UPLINK = [
         1.0,
         True,
     ),
-    Topic("/grid_map/sliding_map_bbox", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/goal_point", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/global_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/optimal_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/quad_0/path", "nav_msgs/msg/Path", Path, "reliable", 0.20),
+    Topic("/grid_map/sliding_map_bbox", "visualization_msgs/msg/Marker", Marker, "reliable", 0.50),
+    Topic("/goal_point", "visualization_msgs/msg/Marker", Marker, "reliable", 0.50),
+    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.50),
+    Topic("/global_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.50),
+    Topic("/optimal_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.50),
+    Topic("/quad_0/path", "nav_msgs/msg/Path", Path, "reliable", 0.50),
 ]
 
 DOWNLINK = [
@@ -153,9 +153,20 @@ DOWNLINK = [
 
 TYPE_MAP = {topic.type_name: topic.message_cls for topic in UPLINK + DOWNLINK}
 HEAVY_TOPIC_NAMES = frozenset(
-    topic.name for topic in UPLINK if topic.message_cls is PointCloud2
+    topic.name
+    for topic in UPLINK
+    if topic.message_cls in (PointCloud2, Path, Marker)
 )
 UDP_HEAVY_TOPIC_NAMES = frozenset({"/LIO/clouds_lidar"})
+PRIORITY_FAST_TOPICS = frozenset(
+    {
+        "/tf",
+        "/tf_static",
+        "/LIO/odom_vehicle",
+        BATTERY_TOPIC,
+        "/planning/navigation_status",
+    }
+)
 SCAN_RVIZ_TOPICS = frozenset(
     {
         "/robot_description",
@@ -201,6 +212,10 @@ TOPIC_PROFILES = {
 
 def is_heavy_topic(topic):
     return topic in HEAVY_TOPIC_NAMES
+
+
+def is_priority_fast_topic(topic):
+    return topic in PRIORITY_FAST_TOPICS
 
 
 EncodedFrame = collections.namedtuple(
@@ -371,6 +386,24 @@ def tune_udp_socket(sock):
             pass
 
 
+def tune_tcp_socket(sock):
+    """Keep control links responsive and detect truly dead peers."""
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for option_name, value in (
+        ("TCP_KEEPIDLE", 10),
+        ("TCP_KEEPINTVL", 3),
+        ("TCP_KEEPCNT", 3),
+    ):
+        option = getattr(socket, option_name, None)
+        if option is None:
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError:
+            pass
+
+
 class ClientSession:
     def __init__(self, conn, peer, subscriptions=None):
         self.conn = conn
@@ -378,6 +411,7 @@ class ClientSession:
         self.subscriptions = subscriptions
         self.stop_event = threading.Event()
         self._condition = threading.Condition()
+        self._priority_pending = collections.OrderedDict()
         self._fast_pending = collections.OrderedDict()
         self._heavy_pending = collections.OrderedDict()
         self._fast_burst = 0
@@ -394,9 +428,12 @@ class ClientSession:
         with self._condition:
             if self.stop_event.is_set():
                 return
-            pending = (
-                self._heavy_pending if frame.heavy else self._fast_pending
-            )
+            if frame.heavy:
+                pending = self._heavy_pending
+            elif is_priority_fast_topic(frame.topic):
+                pending = self._priority_pending
+            else:
+                pending = self._fast_pending
             pending[frame.topic] = frame
             pending.move_to_end(frame.topic)
             self._condition.notify()
@@ -404,13 +441,22 @@ class ClientSession:
     def pop(self, timeout):
         with self._condition:
             if (
-                not self._fast_pending
+                not self._priority_pending
+                and not self._fast_pending
                 and not self._heavy_pending
                 and not self.stop_event.is_set()
             ):
                 self._condition.wait(timeout)
-            if not self._fast_pending and not self._heavy_pending:
+            if (
+                not self._priority_pending
+                and not self._fast_pending
+                and not self._heavy_pending
+            ):
                 return None
+            # Odometry, TF and battery must never sit behind RViz markers or
+            # a long planner path in the TCP writer.
+            if self._priority_pending:
+                return self._priority_pending.popitem(last=False)[1]
             send_fast = bool(self._fast_pending) and (
                 not self._heavy_pending
                 or self._fast_burst < self._fast_burst_limit
@@ -444,6 +490,7 @@ class ClientSession:
     def close(self):
         self.stop_event.set()
         with self._condition:
+            self._priority_pending.clear()
             self._fast_pending.clear()
             self._heavy_pending.clear()
             self._condition.notify_all()
@@ -753,8 +800,7 @@ class ServerNode(Node):
 
 
 def serve_connection(conn, peer, node, allowed_topics=None):
-    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    tune_tcp_socket(conn)
     conn.settimeout(10.0)
     node.get_logger().info("Wi-Fi client connected: %s" % (peer,))
     try:
@@ -1049,6 +1095,8 @@ class ClientNode(Node):
         self._send_lock = threading.Lock()
         self._publisher_lock = threading.Lock()
         self._topic_publishers = {}
+        self._priority_queue = BoundedQueue(32)
+        self._cloud_queue = BoundedQueue(1)
         self._fast_queue = BoundedQueue(64)
         self._heavy_queue = BoundedQueue(1)
         for topic in DOWNLINK:
@@ -1060,7 +1108,12 @@ class ClientNode(Node):
                 make_qos("reliable"),
                 callback_group=group,
             )
-        for queue in (self._fast_queue, self._heavy_queue):
+        for queue in (
+            self._priority_queue,
+            self._cloud_queue,
+            self._fast_queue,
+            self._heavy_queue,
+        ):
             threading.Thread(
                 target=self.publish_loop,
                 args=(queue,),
@@ -1069,14 +1122,18 @@ class ClientNode(Node):
         self.get_logger().info("SCAN Wi-Fi state client ready")
 
     def enqueue_uplink(self, frame):
-        queue = (
-            self._heavy_queue
-            if is_heavy_topic(frame[0])
-            else self._fast_queue
-        )
+        if frame[0] in UDP_HEAVY_TOPIC_NAMES:
+            queue = self._cloud_queue
+        elif is_heavy_topic(frame[0]):
+            queue = self._heavy_queue
+        elif is_priority_fast_topic(frame[0]):
+            queue = self._priority_queue
+        else:
+            queue = self._fast_queue
         queue.put(frame)
 
     def clear_fast_queue(self):
+        self._priority_queue.clear()
         self._fast_queue.clear()
 
     def clear_heavy_queue(self):
@@ -1096,6 +1153,8 @@ class ClientNode(Node):
                 )
 
     def close_publishers(self):
+        self._priority_queue.close()
+        self._cloud_queue.close()
         self._fast_queue.close()
         self._heavy_queue.close()
 
@@ -1264,8 +1323,7 @@ def run_client(args):
                 )
                 stop_event.wait(2.0)
                 continue
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            tune_tcp_socket(conn)
             conn.settimeout(1.0)
             with active_lock:
                 active_connections[role] = conn
@@ -1275,10 +1333,11 @@ def run_client(args):
             )
             try:
                 while rclpy.ok() and not stop_event.is_set():
-                    frame = recv_frame(
-                        conn,
-                        time.monotonic() + idle_timeout,
-                    )
+                    # A sparse visual/heavy topic can legitimately stay idle
+                    # for more than ten seconds.  TCP keepalive detects a
+                    # dead link; an idle-but-healthy socket must stay open so
+                    # Go2 does not churn subscriptions or drop critical state.
+                    frame = recv_frame(conn, None)
                     if frame is None:
                         break
                     topic, type_name, payload = frame

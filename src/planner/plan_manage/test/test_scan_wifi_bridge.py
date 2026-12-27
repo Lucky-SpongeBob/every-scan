@@ -12,7 +12,10 @@ TOOLS = Path(__file__).resolve().parents[4] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 from scan_wifi_bridge import (  # noqa: E402
+    ClientSession,
     DOWNLINK,
+    EncodedFrame,
+    PRIORITY_FAST_TOPICS,
     SCAN_RVIZ_TOPICS,
     UDP_HEAVY_TOPIC_NAMES,
     UDP_FRAGMENT_HEADER,
@@ -21,6 +24,7 @@ from scan_wifi_bridge import (  # noqa: E402
     decode_frame_bytes,
     decode_udp_fragment,
     encode_frame,
+    is_heavy_topic,
     recv_exact,
     split_client_topics,
     split_heavy_transports,
@@ -43,7 +47,7 @@ def test_rviz_profile_includes_rendered_occupancy_and_inflation_maps():
     assert "/grid_map/occupancy_inflate" in SCAN_RVIZ_TOPICS
 
 
-def test_lidar_cloud_uses_udp_while_large_maps_stay_reliable():
+def test_lidar_cloud_uses_udp_while_visual_frames_leave_state_stream():
     fast, heavy = split_client_topics(SCAN_RVIZ_TOPICS)
     cloud = next(
         topic for topic in UPLINK
@@ -58,13 +62,22 @@ def test_lidar_cloud_uses_udp_while_large_maps_stay_reliable():
         if topic.name == "/grid_map/occupancy_inflate"
     )
 
-    assert heavy == {
+    expected_visual = {
         "/LIO/clouds_lidar",
         "/grid_map/occupancy",
         "/grid_map/occupancy_inflate",
+        "/grid_map/sliding_map_bbox",
+        "/goal_point",
+        "/self_inflation",
+        "/global_list",
+        "/optimal_list",
+        "/quad_0/path",
     }
+    assert heavy == expected_visual
     assert UDP_HEAVY_TOPIC_NAMES == {"/LIO/clouds_lidar"}
     assert "/LIO/odom_vehicle" in fast
+    assert "/tf" in fast
+    assert PRIORITY_FAST_TOPICS <= fast
     assert not (fast & heavy)
     assert cloud.interval <= 0.20
     assert cloud.compress is True
@@ -74,14 +87,27 @@ def test_lidar_cloud_uses_udp_while_large_maps_stay_reliable():
 
     udp, tcp = split_heavy_transports(heavy, "udp")
     assert udp == {"/LIO/clouds_lidar"}
-    assert tcp == {
-        "/grid_map/occupancy",
-        "/grid_map/occupancy_inflate",
-    }
+    assert tcp == expected_visual - {"/LIO/clouds_lidar"}
     assert split_heavy_transports(heavy, "tcp") == (
         set(),
         heavy,
     )
+    assert is_heavy_topic("/quad_0/path") is True
+    assert is_heavy_topic("/LIO/odom_vehicle") is False
+
+
+def test_control_state_is_written_before_visual_frames():
+    session = ClientSession(None, ("127.0.0.1", 1))
+    visual = EncodedFrame("/quad_0/path", b"visual", True)
+    other = EncodedFrame("/robot_description", b"description", False)
+    odometry = EncodedFrame("/LIO/odom_vehicle", b"odom", False)
+    session.offer(visual)
+    session.offer(other)
+    session.offer(odometry)
+
+    assert session.pop(0.0) == odometry
+    assert session.pop(0.0) == other
+    assert session.pop(0.0) == visual
 
 
 def test_receive_deadline_preserves_partial_frames_but_detects_outage():

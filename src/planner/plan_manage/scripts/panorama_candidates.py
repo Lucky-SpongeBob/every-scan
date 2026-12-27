@@ -421,6 +421,228 @@ def panorama_point_to_local_ground(
     return point
 
 
+def align_panorama_ground_point_with_candidates(
+    calibration,
+    u_norm,
+    v_norm,
+    ground_height_m,
+    raw_local_point,
+    candidates,
+    *,
+    min_range_m=0.35,
+    max_range_m=5.5,
+    anchor_bandwidth_m=2.5,
+    max_anchor_residual_m=1.5,
+    max_correction_m=0.9,
+    min_anchor_count=1,
+):
+    """Refine a free panorama ground point with fused-BEV anchors.
+
+    Each anchor is one physical ground point with both a LiDAR/fused-BEV
+    position and its calibrated panorama projection.  Re-projecting that
+    anchor through the same ground-plane model exposes the current mapping
+    residual.  The residual field is interpolated around the free click and
+    applied to its raw ground intersection.
+
+    Anchors are only evidence for the mapping.  The selected point is never
+    replaced by a candidate position, and corrections are bounded so an
+    unusually bad anchor cannot move the goal arbitrarily.
+    """
+    try:
+        raw = np.asarray(raw_local_point, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        raw = np.empty((0,), dtype=np.float64)
+    raw_xy = (
+        raw[:2].copy()
+        if raw.shape[0] >= 2 and np.isfinite(raw[:2]).all()
+        else np.empty((0, 2), dtype=np.float64)
+    )
+    debug = {
+        "method": "fused_local_bev_anchor_residual_idw",
+        "enabled": True,
+        "candidate_count": len(candidates or []),
+        "valid_anchor_count": 0,
+        "used_anchor_count": 0,
+        "rejected_anchor_count": 0,
+        "used_candidate_ids": [],
+        "raw_local_xy": (
+            [round(float(value), 4) for value in raw_xy]
+            if raw_xy.shape == (2,)
+            else []
+        ),
+        "corrected_local_xy": [],
+        "correction_xy_m": [0.0, 0.0],
+        "correction_m": 0.0,
+        "anchor_bandwidth_m": float(anchor_bandwidth_m),
+        "max_anchor_residual_m": float(max_anchor_residual_m),
+        "max_correction_m": float(max_correction_m),
+        "reason": "",
+    }
+    if (
+        calibration is None
+        or raw_xy.shape != (2,)
+        or not math.isfinite(float(ground_height_m))
+        or float(min_range_m) <= 0.0
+        or float(max_range_m) <= float(min_range_m)
+        or float(anchor_bandwidth_m) <= 0.0
+        or float(max_anchor_residual_m) < 0.0
+        or float(max_correction_m) < 0.0
+        or int(min_anchor_count) <= 0
+    ):
+        if raw_xy.shape == (2,):
+            debug["corrected_local_xy"] = debug["raw_local_xy"]
+        debug["reason"] = "alignment_inputs_invalid"
+        return (
+            raw_xy if raw_xy.shape == (2,) else np.zeros(2, dtype=np.float64),
+            debug,
+        )
+
+    accepted = []
+    used_ids = set()
+    bandwidth = float(anchor_bandwidth_m)
+    for candidate in candidates or []:
+        if not isinstance(candidate, dict):
+            debug["rejected_anchor_count"] += 1
+            continue
+        # Only candidates generated from the current LiDAR/local-BEV fusion
+        # are reliable metric anchors.  Visual-only fallback points are not.
+        if candidate.get("candidate_source") != "astra_kmeans":
+            debug["rejected_anchor_count"] += 1
+            continue
+        candidate_id = candidate.get("id")
+        try:
+            candidate_key = (
+                ("id", int(candidate_id))
+                if candidate_id is not None
+                else (
+                    "point",
+                    round(float(candidate["forward_m"]), 3),
+                    round(float(candidate["left_m"]), 3),
+                )
+            )
+            forward = float(candidate["forward_m"])
+            left = float(candidate["left_m"])
+            anchor_u = float(candidate["panorama_x"])
+            anchor_v = float(candidate["panorama_y"])
+        except (KeyError, TypeError, ValueError):
+            debug["rejected_anchor_count"] += 1
+            continue
+        anchor_xy = np.array([forward, left], dtype=np.float64)
+        anchor_range = math.hypot(forward, left)
+        if (
+            candidate_key in used_ids
+            or not np.isfinite(anchor_xy).all()
+            or not math.isfinite(anchor_u)
+            or not math.isfinite(anchor_v)
+            or not 0.0 <= anchor_u <= 1.0
+            or not 0.0 <= anchor_v <= 1.0
+            or not float(min_range_m)
+            <= anchor_range
+            <= float(max_range_m)
+        ):
+            debug["rejected_anchor_count"] += 1
+            continue
+        used_ids.add(candidate_key)
+        mapped_anchor = panorama_point_to_local_ground(
+            calibration,
+            anchor_u,
+            anchor_v,
+            ground_height_m,
+            min_range_m=min_range_m,
+            max_range_m=max_range_m,
+        )
+        if mapped_anchor is None:
+            debug["rejected_anchor_count"] += 1
+            continue
+        debug["valid_anchor_count"] += 1
+        residual = anchor_xy - mapped_anchor[:2]
+        residual_norm = float(np.linalg.norm(residual))
+        if (
+            not math.isfinite(residual_norm)
+            or residual_norm > float(max_anchor_residual_m)
+        ):
+            debug["rejected_anchor_count"] += 1
+            continue
+
+        distance_m = float(np.linalg.norm(anchor_xy - raw_xy))
+        weight = math.exp(
+            -0.5 * (distance_m / bandwidth) ** 2
+        )
+        try:
+            confidence = float(
+                candidate.get("fusion_confidence", 1.0)
+            )
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if not math.isfinite(confidence):
+            confidence = 0.0
+        weight *= 0.5 + 0.5 * min(1.0, max(0.0, confidence))
+        if weight < 1e-3:
+            continue
+        accepted.append(
+            (
+                residual,
+                weight,
+                {
+                    "id": candidate_id,
+                    "distance_m": round(distance_m, 4),
+                    "residual_xy_m": [
+                        round(float(value), 4)
+                        for value in residual
+                    ],
+                    "residual_m": round(residual_norm, 4),
+                    "weight": round(weight, 5),
+                },
+            )
+        )
+
+    corrected = raw_xy.copy()
+    if len(accepted) < int(min_anchor_count):
+        debug["corrected_local_xy"] = debug["raw_local_xy"]
+        debug["reason"] = "insufficient_fused_candidate_anchors"
+        return corrected, debug
+
+    total_weight = sum(item[1] for item in accepted)
+    correction = sum(
+        (item[0] * item[1] for item in accepted),
+        np.zeros(2, dtype=np.float64),
+    ) / total_weight
+    correction_norm = float(np.linalg.norm(correction))
+    correction_limit = float(max_correction_m)
+    clamped = bool(
+        correction_norm > correction_limit and correction_norm > 1e-9
+    )
+    if clamped:
+        correction *= correction_limit / correction_norm
+        correction_norm = correction_limit
+    corrected = raw_xy + correction
+    debug.update(
+        {
+            "used_anchor_count": len(accepted),
+            "used_candidate_ids": [
+                item[2]["id"]
+                for item in accepted
+                if item[2]["id"] is not None
+            ],
+            "anchors": [item[2] for item in accepted],
+            "corrected_local_xy": [
+                round(float(value), 4) for value in corrected
+            ],
+            "correction_xy_m": [
+                round(float(value), 4) for value in correction
+            ],
+            "correction_m": round(correction_norm, 4),
+            "correction_clamped": clamped,
+            "reason": (
+                "candidate_alignment_clamped"
+                if clamped
+                else "aligned_with_fused_candidates"
+            ),
+        }
+    )
+    return corrected, debug
+
+
 def panorama_road_mask_to_local_points(
     road_mask,
     calibration,

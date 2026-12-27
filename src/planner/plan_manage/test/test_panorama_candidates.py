@@ -12,6 +12,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from panorama_candidates import (  # noqa: E402
     PanoramaCalibration,
+    align_panorama_ground_point_with_candidates,
     align_panorama_to_body_forward,
     annotate_panorama_candidates,
     build_panorama_candidates,
@@ -27,6 +28,44 @@ from panorama_candidates import (  # noqa: E402
     rasterize_panorama_road_points_to_geometric_mask,
     transform_panorama_calibration,
 )
+
+
+def _anchor_test_calibration():
+    rotation = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return PanoramaCalibration(
+        width=1024,
+        height=512,
+        forward_column=512.0,
+        horizon_row=256.0,
+        horizontal_fov_deg=360.0,
+        vertical_fov_deg=180.0,
+        body_from_panorama=np.block(
+            [
+                [rotation, np.array([[0.050], [-0.060], [0.450]])],
+                [np.zeros((1, 3)), np.ones((1, 1))],
+            ]
+        ),
+    )
+
+
+def _test_panorama_pixel(calibration, local_xyz):
+    u, v, valid = project_body_points_to_panorama(
+        calibration,
+        np.asarray(local_xyz, dtype=np.float64).reshape(1, 3),
+        calibration.width,
+        calibration.height,
+    )
+    assert bool(valid[0])
+    return float(u[0] / calibration.width), float(
+        v[0] / (calibration.height - 1)
+    )
 
 
 def test_panorama_road_point_round_trips_through_ground_projection():
@@ -70,6 +109,168 @@ def test_panorama_road_point_round_trips_through_ground_projection():
     )
     assert mapped is not None
     assert np.linalg.norm(mapped[:2] - body_point[:2]) < 0.02
+
+
+def test_panorama_ground_point_alignment_uses_fused_candidate_anchors():
+    calibration = _anchor_test_calibration()
+    true_ground_z = -0.45
+    selected_xy = np.array([2.40, -0.70], dtype=np.float64)
+    selected_u, selected_v = _test_panorama_pixel(
+        calibration,
+        [selected_xy[0], selected_xy[1], true_ground_z],
+    )
+    raw_point = panorama_point_to_local_ground(
+        calibration,
+        selected_u,
+        selected_v,
+        -0.35,
+        min_range_m=0.35,
+        max_range_m=5.5,
+    )
+    assert raw_point is not None
+    raw_xy = raw_point[:2]
+    assert np.linalg.norm(raw_xy - selected_xy) > 0.15
+
+    candidates = []
+    for candidate_id, point in enumerate(
+        (
+            (2.15, -0.20),
+            (2.05, -1.10),
+            (1.15, 0.25),
+            (3.25, 0.45),
+        ),
+        start=1,
+    ):
+        u, v = _test_panorama_pixel(
+            calibration,
+            [point[0], point[1], true_ground_z],
+        )
+        candidates.append(
+            {
+                "id": candidate_id,
+                "candidate_source": "astra_kmeans",
+                "fusion_confidence": 0.92,
+                "forward_m": point[0],
+                "left_m": point[1],
+                "panorama_x": u,
+                "panorama_y": v,
+            }
+        )
+
+    aligned_xy, debug = align_panorama_ground_point_with_candidates(
+        calibration,
+        selected_u,
+        selected_v,
+        -0.35,
+        raw_point,
+        candidates,
+        min_range_m=0.35,
+        max_range_m=5.5,
+    )
+
+    assert debug["used_anchor_count"] == 4
+    assert debug["reason"] == "aligned_with_fused_candidates"
+    assert np.linalg.norm(aligned_xy - selected_xy) < np.linalg.norm(
+        raw_xy - selected_xy
+    ) * 0.35
+    assert np.linalg.norm(aligned_xy - selected_xy) < 0.08
+
+
+def test_panorama_ground_alignment_rejects_non_metric_and_outlier_anchors():
+    calibration = _anchor_test_calibration()
+    selected_u, selected_v = _test_panorama_pixel(
+        calibration,
+        [2.40, -0.70, -0.45],
+    )
+    raw_point = panorama_point_to_local_ground(
+        calibration,
+        selected_u,
+        selected_v,
+        -0.45,
+        min_range_m=0.35,
+        max_range_m=5.5,
+    )
+    assert raw_point is not None
+    candidates = [
+        {
+            "id": 1,
+            "candidate_source": "panorama_ground_fallback",
+            "forward_m": 2.4,
+            "left_m": -0.7,
+            "panorama_x": selected_u,
+            "panorama_y": selected_v,
+        },
+        {
+            "id": 2,
+            "candidate_source": "astra_kmeans",
+            "forward_m": 4.0,
+            "left_m": 1.0,
+            "panorama_x": selected_u,
+            "panorama_y": selected_v,
+        },
+    ]
+
+    aligned_xy, debug = align_panorama_ground_point_with_candidates(
+        calibration,
+        selected_u,
+        selected_v,
+        -0.45,
+        raw_point,
+        candidates,
+        max_anchor_residual_m=0.5,
+    )
+
+    assert np.allclose(aligned_xy, raw_point[:2])
+    assert debug["used_anchor_count"] == 0
+    assert debug["rejected_anchor_count"] == 2
+    assert debug["reason"] == "insufficient_fused_candidate_anchors"
+
+
+def test_panorama_ground_alignment_bounds_candidate_correction():
+    calibration = _anchor_test_calibration()
+    selected_u, selected_v = _test_panorama_pixel(
+        calibration,
+        [2.40, -0.70, -0.45],
+    )
+    raw_point = panorama_point_to_local_ground(
+        calibration,
+        selected_u,
+        selected_v,
+        -0.35,
+        min_range_m=0.35,
+        max_range_m=5.5,
+    )
+    assert raw_point is not None
+    anchor_u, anchor_v = _test_panorama_pixel(
+        calibration,
+        [2.15, -0.20, -0.45],
+    )
+    aligned_xy, debug = align_panorama_ground_point_with_candidates(
+        calibration,
+        selected_u,
+        selected_v,
+        -0.35,
+        raw_point,
+        [
+            {
+                "id": 3,
+                "candidate_source": "astra_kmeans",
+                "fusion_confidence": 1.0,
+                "forward_m": 2.15,
+                "left_m": -0.20,
+                "panorama_x": anchor_u,
+                "panorama_y": anchor_v,
+            }
+        ],
+        max_correction_m=0.05,
+    )
+
+    assert debug["correction_clamped"] is True
+    assert debug["correction_m"] == pytest.approx(0.05, abs=1e-4)
+    assert np.linalg.norm(aligned_xy - raw_point[:2]) == pytest.approx(
+        0.05,
+        abs=1e-4,
+    )
 
 
 FLOOR_BGR = (185, 190, 190)

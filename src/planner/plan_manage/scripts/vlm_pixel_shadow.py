@@ -61,6 +61,7 @@ from local_bev_fusion import (
     world_xyz_to_robot_local,
 )
 from panorama_candidates import (
+    align_panorama_ground_point_with_candidates,
     align_panorama_to_body_forward,
     annotate_panorama_candidates,
     estimate_panorama_bbox_lidar_range,
@@ -2534,6 +2535,173 @@ def semantic_object_guidance(object_name):
     )
 
 
+RETURN_TO_ORIGIN_ACCEPT_RADIUS_M = 1.8
+_RETURN_TO_ORIGIN_END_TOKENS = (
+    "起点",
+    "出发点",
+    "出发位置",
+    "出发点附近",
+    "开始位置",
+    "一开始",
+    "最初",
+    "原点",
+    "原地",
+    "startingpoint",
+    "startpoint",
+    "startingarea",
+    "initialposition",
+    "initiallocation",
+    "origin",
+    "wherewestarted",
+    "whereitstarted",
+)
+_RETURN_TO_ORIGIN_ACTION_TOKENS = (
+    "回到",
+    "返回",
+    "回去",
+    "原路",
+    "反方向",
+    "反向",
+    "回溯",
+    "return",
+    "backto",
+    "goback",
+    "reverse",
+    "traceback",
+)
+
+
+def _compact_policy_text(value):
+    return "".join(str(value or "").lower().split())
+
+
+def return_to_origin_request(subtask, instruction=""):
+    """Return whether the active task asks the robot to return to its start."""
+    if isinstance(subtask, dict):
+        subtask_text = " ".join(
+            (
+                str(subtask.get("task", "")),
+                str(subtask.get("success", "")),
+            )
+        )
+    else:
+        subtask_text = str(subtask or "")
+    compact_subtask = _compact_policy_text(subtask_text)
+    compact_instruction = _compact_policy_text(instruction)
+    # For a decomposed task, the current subtask must itself identify the
+    # original start.  This prevents an earlier "go to X" stage from being
+    # treated as complete merely because a later stage returns to X.
+    origin_text = compact_subtask or compact_instruction
+    has_origin = any(
+        token in origin_text
+        for token in _RETURN_TO_ORIGIN_END_TOKENS
+    )
+    has_return_action = any(
+        token in compact_subtask + compact_instruction
+        for token in _RETURN_TO_ORIGIN_ACTION_TOKENS
+    )
+    return bool(has_origin and has_return_action)
+
+
+def return_to_origin_subtask_context(
+    subtask,
+    instruction,
+    index,
+    task_count,
+):
+    """Let the final stage of a multi-stage route use the full return intent."""
+    if (
+        isinstance(subtask, dict)
+        and task_count > 0
+        and index + 1 >= task_count
+        and return_to_origin_request("", instruction)
+    ):
+        context = dict(subtask)
+        context["task"] = " ".join(
+            (
+                str(instruction or ""),
+                str(subtask.get("task", "")),
+            )
+        )
+        return context
+    return subtask
+
+
+def _pose_xy(value):
+    try:
+        x_value = float(value[0])
+        y_value = float(value[1])
+    except (IndexError, TypeError, ValueError):
+        return None
+    if not math.isfinite(x_value) or not math.isfinite(y_value):
+        return None
+    return x_value, y_value
+
+
+def return_to_origin_completion_status(
+    current_pose,
+    subtask=None,
+    instruction="",
+    *,
+    previous_mission_start_pose=None,
+    session_start_pose=None,
+    accept_radius_m=RETURN_TO_ORIGIN_ACCEPT_RADIUS_M,
+):
+    """Compare the robot with the most relevant earlier journey start."""
+    summary = {
+        "applicable": False,
+        "reference_source": "",
+        "reference_xy": [],
+        "distance_m": None,
+        "accept_radius_m": round(
+            max(0.2, float(accept_radius_m)),
+            3,
+        ),
+        "within_tolerance": False,
+        "reason": "not_a_return_to_origin_task",
+    }
+    if not return_to_origin_request(subtask, instruction):
+        return summary
+    summary["applicable"] = True
+    current_xy = _pose_xy(current_pose)
+    reference_xy = None
+    for source, pose in (
+        ("previous_mission_start", previous_mission_start_pose),
+        ("session_start", session_start_pose),
+    ):
+        reference_xy = _pose_xy(pose)
+        if reference_xy is not None:
+            summary["reference_source"] = source
+            break
+    if current_xy is None:
+        summary["reason"] = "current_pose_unavailable"
+        return summary
+    if reference_xy is None:
+        summary["reason"] = "journey_start_pose_unavailable"
+        return summary
+    distance = math.hypot(
+        current_xy[0] - reference_xy[0],
+        current_xy[1] - reference_xy[1],
+    )
+    radius = max(0.2, float(accept_radius_m))
+    summary.update(
+        {
+            "reference_xy": [
+                round(reference_xy[0], 4),
+                round(reference_xy[1], 4),
+            ],
+            "distance_m": round(distance, 4),
+            "within_tolerance": distance <= radius,
+            "reason": (
+                "within_return_start_tolerance"
+                if distance <= radius
+                else "outside_return_start_tolerance"
+            ),
+        }
+    )
+    return summary
+
+
 def parse_instruction_decomposition(decision):
     """Normalize whether an instruction benefits from task decomposition."""
     if not isinstance(decision, dict):
@@ -4163,6 +4331,8 @@ class VlmPixelShadow(Node):
         self.auto_rotation_total_deg = 0.0
         self.auto_rotation_anchor = None
         self.navigation_instruction = ""
+        self.session_start_pose = None
+        self.previous_mission_start_pose = None
         self.mission_start_pose = None
         self.mission_completed = False
         self.instruction_tasks = []
@@ -4335,6 +4505,10 @@ class VlmPixelShadow(Node):
         self.execution_pause_pub = self.create_publisher(
             Bool, "/planning/go2_execution_pause", 10
         )
+        self.navigation_cancel_pub = self.create_publisher(
+            Bool, "/planning/task_cancel", 10
+        )
+        self._ignore_self_task_cancel_until = 0.0
         self.goal_pub = None
         self.approval_sub = None
         if args.drive:
@@ -9521,12 +9695,14 @@ class VlmPixelShadow(Node):
         geometric_meta,
         semantic_objects,
         road_mask_override=None,
+        alignment_candidates=None,
     ):
         """Map a VLM-selected panorama road pixel into validated global BEV.
 
         The returned candidate is the single source of truth used for the
         later global A* route and SCAN goal.  No VLM-computed world coordinate
-        is trusted.
+        is trusted.  Current fused-BEV candidates act only as metric anchors
+        for correcting the calibrated panorama-to-ground mapping.
         """
         point, parse_error = parse_agent_panorama_road_point(decision)
         if point is None:
@@ -9615,7 +9791,7 @@ class VlmPixelShadow(Node):
                 5.5,
             )
         )
-        local_point = panorama_point_to_local_ground(
+        raw_local_point = panorama_point_to_local_ground(
             calibration,
             snapped[0],
             snapped[1],
@@ -9623,8 +9799,56 @@ class VlmPixelShadow(Node):
             min_range_m=minimum_range_m,
             max_range_m=maximum_range_m,
         )
-        if local_point is None:
+        if raw_local_point is None:
             return None, "panorama_road_ground_intersection_failed"
+        aligned_local_xy, anchor_alignment = (
+            align_panorama_ground_point_with_candidates(
+                calibration,
+                snapped[0],
+                snapped[1],
+                ground_height,
+                raw_local_point,
+                alignment_candidates,
+                min_range_m=minimum_range_m,
+                max_range_m=maximum_range_m,
+                anchor_bandwidth_m=float(
+                    getattr(
+                        self.args,
+                        "panorama_road_anchor_bandwidth_m",
+                        2.5,
+                    )
+                ),
+                max_anchor_residual_m=float(
+                    getattr(
+                        self.args,
+                        "panorama_road_anchor_max_residual_m",
+                        1.5,
+                    )
+                ),
+                max_correction_m=float(
+                    getattr(
+                        self.args,
+                        "panorama_road_anchor_max_correction_m",
+                        0.9,
+                    )
+                ),
+                min_anchor_count=int(
+                    getattr(
+                        self.args,
+                        "panorama_road_anchor_min_count",
+                        1,
+                    )
+                ),
+            )
+        )
+        local_point = np.array(
+            [
+                float(aligned_local_xy[0]),
+                float(aligned_local_xy[1]),
+                float(ground_height),
+            ],
+            dtype=np.float64,
+        )
         try:
             target_world, projection_debug = (
                 self.panorama_target_to_world(
@@ -9790,8 +10014,14 @@ class VlmPixelShadow(Node):
                 "panorama_ground_projection": dict(
                     projection_debug
                 ),
+                "panorama_candidate_alignment": dict(
+                    anchor_alignment
+                ),
                 "panorama_geometric_mapping": {
                     "source": "calibrated_panorama_ray_ground",
+                    "anchor_alignment": dict(
+                        anchor_alignment
+                    ),
                     "world_xyz": [
                         round(float(value), 4)
                         for value in target_world
@@ -11007,15 +11237,29 @@ class VlmPixelShadow(Node):
         world_x = float(position.x)
         world_y = float(position.y)
         world_z = float(position.z)
+        world_yaw = yaw_from_quaternion(
+            message.pose.pose.orientation
+        )
         sample = (
             sample_time,
             world_x,
             world_y,
-            yaw_from_quaternion(message.pose.pose.orientation),
+            world_yaw,
         )
         trajectory_entry = None
         with self.lock:
             self.latest_odom = message
+            if (
+                getattr(self, "session_start_pose", None) is None
+                and math.isfinite(world_x)
+                and math.isfinite(world_y)
+                and math.isfinite(world_yaw)
+            ):
+                self.session_start_pose = (
+                    world_x,
+                    world_y,
+                    world_yaw,
+                )
             trajectory_entry = append_odometry_trajectory(
                 self.odometry_trajectory,
                 world_x,
@@ -11242,6 +11486,20 @@ class VlmPixelShadow(Node):
         message = Bool()
         message.data = bool(paused)
         publisher.publish(message)
+
+    def publish_navigation_cancel(self):
+        """Stop SCAN without treating the node's own completion as a cancel."""
+        publisher = getattr(self, "navigation_cancel_pub", None)
+        if publisher is None:
+            return False
+        with self.lock:
+            self._ignore_self_task_cancel_until = (
+                time.monotonic() + 1.5
+            )
+        message = Bool()
+        message.data = True
+        publisher.publish(message)
+        return True
 
     def start_rotation(self, angle_deg):
         if not self.args.drive:
@@ -11765,6 +12023,30 @@ class VlmPixelShadow(Node):
                 if 0 <= self.subtask_index < len(self.instruction_tasks)
                 else None
             )
+            return_origin_status = (
+                return_to_origin_completion_status(
+                    self._current_pose_locked(),
+                    current_subtask,
+                    self.navigation_instruction,
+                    previous_mission_start_pose=getattr(
+                        self,
+                        "previous_mission_start_pose",
+                        None,
+                    ),
+                    session_start_pose=getattr(
+                        self,
+                        "session_start_pose",
+                        None,
+                    ),
+                    accept_radius_m=float(
+                        getattr(
+                            agent_args,
+                            "agent_return_start_accept_radius_m",
+                            RETURN_TO_ORIGIN_ACCEPT_RADIUS_M,
+                        )
+                    ),
+                )
+            )
             data = {
                 "ok": True,
                 "auto_active": self.auto_active,
@@ -11819,6 +12101,7 @@ class VlmPixelShadow(Node):
                     self.subtask_verification_busy
                 ),
                 "last_subtask_result": self.last_subtask_result,
+                "return_to_origin": return_origin_status,
                 "front_clearance_m": (
                     None
                     if self.last_subtask_front_clearance is None
@@ -11915,6 +12198,22 @@ class VlmPixelShadow(Node):
                 self.auto_message = "自动执行已在运行"
             else:
                 started_new_mission = True
+                if (
+                    getattr(
+                        self,
+                        "navigation_instruction",
+                        "",
+                    )
+                    and getattr(
+                        self,
+                        "mission_start_pose",
+                        None,
+                    )
+                    is not None
+                ):
+                    self.previous_mission_start_pose = tuple(
+                        self.mission_start_pose
+                    )
                 self.navigation_instruction = instruction
                 self.mission_completed = False
                 self.instruction_tasks = subtasks
@@ -12047,6 +12346,17 @@ class VlmPixelShadow(Node):
 
     def task_cancel_callback(self, message):
         if message and message.data:
+            with self.lock:
+                ignore_until = float(
+                    getattr(
+                        self,
+                        "_ignore_self_task_cancel_until",
+                        0.0,
+                    )
+                )
+                if time.monotonic() <= ignore_until:
+                    self._ignore_self_task_cancel_until = 0.0
+                    return
             self.cancel_all_tasks()
 
     def cancel_all_tasks(self, reason="用户结束当前任务"):
@@ -12072,6 +12382,10 @@ class VlmPixelShadow(Node):
             self.auto_action = "none"
             self.auto_stall_replan_count = 0
             self.auto_message = "当前任务已结束"
+            if getattr(self, "mission_start_pose", None) is not None:
+                self.previous_mission_start_pose = tuple(
+                    self.mission_start_pose
+                )
             self.navigation_instruction = ""
             self.mission_completed = False
             self.mission_start_pose = None
@@ -12180,6 +12494,8 @@ class VlmPixelShadow(Node):
             self.mission_completed = bool(completed)
             self._reset_agent_rotation_budget_locked()
             self._reset_bev_global_route_locked()
+        if completed:
+            self.publish_navigation_cancel()
         self.publish_auto_status(force=True)
         if failed:
             self.get_logger().warning(
@@ -12189,6 +12505,138 @@ class VlmPixelShadow(Node):
             self.get_logger().info(
                 "Autonomous navigation finished: %s" % message
             )
+
+    def return_origin_status_snapshot(
+        self,
+        subtask=None,
+        subtask_index=None,
+    ):
+        with self.lock:
+            instruction = getattr(
+                self,
+                "navigation_instruction",
+                "",
+            )
+            task_count = len(
+                getattr(self, "instruction_tasks", [])
+            )
+            current_pose = self._current_pose_locked()
+            previous_mission_start_pose = getattr(
+                self,
+                "previous_mission_start_pose",
+                None,
+            )
+            session_start_pose = getattr(
+                self,
+                "session_start_pose",
+                None,
+            )
+        context = subtask
+        if subtask is not None and subtask_index is not None:
+            context = return_to_origin_subtask_context(
+                subtask,
+                instruction,
+                int(subtask_index),
+                task_count,
+            )
+        return return_to_origin_completion_status(
+            current_pose,
+            context,
+            instruction,
+            previous_mission_start_pose=(
+                previous_mission_start_pose
+            ),
+            session_start_pose=session_start_pose,
+            accept_radius_m=float(
+                getattr(
+                    self.args,
+                    "agent_return_start_accept_radius_m",
+                    RETURN_TO_ORIGIN_ACCEPT_RADIUS_M,
+                )
+            ),
+        )
+
+    def complete_return_origin_mission_if_ready(
+        self,
+        motion,
+        stable_for,
+    ):
+        """Finish a direct return instruction before sensor-gated VLM calls."""
+        if motion != "stationary" or stable_for < 0.8:
+            return False
+        with self.lock:
+            instruction_tasks = getattr(
+                self,
+                "instruction_tasks",
+                [],
+            )
+            subtask_index = int(
+                getattr(self, "subtask_index", -1)
+            )
+            if (
+                not self.auto_active
+                or self.busy
+                or getattr(self, "rotation_active", False)
+                or getattr(self, "backup_active", False)
+                or getattr(self, "pending_rotation", None) is not None
+                or getattr(self, "pending_backup", None) is not None
+                or 0 <= subtask_index < len(instruction_tasks)
+                or getattr(self, "auto_action", "none")
+                not in ("none", "goal")
+            ):
+                return False
+        status = self.return_origin_status_snapshot()
+        if not (
+            status["applicable"]
+            and status["within_tolerance"]
+            and status.get("distance_m") is not None
+        ):
+            return False
+        message = (
+            "已进入出发区域附近：距参考起点 %.2f 米，"
+            "在 %.2f 米容差内且已停稳"
+            % (
+                float(status["distance_m"]),
+                float(status["accept_radius_m"]),
+            )
+        )
+        self.get_logger().info(
+            "Return-to-origin mission completed before VLM gate: %s"
+            % message
+        )
+        self.finish_auto(message, completed=True)
+        return True
+
+    def programmatic_return_subtask_verification(
+        self,
+        index,
+        subtask,
+    ):
+        status = self.return_origin_status_snapshot(
+            subtask=subtask,
+            subtask_index=index,
+        )
+        if not (
+            status["applicable"]
+            and status["within_tolerance"]
+            and status.get("distance_m") is not None
+        ):
+            return None
+        return {
+            "completed": True,
+            "confidence": 1.0,
+            "reason": (
+                "已进入出发区域附近：距起点 %.2f 米，"
+                "在 %.2f 米容差内且停稳"
+                % (
+                    float(status["distance_m"]),
+                    float(status["accept_radius_m"]),
+                )
+            ),
+            "vlm_completed": None,
+            "completion_override": "return_to_origin_tolerance",
+            "return_to_origin": dict(status),
+        }
 
     def auto_approve_result(self, result):
         with self.lock:
@@ -12347,6 +12795,11 @@ class VlmPixelShadow(Node):
             backup_active = self.backup_active
         motion, stable_for = self.motion_state()
         now = time.monotonic()
+        if self.complete_return_origin_mission_if_ready(
+            motion,
+            stable_for,
+        ):
+            return
 
         if phase == "waiting_still":
             if (
@@ -12476,27 +12929,6 @@ class VlmPixelShadow(Node):
         self.publish_auto_status()
 
     def start_subtask_verification(self):
-        panorama_gate = self.settled_panorama_status()
-        if not panorama_gate["ready"]:
-            with self.lock:
-                if (
-                    self.auto_active
-                    and 0 <= self.subtask_index
-                    < len(self.instruction_tasks)
-                ):
-                    self.auto_message = (
-                        "子任务 %d/%d：已停稳，等待全景刷新到"
-                        "停稳后的画面"
-                        % (
-                            self.subtask_index + 1,
-                            len(self.instruction_tasks),
-                        )
-                    )
-            self.publish_auto_status(force=True)
-            return
-        minimum_panorama_stamp_ns = int(
-            panorama_gate["required_stamp_ns"]
-        )
         with self.lock:
             if not self.auto_active or self.subtask_verification_busy:
                 return
@@ -12508,17 +12940,66 @@ class VlmPixelShadow(Node):
             index = self.subtask_index
             count = len(self.instruction_tasks)
             generation = self.task_generation
+        precomputed_verification = (
+            self.programmatic_return_subtask_verification(
+                index,
+                subtask,
+            )
+        )
+        minimum_panorama_stamp_ns = None
+        if precomputed_verification is None:
+            panorama_gate = self.settled_panorama_status()
+            if not panorama_gate["ready"]:
+                with self.lock:
+                    if (
+                        self.auto_active
+                        and 0 <= self.subtask_index
+                        < len(self.instruction_tasks)
+                    ):
+                        self.auto_message = (
+                            "子任务 %d/%d：已停稳，等待全景刷新到"
+                            "停稳后的画面"
+                            % (
+                                self.subtask_index + 1,
+                                len(self.instruction_tasks),
+                            )
+                        )
+                self.publish_auto_status(force=True)
+                return
+            minimum_panorama_stamp_ns = int(
+                panorama_gate["required_stamp_ns"]
+            )
+        with self.lock:
+            if (
+                not self.auto_active
+                or self.subtask_verification_busy
+                or self.subtask_index != index
+            ):
+                return
             self.subtask_verification_busy = True
             self.busy = True
             self.auto_phase = "verifying_subtask"
             self.auto_message = (
-                "子任务 %d/%d：停稳后正在判定是否完成"
+                (
+                    "子任务 %d/%d：已进入起点区域，确认完成"
+                    if precomputed_verification is not None
+                    else "子任务 %d/%d：停稳后正在判定是否完成"
+                )
                 % (index + 1, count)
             )
         self.publish_auto_status(force=True)
         self.get_logger().info(
-            "Verifying subtask %d/%d: %s"
-            % (index + 1, count, subtask.get("task", ""))
+            "%s subtask %d/%d: %s"
+            % (
+                (
+                    "Programmatically completing"
+                    if precomputed_verification is not None
+                    else "Verifying"
+                ),
+                index + 1,
+                count,
+                subtask.get("task", ""),
+            )
         )
         threading.Thread(
             target=self.subtask_verification_worker,
@@ -12527,6 +13008,7 @@ class VlmPixelShadow(Node):
                 subtask,
                 generation,
                 minimum_panorama_stamp_ns,
+                precomputed_verification,
             ),
             name="vlm-subtask-verification",
             daemon=True,
@@ -12538,27 +13020,31 @@ class VlmPixelShadow(Node):
         subtask,
         generation,
         minimum_panorama_stamp_ns=None,
+        precomputed_verification=None,
     ):
         verification = None
         error = None
-        try:
-            verification = self.verify_subtask_completion(
-                index,
-                subtask,
-                minimum_panorama_stamp_ns=(
-                    minimum_panorama_stamp_ns
-                ),
-            )
-        except Exception as exc:
-            error = str(exc)
-            verification = {
-                "completed": False,
-                "confidence": 0.0,
-                "reason": "判定失败：%s" % error,
-            }
-            self.get_logger().warning(
-                "Subtask verification failed: %s" % error
-            )
+        if precomputed_verification is not None:
+            verification = dict(precomputed_verification)
+        else:
+            try:
+                verification = self.verify_subtask_completion(
+                    index,
+                    subtask,
+                    minimum_panorama_stamp_ns=(
+                        minimum_panorama_stamp_ns
+                    ),
+                )
+            except Exception as exc:
+                error = str(exc)
+                verification = {
+                    "completed": False,
+                    "confidence": 0.0,
+                    "reason": "判定失败：%s" % error,
+                }
+                self.get_logger().warning(
+                    "Subtask verification failed: %s" % error
+                )
 
         action = "continue"
         with self.lock:
@@ -12628,14 +13114,15 @@ class VlmPixelShadow(Node):
             self.publish_auto_status(force=True)
 
     def _current_pose_locked(self):
-        if self.latest_odom is None:
+        odom = getattr(self, "latest_odom", None)
+        if odom is None:
             return None
-        position = self.latest_odom.pose.pose.position
+        position = odom.pose.pose.position
         return (
             float(position.x),
             float(position.y),
             yaw_from_quaternion(
-                self.latest_odom.pose.pose.orientation
+                odom.pose.pose.orientation
             ),
         )
 
@@ -12665,7 +13152,20 @@ class VlmPixelShadow(Node):
             )
             header = self.latest_image_header
             instruction = self.navigation_instruction
+            instruction_task_count = len(
+                self.instruction_tasks
+            )
             subtask_start_pose = self.subtask_start_pose
+            previous_mission_start_pose = getattr(
+                self,
+                "previous_mission_start_pose",
+                None,
+            )
+            session_start_pose = getattr(
+                self,
+                "session_start_pose",
+                None,
+            )
             latest_odom = self.latest_odom
         if image is None or header is None:
             raise RuntimeError("front camera image is unavailable")
@@ -12691,6 +13191,28 @@ class VlmPixelShadow(Node):
             yaw_deg = math.degrees(
                 wrap_angle(current_yaw - subtask_start_pose[2])
             )
+        return_origin_context = return_to_origin_subtask_context(
+            subtask,
+            instruction,
+            index,
+            instruction_task_count,
+        )
+        return_origin_status = return_to_origin_completion_status(
+            robot_pose,
+            return_origin_context,
+            instruction,
+            previous_mission_start_pose=(
+                previous_mission_start_pose
+            ),
+            session_start_pose=session_start_pose,
+            accept_radius_m=float(
+                getattr(
+                    self.args,
+                    "agent_return_start_accept_radius_m",
+                    RETURN_TO_ORIGIN_ACCEPT_RADIUS_M,
+                )
+            ),
+        )
         front_clearance = self.front_clearance()
         if front_clearance is None:
             front_distance_text = "不可用"
@@ -12779,9 +13301,11 @@ class VlmPixelShadow(Node):
         panorama_rule = (
             "当前实时全景是 IMAGE %d，用于核验当前实际可见目标、"
             "方向、绿色道路区域与近景遮挡；IMAGE 2 几何全局 BEV "
-            "用于核验固定世界位置、道路连通和停靠空间。三张图必须"
-            "相互支持后才能判定完成，但当前可见目标只依据当前全景和"
-            "前置相机，不用未提供的累计语义图补全。\n"
+            "用于核验固定世界位置、道路连通和停靠空间。涉及物体或"
+            "场景结构的完成条件应由相应图像支持；返回历史固定位置时，"
+            "起点距离容差、停稳状态和几何图位置可以独立证明完成。"
+            "当前可见目标只依据当前全景和前置相机，不用未提供的"
+            "累计语义图补全。\n"
             % global_observations["panorama_number"]
         )
         bev_rule = (
@@ -12791,6 +13315,49 @@ class VlmPixelShadow(Node):
             "但若与当前全景中明确可见的遮挡冲突，不得忽略当前实际障碍。"
             + panorama_rule
         )
+        return_start_rule = ""
+        if return_origin_status["applicable"]:
+            distance_value = return_origin_status.get("distance_m")
+            if distance_value is None:
+                return_start_rule = (
+                    "返回起点判定：本子任务要求回到较早一次行程的"
+                    "出发区域，但当前缺少可靠的历史起点坐标；不要虚构"
+                    "精确坐标，可结合历史轨迹和几何全局 BEV 判断。\n"
+                )
+            else:
+                return_start_rule = (
+                    "返回起点判定：参考%s的平面距离为 %.2f 米，"
+                    "允许进入其 %.2f 米范围内即视为回到出发区域。"
+                    "当前 within_start_tolerance=%s。回到起点附近不要求"
+                    "厘米级坐标重合，也不要求朝向与最初完全相同；"
+                    "只要距离在容差内、已停稳且 front_too_close=false，"
+                    "必须判定 completed=true。不得因 target_object_visible="
+                    "false、没有物体可供识别或 bev_structure_matches 未"
+                    "完全一致而拒绝这个到达结果。\n"
+                    % (
+                        (
+                            "上一次任务的起点"
+                            if return_origin_status[
+                                "reference_source"
+                            ]
+                            == "previous_mission_start"
+                            else "本次启动时的起点"
+                        ),
+                        float(distance_value),
+                        float(
+                            return_origin_status[
+                                "accept_radius_m"
+                            ]
+                        ),
+                        (
+                            "true"
+                            if return_origin_status[
+                                "within_tolerance"
+                            ]
+                            else "false"
+                        ),
+                    )
+                )
         count = len(self.instruction_tasks)
         prompt = (
             "下面按顺序附上图像：CURRENT_FRONT 是机械狗当前前置相机画面，"
@@ -12838,7 +13405,7 @@ class VlmPixelShadow(Node):
                 "true" if front_too_close else "false",
                 self.args.front_min_safe_distance,
                 self.args.front_wall_stop_distance,
-                bev_rule,
+                return_start_rule + bev_rule,
             )
         )
         decision = query_json(
@@ -12856,6 +13423,25 @@ class VlmPixelShadow(Node):
             )
         else:
             completed = bool(completed_value)
+        vlm_completed = bool(completed)
+        completion_override = None
+        completion_reason = str(decision.get("reason", ""))[:100]
+        if (
+            return_origin_status["applicable"]
+            and return_origin_status["within_tolerance"]
+            and not front_too_close
+            and not completed
+        ):
+            completed = True
+            completion_override = "return_to_origin_tolerance"
+            completion_reason = (
+                "已进入出发区域附近：距起点 %.2f 米，"
+                "在 %.2f 米容差内且停稳"
+                % (
+                    float(return_origin_status["distance_m"]),
+                    float(return_origin_status["accept_radius_m"]),
+                )
+            )
         def decision_bool(name):
             value = decision.get(name, False)
             if isinstance(value, str):
@@ -12877,13 +13463,17 @@ class VlmPixelShadow(Node):
                 0.0,
                 min(1.0, float(decision.get("confidence", 0.0))),
             ),
-            "reason": str(decision.get("reason", ""))[:100],
+            "reason": completion_reason,
+            "vlm_completed": vlm_completed,
+            "completion_override": completion_override,
+            "return_to_origin": dict(return_origin_status),
             "front_clearance": front_clearance,
         }
         self.get_logger().info(
             "Subtask %d verification: completed=%s front=%.2fm "
             "front_near=%s too_close=%s stopped=%s "
-            "bev_match=%s object_visible=%s"
+            "bev_match=%s object_visible=%s return_distance=%s "
+            "return_within=%s override=%s"
             % (
                 index + 1,
                 result["completed"],
@@ -12897,6 +13487,15 @@ class VlmPixelShadow(Node):
                 result["robot_stopped"],
                 result["bev_structure_matches"],
                 result["target_object_visible"],
+                (
+                    "n/a"
+                    if return_origin_status.get("distance_m")
+                    is None
+                    else "%.2f"
+                    % float(return_origin_status["distance_m"])
+                ),
+                return_origin_status["within_tolerance"],
+                result["completion_override"] or "none",
             )
         )
         return result
@@ -13171,7 +13770,9 @@ class VlmPixelShadow(Node):
             "请先判断这条指令是否真的需要分解成多个阶段；本阶段不要"
             "选择运动目标，也不要执行导航。\n"
             "以下情况不要分解：查找、前往或靠近一个具体目标等单一目标，"
-            "例如“找到白色的大门”“靠近饮水机”“走到有编号的椅子旁边”。"
+            "例如“找到白色的大门”“靠近饮水机”“走到有编号的椅子旁边”；"
+            "“回到一开始出发的地方”“返回起点附近”也是单一返回目标，"
+            "不得人为拆成“先寻找起点、再到达起点”两个阶段。"
             "这类指令应直接由 Agent 根据每一轮的当前画面决定下一步怎么走，"
             "不要为了凑子任务而拆开。\n"
             "只有指令明确包含两个以上不同阶段、目标或空间顺序时才分解，"
@@ -14081,6 +14682,16 @@ class VlmPixelShadow(Node):
         with self.lock:
             navigation_instruction = self.navigation_instruction.strip()
             mission_start_pose = self.mission_start_pose
+            previous_mission_start_pose = getattr(
+                self,
+                "previous_mission_start_pose",
+                None,
+            )
+            session_start_pose = getattr(
+                self,
+                "session_start_pose",
+                None,
+            )
             instruction_tasks = [
                 dict(task) for task in self.instruction_tasks
             ]
@@ -14483,6 +15094,22 @@ class VlmPixelShadow(Node):
             if 0 <= subtask_index < len(instruction_tasks)
             else None
         )
+        return_origin_status = return_to_origin_completion_status(
+            robot_pose,
+            current_subtask,
+            navigation_instruction,
+            previous_mission_start_pose=(
+                previous_mission_start_pose
+            ),
+            session_start_pose=session_start_pose,
+            accept_radius_m=float(
+                getattr(
+                    self.args,
+                    "agent_return_start_accept_radius_m",
+                    RETURN_TO_ORIGIN_ACCEPT_RADIUS_M,
+                )
+            ),
+        )
         semantic_block = ""
         spatial_memory_block = format_spatial_memory_prompt(
             spatial_memory,
@@ -14538,6 +15165,40 @@ class VlmPixelShadow(Node):
                 "当前没有用户自然语言导航指令，请选择安全的可通行方向；"
                 "mission_complete 必须返回 false。\n"
             )
+        if (
+            not subtask_active
+            and return_origin_status["applicable"]
+        ):
+            if return_origin_status.get("distance_m") is None:
+                instruction_block += (
+                    "本指令要求返回较早行程的出发区域，但当前缺少可靠"
+                    "起点坐标；请继续根据历史轨迹和几何全局 BEV 导航，"
+                    "不要虚构精确起点。\n"
+                )
+            else:
+                instruction_block += (
+                    "返回起点判定基准：当前距参考起点 %.2f 米，"
+                    "可接受范围 %.2f 米，within_start_tolerance=%s。"
+                    "回到起点附近不要求厘米级重合或相同朝向；只要已在"
+                    "容差范围内且机械狗停稳，就应返回 "
+                    "mission_complete=true、action=stop，不要为了寻找"
+                    "精确原坐标继续绕行或反复选点。\n"
+                    % (
+                        float(return_origin_status["distance_m"]),
+                        float(
+                            return_origin_status[
+                                "accept_radius_m"
+                            ]
+                        ),
+                        (
+                            "true"
+                            if return_origin_status[
+                                "within_tolerance"
+                            ]
+                            else "false"
+                        ),
+                    )
+                )
         autonomous_observation_block = (
             agent_global_observations["prompt_block"]
         )
@@ -14945,6 +15606,7 @@ class VlmPixelShadow(Node):
                         )
                         or semantic_objects,
                         panorama_road_mask_capture.get("mask"),
+                        alignment_candidates=panorama_candidates,
                     )
                 ),
             )
@@ -15910,6 +16572,30 @@ class VlmPixelShadow(Node):
             mission_complete = bool(mission_complete_value)
         if action in ("stop", "complete", "arrived", "mission_complete"):
             mission_complete = True
+        completion_source = (
+            "vlm_decision" if mission_complete else ""
+        )
+        completion_reason = str(
+            decision.get("reason", "已到达指令目标")
+        )[:80]
+        if (
+            navigation_instruction
+            and not subtask_active
+            and return_origin_status["applicable"]
+            and return_origin_status["within_tolerance"]
+        ):
+            mission_complete = True
+            completion_source = "return_to_origin_tolerance"
+            completion_reason = (
+                "已进入出发区域附近：距参考起点 %.2f 米，"
+                "在 %.2f 米容差内且已停稳"
+                % (
+                    float(return_origin_status["distance_m"]),
+                    float(
+                        return_origin_status["accept_radius_m"]
+                    ),
+                )
+            )
         if (
             mission_complete
             and navigation_instruction
@@ -15926,9 +16612,9 @@ class VlmPixelShadow(Node):
                     0.0,
                     min(1.0, float(decision.get("confidence", 0.0))),
                 ),
-                "reason": str(
-                    decision.get("reason", "已到达指令目标")
-                )[:80],
+                "reason": completion_reason,
+                "mission_completion_source": completion_source,
+                "return_to_origin": dict(return_origin_status),
                 "elapsed_ms": round(elapsed_ms, 1),
             }
         walkable_value = decision.get("walkable", False)
@@ -18019,6 +18705,42 @@ def main():
         ),
     )
     parser.add_argument(
+        "--panorama-road-anchor-bandwidth-m",
+        type=float,
+        default=2.5,
+        help=(
+            "spatial bandwidth used to interpolate fused-BEV candidate "
+            "mapping residuals for a free panorama road point"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-road-anchor-max-residual-m",
+        type=float,
+        default=1.5,
+        help=(
+            "maximum residual for a fused-BEV candidate to be trusted as "
+            "a panorama calibration anchor"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-road-anchor-max-correction-m",
+        type=float,
+        default=0.9,
+        help=(
+            "maximum correction applied to one free panorama point from "
+            "fused-BEV candidate anchors"
+        ),
+    )
+    parser.add_argument(
+        "--panorama-road-anchor-min-count",
+        type=int,
+        default=1,
+        help=(
+            "minimum compatible fused-BEV candidate anchors required "
+            "before correcting a free panorama point"
+        ),
+    )
+    parser.add_argument(
         "--panorama-road-min-component-cells",
         type=int,
         default=32,
@@ -18323,6 +19045,15 @@ def main():
         help=(
             "distance used to mark the latest approved goal as actually "
             "reached after the robot stops"
+        ),
+    )
+    parser.add_argument(
+        "--agent-return-start-accept-radius-m",
+        type=float,
+        default=RETURN_TO_ORIGIN_ACCEPT_RADIUS_M,
+        help=(
+            "planar tolerance around an earlier mission/session start "
+            "that completes a natural-language return-to-start task"
         ),
     )
     parser.add_argument(
@@ -18709,6 +19440,7 @@ def main():
         or args.agent_history_window > 64
         or args.agent_history_repeat_radius_m <= 0.0
         or args.agent_goal_reached_radius_m <= 0.0
+        or not 0.5 <= args.agent_return_start_accept_radius_m <= 3.0
         or args.thinking_max_tokens < 256
         or args.fused_candidate_max_count <= 0
         or args.fused_candidate_max_count > 12
@@ -18762,6 +19494,10 @@ def main():
         or args.geometric_click_semantic_clearance_m < 0.0
         or args.geometric_click_snap_max_m < 0.0
         or args.geometric_click_snap_max_m > 2.0
+        or args.panorama_road_anchor_bandwidth_m <= 0.0
+        or args.panorama_road_anchor_max_residual_m < 0.0
+        or args.panorama_road_anchor_max_correction_m < 0.0
+        or args.panorama_road_anchor_min_count <= 0
         or args.hsgm_semantic_merge_distance <= 0.0
         or args.hsgm_semantic_hold_seconds <= 0.0
         or args.hsgm_semantic_max_objects <= 0
