@@ -9,6 +9,7 @@ lio_sc_pgo:
     fastlio_reset_epoch_topic: /fastlio/reset_epoch
     output_odom_topic: /LIO/pgo/odom
     reset_epoch_topic: /LIO/pgo/pose_reset_epoch
+    map_correction_topic: /LIO/pgo/map_correction
     health_topic: /LIO/pgo/health
     status_topic: /LIO/pgo/status
     loop_marker_topic: /LIO/pgo/loop_markers

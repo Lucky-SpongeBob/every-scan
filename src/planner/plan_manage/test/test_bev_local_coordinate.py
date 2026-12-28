@@ -224,6 +224,7 @@ def _global_node(
         global_lidar_min_range_m=0.25,
         global_lidar_max_range_m=8.0,
         global_lidar_max_height_m=1.6,
+        global_ray_angle_bins=360,
         global_update_interval_s=0.0,
         global_pose_max_skew_s=0.5,
         global_focus_range_m=12.0,
@@ -261,11 +262,25 @@ def _global_node(
     node.global_last_cloud_stamp = None
     node.global_last_update_result = {}
     node.global_incremental_status = {}
-    node.pose_reset_epoch = 0
+    node.mapping_epoch = 0
+    node.mapping_layers = {
+        0: (
+            node.global_mapper,
+            node.incremental_global,
+        )
+    }
+    node.pending_mapping_corrections = deque()
+    node.applied_pose_correction_stamps = set()
+    node.applied_pose_correction_stamp_order = deque()
+    node.pose_reset_epoch = None
     node.pose_reset_count = 0
     node.pose_reset_pending = False
     node.pose_reset_min_cloud_stamp_ns = None
     node.pose_reset_status = {}
+    node.pose_correction_pending = False
+    node.pose_correction_min_cloud_stamp_ns = None
+    node.pose_correction_count = 0
+    node.pose_correction_status = {}
     return node
 
 
@@ -355,6 +370,7 @@ def test_global_bev_requires_confirmation_and_free_rays_clear_stale_back_obstacl
 
 def test_pose_reset_archives_active_submap_and_rejects_cross_epoch_cloud():
     node = _global_node()
+    node.pose_reset_callback(SimpleNamespace(data=1))
     scan = _ground_scan((2.0, 0.0))
     assert node.global_mapper.insert_scan(scan, (0.0, 0.0, 0.0, 0.0))
     node.odom_history.append((5_000_000_000, 0.0, 0.0, 0.0, 0.0))
@@ -363,14 +379,19 @@ def test_pose_reset_archives_active_submap_and_rejects_cross_epoch_cloud():
         warning=lambda message: messages.append(message)
     )
 
-    node.pose_reset_callback(SimpleNamespace(data=1))
+    node.pose_reset_callback(SimpleNamespace(data=2))
 
-    assert node.pose_reset_epoch == 1
+    assert node.pose_reset_epoch == 2
+    assert node.mapping_epoch == 2
     assert node.pose_reset_count == 1
     assert node.pose_reset_pending is True
     assert not node.odom_history
     assert node.global_mapper.local_grid is None
-    assert len(node.global_mapper.finished_submaps) == 1
+    assert len(node.mapping_layers) == 2
+    assert (
+        node.mapping_layers[1][0].local_grid
+        is not None
+    )
     assert messages
 
     node.pose_reset_pending = False
@@ -380,6 +401,65 @@ def test_pose_reset_archives_active_submap_and_rejects_cross_epoch_cloud():
     current = _pointcloud(scan, frame_id="base", stamp_ns=6_100_000_000)
     assert node._pose_for_cloud(stale, (0.0, 0.0, 0.0)) is None
     assert node._pose_for_cloud(current, (0.0, 0.0, 0.0)) is not None
+
+
+def test_pose_correction_moves_only_its_tagged_bev_epoch():
+    node = _global_node()
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda message: None,
+        error=lambda message: None,
+    )
+    node.pose_reset_callback(SimpleNamespace(data=1))
+    node.incremental_global.update_world(
+        np.asarray([1.05]),
+        np.asarray([0.05]),
+        2.0,
+    )
+    node.pose_reset_callback(SimpleNamespace(data=2))
+    assert node.mapping_epoch == 2
+    node.incremental_global.update_world(
+        np.asarray([1.05]),
+        np.asarray([0.05]),
+        2.0,
+    )
+    node.pose_correction_pending = False
+    correction = SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=SimpleNamespace(sec=10, nanosec=0),
+            frame_id="world",
+        ),
+        child_frame_id="epoch:1",
+        transform=SimpleNamespace(
+            translation=SimpleNamespace(x=1.0, y=0.0),
+            rotation=SimpleNamespace(
+                x=0.0,
+                y=0.0,
+                z=0.0,
+                w=1.0,
+            ),
+        ),
+    )
+
+    node.pose_correction_callback(correction)
+
+    first_scores, first_inside = (
+        node.mapping_layers[1][1].sample_world(
+            np.asarray([2.05]),
+            np.asarray([0.05]),
+        )
+    )
+    second_scores, second_inside = (
+        node.mapping_layers[2][1].sample_world(
+            np.asarray([1.05]),
+            np.asarray([0.05]),
+        )
+    )
+    assert first_inside[0]
+    assert first_scores[0] > 1.0
+    assert second_inside[0]
+    assert second_scores[0] > 1.0
+    assert node.pose_correction_count == 1
+    assert node.pose_correction_pending is False
 
 
 def test_global_layers_render_finished_history_with_clean_metric_masks():

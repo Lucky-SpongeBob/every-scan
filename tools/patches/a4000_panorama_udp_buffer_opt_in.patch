@@ -1,0 +1,27 @@
+--- app/tools/post_process_http_with_stream.py
++++ app/tools/post_process_http_with_stream.py
+@@ -94,7 +94,13 @@
+         + env.get("LD_LIBRARY_PATH", "")
+     )
+     udp_buffer_shim = Path("/app/lib/libpanorama_udp_buffer.so")
+-    if udp_buffer_shim.is_file():
++    udp_buffer_shim_enabled = (
++        os.environ.get("PANORAMA_UDP_BUFFER_SHIM", "0")
++        .strip()
++        .lower()
++        in {"1", "true", "yes", "on"}
++    )
++    if udp_buffer_shim_enabled and udp_buffer_shim.is_file():
+         preload = env.get("LD_PRELOAD", "")
+         env["LD_PRELOAD"] = (
+             str(udp_buffer_shim)
+--- deploy/run-gpu0.sh
++++ deploy/run-gpu0.sh
+@@ -90,6 +90,8 @@
+     -e STITCH_DIRECTION_LOCK=0 \
+     -e STITCH_FLOWSTATE=0 \
+     -e STITCH_TYPE=1 \
++    -e PANORAMA_UDP_BUFFER_SHIM="${PANORAMA_UDP_BUFFER_SHIM:-1}" \
++    -e PANORAMA_UDP_RCVBUF_BYTES="${PANORAMA_UDP_RCVBUF_BYTES:-524288}" \
+     -e PANORAMA_OUTPUT_FPS="${PANORAMA_OUTPUT_FPS:-2}" \
+     -e PANORAMA_JPEG_QUALITY="${PANORAMA_JPEG_QUALITY:-95}" \

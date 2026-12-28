@@ -8,14 +8,10 @@ source "$SCRIPT_DIR/stack_lib.sh"
 REMOTE_HOME=${SCAN_REMOTE_HOME:-/home/unitree}
 REMOTE_ROOT=${SCAN_REMOTE_ROOT:-$REMOTE_HOME/SCAN-Planner}
 REMOTE_LOG_DIR=${SCAN_REMOTE_LOG_DIR:-/tmp/scan_planner_logs}
-LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
-OVERLAY_BINARY=${SCAN_YOLO_OVERLAY_BIN:-$LOCAL_WS/install/scan_planner/lib/scan_planner/yolo_overlay_node}
 DETECTION_PORT=${SCAN_YOLO_PORT:-8767}
 DETECTION_URL=${SCAN_YOLO_URL:-http://$GO2_WIFI_HOST:$DETECTION_PORT/latest_detections.json}
-SEMANTIC_URL=${SCAN_SEMANTIC_OVERLAY_URL:-http://$GO2_WIFI_HOST:8768/overlay.jpg}
-CAMERA_URL=${SCAN_CAMERA_URL:-http://$GO2_WIFI_HOST:8765/frame.jpg}
 YOLO_ENGINE=${SCAN_YOLO_ENGINE:-$REMOTE_ROOT/perception/engines/yolov8s_worldv2_indoor_fp16.engine}
 YOLO_NAMES=${SCAN_YOLO_NAMES:-$REMOTE_ROOT/perception/engines/yolov8s_worldv2_indoor.classes.txt}
 YOLO_CLASSES_SOURCE=${SCAN_YOLO_CLASSES_SOURCE:-$LOCAL_WS/perception/yolo_world/classes.txt}
@@ -25,21 +21,12 @@ YOLO_JSON=${SCAN_YOLO_JSON:-$REMOTE_ROOT/perception/data/latest_detections.json}
 YOLO_INTERVAL=${SCAN_YOLO_INTERVAL:-0.4}
 YOLO_CONFIDENCE=${SCAN_YOLO_CONFIDENCE:-0.25}
 YOLO_WRITE_IMAGE=${SCAN_YOLO_WRITE_IMAGE:-0}
-DETECTION_STALE=${SCAN_YOLO_STALE:-0.8}
-OVERLAY_WIDTH=${SCAN_OVERLAY_WIDTH:-0}
-LOCAL_OVERLAY_ENABLE=${SCAN_YOLO_LOCAL_OVERLAY:-1}
 
 die() {
   printf '错误: %s\n' "$*" >&2
   exit 1
 }
 
-front_camera_defaults || die "SCAN_CAMERA_ENABLE 只能是 1/0: $CAMERA_ENABLE"
-case "$LOCAL_OVERLAY_ENABLE" in
-  1|true|on) LOCAL_OVERLAY_ENABLED=1 ;;
-  0|false|off) LOCAL_OVERLAY_ENABLED=0 ;;
-  *) die "SCAN_YOLO_LOCAL_OVERLAY 只能是 1/0: $LOCAL_OVERLAY_ENABLE" ;;
-esac
 case "$YOLO_WRITE_IMAGE" in
   1|true|on) YOLO_IMAGE_ARG="" ;;
   0|false|off) YOLO_IMAGE_ARG="--no-image" ;;
@@ -48,11 +35,6 @@ esac
 
 command -v ssh >/dev/null 2>&1 || die "找不到 ssh"
 ssh -o ConnectTimeout=5 "$GO2_HOST" true || die "无法 SSH 连接 $GO2_HOST"
-front_camera_relay_running || die "前置相机 relay 未运行，请先启动 SCAN-Planner 相机链路"
-[[ -f /opt/ros/foxy/setup.bash ]] || die "缺少 /opt/ros/foxy/setup.bash"
-[[ -f "$LOCAL_WS/install/local_setup.bash" ]] || die "缺少 $LOCAL_WS/install/local_setup.bash"
-[[ -x "$OVERLAY_BINARY" ]] || \
-  die "缺少 $OVERLAY_BINARY，请先编译 scan_planner"
 [[ -f "$YOLO_CLASSES_SOURCE" ]] || \
   die "缺少类别表 $YOLO_CLASSES_SOURCE"
 
@@ -118,37 +100,6 @@ until curl -fsS --max-time 1 "$DETECTION_URL" 2>/dev/null | grep -Fq '"objects"'
   sleep 0.5
 done
 printf '检测 JSON 已就绪: %s\n' "$DETECTION_URL"
-
-if (( LOCAL_OVERLAY_ENABLED == 0 )); then
-  printf 'YOLO 检测服务已启动；物体框由 VLM 叠加到 %s\n' \
-    "/go2/front_camera/vlm_point_overlay"
-  printf '远端日志: %s/yolo.log\n' "$REMOTE_LOG_DIR"
-  exit 0
-fi
-
-stop_local_pgids "Camera decoder" 'image_transport republish|image_transport/republish' quiet
-stop_local_pgids "YOLO overlay" 'yolo_overlay_node( |$)' quiet
-stop_local_pgids "Combined camera overlay" 'combined_camera_overlay\.py' quiet
-
-set +u
-# shellcheck disable=SC1091
-source /opt/ros/foxy/setup.bash
-# shellcheck disable=SC1090
-source "$LOCAL_WS/install/local_setup.bash"
-set -u
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI=file://${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
-export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
-
-mkdir -p "$LOCAL_LOG_DIR"
-setsid -f bash -c \
-  "cd $(printf '%q' "$LOCAL_WS") && exec $(printf '%q' "$OVERLAY_BINARY") --input-topic $(printf '%q' "$CAMERA_COMPRESSED_TOPIC") --output-topic $(printf '%q' "$CAMERA_TOPIC") --detections-url $(printf '%q' "$DETECTION_URL") --semantic-url $(printf '%q' "$SEMANTIC_URL") --stale-after $(printf '%q' "$DETECTION_STALE") --output-width $(printf '%q' "$OVERLAY_WIDTH")" \
-  >"$LOCAL_LOG_DIR/combined_camera_overlay.log" 2>&1 </dev/null
-
-if wait_local_topic "$CAMERA_TOPIC" 8; then
-  printf 'SegFormer + YOLO 融合画面已启动: %s -> %s\n' "$CAMERA_COMPRESSED_TOPIC" "$CAMERA_TOPIC"
-  printf '日志: %s/combined_camera_overlay.log\n' "$LOCAL_LOG_DIR"
-else
-  tail -n 60 "$LOCAL_LOG_DIR/combined_camera_overlay.log" >&2 2>/dev/null || true
-  die "融合叠加节点未发布 $CAMERA_TOPIC"
-fi
+printf 'YOLO 检测服务已启动；物体框由 VLM 叠加到 %s\n' \
+  "/go2/front_camera/vlm_point_overlay"
+printf '远端日志: %s/yolo.log\n' "$REMOTE_LOG_DIR"

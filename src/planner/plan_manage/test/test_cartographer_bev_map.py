@@ -10,6 +10,7 @@ sys.path.insert(0, str(SCRIPTS))
 from cartographer_bev_map import (  # noqa: E402
     CartographerBEVMapper,
     IncrementalGlobalBEV,
+    LogOddsGrid,
     filter_mapping_points,
     project_scan_to_local_view,
 )
@@ -127,7 +128,7 @@ def test_recenter_preserves_overlapping_submap_cells():
     assert scores[0] == 2.5
 
 
-def test_pose_reset_seals_active_submap_without_deleting_history():
+def test_world_correction_moves_cartographer_submaps_without_losing_history():
     mapper = CartographerBEVMapper(
         local_resolution=0.1,
         local_size_m=6.0,
@@ -140,16 +141,59 @@ def test_pose_reset_seals_active_submap_without_deleting_history():
     scan[20:, 0] = 2.0
     scan[20:, 2] = 0.5
     assert mapper.insert_scan(scan, (0.0, 0.0, 0.1, 0.0))
-    assert mapper.reset_active_submap("test-epoch") is True
-    assert len(mapper.finished_submaps) == 1
-    assert mapper.local_grid is None
-    assert mapper.insert_scan(scan, (2.0, 0.0, 0.1, 0.0))
+    assert mapper.transform_world(1.0, 0.0, 0.0) > 0
+    assert mapper.local_grid is not None
     scores, inside = mapper.sample_global(
-        np.asarray([2.05]),
+        np.asarray([3.05]),
         np.asarray([0.05]),
     )
     assert inside[0]
     assert scores[0] >= mapper.occupied_threshold
+
+
+def test_world_correction_moves_probability_cells_and_sparse_tiles():
+    grid = LogOddsGrid(
+        resolution=0.1,
+        width_m=5.0,
+        height_m=5.0,
+        origin_x=-2.5,
+        origin_y=-2.5,
+        min_log_odds=-4.0,
+        max_log_odds=4.0,
+    )
+    grid.update_world(
+        np.asarray([1.05]),
+        np.asarray([0.05]),
+        2.0,
+    )
+    assert grid.transform_world(2.0, 1.0, np.pi / 2.0) == 1
+    scores, inside = grid.sample_world(
+        np.asarray([1.95]),
+        np.asarray([2.05]),
+    )
+    assert inside[0]
+    assert np.isclose(scores[0], 2.0)
+
+    incremental = IncrementalGlobalBEV(resolution=0.1)
+    incremental.update_world(
+        np.asarray([1.05]),
+        np.asarray([0.05]),
+        2.0,
+    )
+    assert (
+        incremental.transform_world(
+            2.0,
+            1.0,
+            np.pi / 2.0,
+        )
+        == 1
+    )
+    scores, inside = incremental.sample_world(
+        np.asarray([1.95]),
+        np.asarray([2.05]),
+    )
+    assert inside[0]
+    assert np.isclose(scores[0], 2.0)
 
 
 def test_miss_updates_can_clear_stale_obstacle():

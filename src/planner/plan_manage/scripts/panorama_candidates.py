@@ -2163,63 +2163,6 @@ def _draw_wrapped_candidate_marker(
             cv2.LINE_AA,
         )
 
-
-def _draw_wrapped_label(
-    image,
-    text,
-    x,
-    y,
-    color,
-    *,
-    scale=0.5,
-    thickness=1,
-):
-    """Draw Astra's dark-backed label without crossing the panorama seam."""
-    height, width = image.shape[:2]
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    (text_width, text_height), baseline = cv2.getTextSize(
-        text,
-        font,
-        scale,
-        thickness,
-    )
-    padding = 4
-    left = int(
-        np.clip(
-            x - text_width // 2 - padding,
-            padding,
-            width - text_width - 3 * padding,
-        )
-    )
-    top = int(
-        np.clip(
-            y - text_height - baseline - padding,
-            padding,
-            height - text_height - 3 * padding,
-        )
-    )
-    cv2.rectangle(
-        image,
-        (left, top),
-        (
-            left + text_width + 2 * padding,
-            top + text_height + baseline + 2 * padding,
-        ),
-        (18, 22, 26),
-        -1,
-    )
-    cv2.putText(
-        image,
-        text,
-        (left + padding, top + text_height + padding),
-        font,
-        scale,
-        color,
-        thickness,
-        cv2.LINE_AA,
-    )
-
-
 def annotate_panorama_candidates(
     image,
     candidates,

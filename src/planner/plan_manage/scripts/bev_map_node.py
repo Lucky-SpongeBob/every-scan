@@ -474,23 +474,9 @@ def focus_geometric_bev_on_corridor(
 
 
 class BevMapNode(Node):
-    def __init__(self, args):
-        super().__init__("bev_map_node")
-        self.args = args
-        self.lock = threading.Lock()
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.latest_cloud = None
-        self.latest_odom = None
-        self.odom_history = deque(
-            maxlen=int(args.global_odom_history_size)
-        )
-        self.range_m = args.range_m
-        self.stable_image = None
-        self.stable_image_bytes = None
-        self.stable_pose = None
-        self.stable_cloud_stamp = None
-        self.global_mapper = CartographerBEVMapper(
+    def _create_global_mapper(self):
+        args = self.args
+        return CartographerBEVMapper(
             local_resolution=args.global_resolution_m,
             local_size_m=args.global_local_map_size_m,
             global_resolution=args.global_resolution_m,
@@ -511,8 +497,10 @@ class BevMapNode(Node):
             max_height=args.global_lidar_max_height_m,
             ray_angle_bins=args.global_ray_angle_bins,
         )
-        self.incremental_global = IncrementalGlobalBEV(
-            resolution=args.global_resolution_m,
+
+    def _create_incremental_global(self):
+        return IncrementalGlobalBEV(
+            resolution=self.args.global_resolution_m,
             # Local obstacle filtering already requires repeated LiDAR
             # confirmation, so a committed local wall should become visible
             # in the global aggregate without an extra several-frame delay.
@@ -522,6 +510,38 @@ class BevMapNode(Node):
             max_log_odds=4.0,
             tile_size_cells=50,
         )
+
+    def __init__(self, args):
+        super().__init__("bev_map_node")
+        self.args = args
+        self.lock = threading.Lock()
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.latest_cloud = None
+        self.latest_odom = None
+        self.odom_history = deque(
+            maxlen=int(args.global_odom_history_size)
+        )
+        self.range_m = args.range_m
+        self.stable_image = None
+        self.stable_image_bytes = None
+        self.stable_pose = None
+        self.stable_cloud_stamp = None
+        self.mapping_epoch = 0
+        self.global_mapper = self._create_global_mapper()
+        self.incremental_global = self._create_incremental_global()
+        # Every SC-PGO pose session owns its own probability layer. Loop
+        # corrections may warp the active layer; completed epochs are frozen
+        # and remain available for sampling and global planning.
+        self.mapping_layers = {
+            self.mapping_epoch: (
+                self.global_mapper,
+                self.incremental_global,
+            )
+        }
+        self.pending_mapping_corrections = deque()
+        self.applied_pose_correction_stamps = set()
+        self.applied_pose_correction_stamp_order = deque()
         self.global_last_update_monotonic = None
         self.global_last_cloud_stamp = None
         self.global_last_update_result = {}
@@ -531,6 +551,10 @@ class BevMapNode(Node):
         self.pose_reset_pending = False
         self.pose_reset_min_cloud_stamp_ns = None
         self.pose_reset_status = {}
+        self.pose_correction_pending = False
+        self.pose_correction_min_cloud_stamp_ns = None
+        self.pose_correction_count = 0
+        self.pose_correction_status = {}
         self.pending_plan_goal = None
         self.global_path_world = None
         self.global_waypoints_world = None
@@ -560,6 +584,12 @@ class BevMapNode(Node):
             UInt64,
             args.pose_reset_epoch_topic,
             self.pose_reset_callback,
+            reset_qos,
+        )
+        self.create_subscription(
+            TransformStamped,
+            args.map_correction_topic,
+            self.pose_correction_callback,
             reset_qos,
         )
         self.create_subscription(
@@ -660,6 +690,25 @@ class BevMapNode(Node):
                 self.pose_reset_min_cloud_stamp_ns = int(
                     sample[0] - margin_ns
                 )
+            if (
+                self.pose_correction_pending
+                and sample is not None
+            ):
+                self.pose_correction_pending = False
+                margin_ns = int(
+                    round(
+                        min(
+                            0.05,
+                            float(
+                                self.args.global_pose_max_skew_s
+                            ),
+                        )
+                        * 1e9
+                    )
+                )
+                self.pose_correction_min_cloud_stamp_ns = int(
+                    sample[0] - margin_ns
+                )
             if sample is not None:
                 if (
                     self.odom_history
@@ -687,41 +736,307 @@ class BevMapNode(Node):
                     else:
                         self.odom_history.insert(index, sample)
 
+    def _bind_initial_mapping_epoch_locked(self, epoch):
+        layers = getattr(self, "mapping_layers", None)
+        if layers is None:
+            layers = {}
+            self.mapping_layers = layers
+        current_epoch = int(
+            getattr(self, "mapping_epoch", 0)
+        )
+        current_layer = (
+            self.global_mapper,
+            self.incremental_global,
+        )
+        if current_epoch != epoch:
+            if layers.get(current_epoch) == current_layer:
+                layers.pop(current_epoch, None)
+            layers[epoch] = current_layer
+            self.mapping_epoch = int(epoch)
+        elif epoch not in layers:
+            layers[epoch] = current_layer
+
+    def _start_mapping_epoch_locked(self, epoch):
+        layers = getattr(self, "mapping_layers", None)
+        if layers is None:
+            layers = {
+                int(
+                    getattr(self, "mapping_epoch", 0)
+                ): (
+                    self.global_mapper,
+                    self.incremental_global,
+                )
+            }
+            self.mapping_layers = layers
+        if epoch in layers:
+            self.mapping_epoch = int(epoch)
+            self.global_mapper, self.incremental_global = layers[epoch]
+            return False
+        mapper = self._create_global_mapper()
+        incremental = self._create_incremental_global()
+        layers[int(epoch)] = (mapper, incremental)
+        self.mapping_epoch = int(epoch)
+        self.global_mapper = mapper
+        self.incremental_global = incremental
+        return True
+
+    @staticmethod
+    def _pose_correction_epoch(message):
+        child_frame = str(
+            getattr(message, "child_frame_id", "")
+        ).strip()
+        prefix = "epoch:"
+        if not child_frame.startswith(prefix):
+            return None
+        try:
+            return int(
+                child_frame[len(prefix):].split(
+                    ":",
+                    1,
+                )[0]
+            )
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _pose_correction_tuple(message):
+        transform = message.transform
+        translation = transform.translation
+        rotation = transform.rotation
+        values = (
+            float(translation.x),
+            float(translation.y),
+            float(rotation.x),
+            float(rotation.y),
+            float(rotation.z),
+            float(rotation.w),
+        )
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("non-finite pose correction")
+        norm = math.sqrt(
+            rotation.x * rotation.x
+            + rotation.y * rotation.y
+            + rotation.z * rotation.z
+            + rotation.w * rotation.w
+        )
+        if norm < 1e-9:
+            raise ValueError("zero pose correction quaternion")
+        yaw = yaw_from_quaternion(rotation)
+        return float(translation.x), float(translation.y), yaw
+
+    def _apply_pose_correction_locked(
+        self,
+        epoch,
+        correction,
+    ):
+        layers = getattr(self, "mapping_layers", {})
+        layer = layers.get(int(epoch))
+        if layer is None:
+            if int(epoch) < int(
+                getattr(self, "mapping_epoch", 0)
+            ):
+                return {
+                    "applied": False,
+                    "reason": "obsolete-less-than-current-epoch",
+                    "mapper_cells": 0,
+                    "global_cells": 0,
+                    "active_layer": False,
+                }
+            pending = getattr(
+                self,
+                "pending_mapping_corrections",
+                None,
+            )
+            if pending is None:
+                pending = deque()
+                self.pending_mapping_corrections = pending
+            pending.append((int(epoch), correction))
+            return None
+        mapper, incremental = layer
+        dx, dy, yaw = correction
+        mapper_cells = mapper.transform_world(dx, dy, yaw)
+        global_cells = incremental.transform_world(dx, dy, yaw)
+        return {
+            "applied": True,
+            "mapper_cells": int(mapper_cells),
+            "global_cells": int(global_cells),
+            "active_layer": int(epoch)
+            == int(
+                getattr(self, "mapping_epoch", 0)
+            ),
+        }
+
+    def _clear_cross_correction_odometry_locked(self):
+        # Do not interpolate a cloud stamp across an old and a newly corrected
+        # coordinate frame. The next odometry sample establishes the new
+        # timestamp baseline.
+        self.odom_history.clear()
+        self.latest_odom = None
+        self.latest_cloud = None
+        self.global_last_cloud_stamp = None
+        self.global_last_update_monotonic = None
+        self.pose_correction_pending = True
+        self.pose_correction_min_cloud_stamp_ns = None
+
+    def pose_correction_callback(self, message):
+        try:
+            correction = self._pose_correction_tuple(message)
+        except ValueError as error:
+            self.get_logger().error(
+                "Rejected map correction: %s" % error
+            )
+            return
+        stamp = (
+            int(message.header.stamp.sec),
+            int(message.header.stamp.nanosec),
+        )
+        epoch = self._pose_correction_epoch(message)
+        with self.lock:
+            if stamp in self.applied_pose_correction_stamps:
+                return
+            if epoch is None:
+                epoch = (
+                    self.pose_reset_epoch
+                    if self.pose_reset_epoch is not None
+                    else self.mapping_epoch
+                )
+            if self.pose_reset_epoch is None:
+                self._bind_initial_mapping_epoch_locked(epoch)
+                self.pose_reset_epoch = int(epoch)
+            result = self._apply_pose_correction_locked(
+                int(epoch),
+                correction,
+            )
+            self.applied_pose_correction_stamps.add(stamp)
+            self.applied_pose_correction_stamp_order.append(stamp)
+            while len(self.applied_pose_correction_stamp_order) > 1024:
+                expired = (
+                    self.applied_pose_correction_stamp_order.popleft()
+                )
+                self.applied_pose_correction_stamps.discard(
+                    expired
+                )
+            if result is None:
+                self.pose_correction_status = {
+                    "source_epoch": int(epoch),
+                    "pending": True,
+                    "applied": int(self.pose_correction_count),
+                }
+                return
+            if not result.get("applied", False):
+                self.pose_correction_status = {
+                    "source_epoch": int(epoch),
+                    "ignored": result.get(
+                        "reason",
+                        "not-applicable",
+                    ),
+                    "applied": int(self.pose_correction_count),
+                }
+                return
+            self.pose_correction_count += 1
+            self.pose_correction_status = {
+                "source_epoch": int(epoch),
+                "sequence": int(self.pose_correction_count),
+                "history_corrected": True,
+                "translation_m": math.hypot(
+                    correction[0],
+                    correction[1],
+                ),
+                "yaw_deg": math.degrees(correction[2]),
+                **result,
+            }
+            if result.get("active_layer"):
+                self._clear_cross_correction_odometry_locked()
+        self.get_logger().warning(
+            "Applied SC-PGO map correction to BEV epoch %d: "
+            "dx=%.3f m, dy=%.3f m, yaw=%.2f deg; "
+            "mapper_cells=%d, global_cells=%d"
+            % (
+                epoch,
+                correction[0],
+                correction[1],
+                math.degrees(correction[2]),
+                result["mapper_cells"],
+                result["global_cells"],
+            )
+        )
+
     def pose_reset_callback(self, message):
         epoch = int(message.data)
         with self.lock:
             if self.pose_reset_epoch is None:
                 self.pose_reset_epoch = epoch
+                self._bind_initial_mapping_epoch_locked(epoch)
                 return
             if epoch == self.pose_reset_epoch:
                 return
+            old_epoch = int(
+                getattr(self, "mapping_epoch", 0)
+            )
             self.pose_reset_epoch = epoch
             self.pose_reset_count += 1
             self.pose_reset_pending = True
             self.pose_reset_min_cloud_stamp_ns = None
-            # Never interpolate an observation across a coordinate
-            # discontinuity. The next odometry sample only establishes the
-            # timestamp baseline; historical global observations remain.
-            self.odom_history.clear()
-            self.latest_odom = None
-            self.latest_cloud = None
-            self.global_last_cloud_stamp = None
-            self.global_last_update_monotonic = None
+            self._clear_cross_correction_odometry_locked()
+            started = self._start_mapping_epoch_locked(epoch)
+            pending = getattr(
+                self,
+                "pending_mapping_corrections",
+                deque(),
+            )
+            still_pending = deque()
+            while pending:
+                source_epoch, correction = pending.popleft()
+                if source_epoch == int(epoch):
+                    result = self._apply_pose_correction_locked(
+                        source_epoch,
+                        correction,
+                    )
+                    if result and result.get("applied"):
+                        self.pose_correction_count += 1
+                        self.pose_correction_status = {
+                            "source_epoch": int(source_epoch),
+                            "sequence": int(
+                                self.pose_correction_count
+                            ),
+                            "history_corrected": True,
+                            "translation_m": math.hypot(
+                                correction[0],
+                                correction[1],
+                            ),
+                            "yaw_deg": math.degrees(
+                                correction[2]
+                            ),
+                            **result,
+                        }
+                elif source_epoch < int(epoch):
+                    # A fresh BEV started after this old session completed.
+                    # There is no local layer to move and no need to apply it
+                    # to the new session.
+                    continue
+                else:
+                    still_pending.append(
+                        (source_epoch, correction)
+                    )
+            self.pending_mapping_corrections = still_pending
             self.pose_reset_status = {
-                "epoch": epoch,
+                "epoch": int(epoch),
+                "previous_epoch": old_epoch,
                 "resets": int(self.pose_reset_count),
                 "history_preserved": True,
+                "stored_epochs": int(len(self.mapping_layers)),
             }
-        archived = False
-        if hasattr(self, "global_mapper"):
-            archived = self.global_mapper.reset_active_submap(
-                "pose-reset-%d" % epoch
-            )
         self.get_logger().warning(
-            "LIO pose reset epoch %d: cleared cross-epoch odometry and "
-            "sealed the active local submap (archived=%s); historical "
-            "global BEV retained"
-            % (epoch, archived)
+            "LIO pose reset epoch %d: sealed mapping epoch %d and "
+            "started corrected epoch %d (new_layer=%s, stored=%d); "
+            "historical global BEV retained"
+            % (
+                epoch,
+                old_epoch,
+                epoch,
+                started,
+                len(self.mapping_layers),
+            )
         )
 
     def zoom_callback(self, message):
@@ -1121,11 +1436,23 @@ class BevMapNode(Node):
                 "pose_reset_min_cloud_stamp_ns",
                 None,
             )
+        correction_minimum_cloud_stamp_ns = getattr(
+            self,
+            "pose_correction_min_cloud_stamp_ns",
+            None,
+        )
         cloud_stamp = _message_stamp_ns(cloud)
         if (
             cloud_stamp is not None
             and minimum_cloud_stamp_ns is not None
             and cloud_stamp < minimum_cloud_stamp_ns
+        ):
+            return None
+        if (
+            cloud_stamp is not None
+            and correction_minimum_cloud_stamp_ns is not None
+            and cloud_stamp
+            < correction_minimum_cloud_stamp_ns
         ):
             return None
         if fallback_pose is None and latest_odom is not None:
@@ -1418,6 +1745,123 @@ class BevMapNode(Node):
             self._pose_anchor(odom),
         )
 
+    def _mapping_layer_items(self):
+        layers = getattr(self, "mapping_layers", None)
+        if not layers:
+            epoch = int(getattr(self, "mapping_epoch", 0))
+            return [
+                (
+                    epoch,
+                    (
+                        self.global_mapper,
+                        self.incremental_global,
+                    ),
+                )
+            ]
+        items = sorted(
+            (
+                int(epoch),
+                layer,
+            )
+            for epoch, layer in layers.items()
+        )
+        current_epoch = int(getattr(self, "mapping_epoch", 0))
+        current_layer = (
+            self.global_mapper,
+            self.incremental_global,
+        )
+        if not any(
+            layer[1] is self.incremental_global
+            for _, layer in items
+        ):
+            items.append((current_epoch, current_layer))
+            items.sort(key=lambda item: item[0])
+        return items
+
+    def _sample_incremental_layers(
+        self,
+        world_x,
+        world_y,
+    ):
+        shape = np.shape(world_x)
+        scores = np.zeros(shape, dtype=np.float32)
+        observed = np.zeros(shape, dtype=bool)
+        flat_scores = scores.reshape(-1)
+        flat_observed = observed.reshape(-1)
+        for _, layer in self._mapping_layer_items():
+            incoming, inside = layer[1].sample_world(
+                world_x,
+                world_y,
+            )
+            incoming = incoming.reshape(-1)
+            evidence = (
+                inside.reshape(-1)
+                & (np.abs(incoming) > 1e-6)
+            )
+            if not np.any(evidence):
+                continue
+            incoming = incoming[evidence]
+            selected = np.flatnonzero(evidence)
+            previously_observed = flat_observed[selected]
+            update = ~previously_observed
+            if np.any(previously_observed):
+                current = flat_scores[
+                    selected[previously_observed]
+                ]
+                incoming_existing = incoming[
+                    previously_observed
+                ]
+                same_sign = (
+                    current * incoming_existing > 0.0
+                )
+                stronger = same_sign & (
+                    np.abs(incoming_existing)
+                    > np.abs(current)
+                )
+                confirmed_clear = (
+                    (
+                        current
+                        >= self.global_mapper.occupied_threshold
+                    )
+                    & (
+                        incoming_existing
+                        <= self.global_mapper.confirmed_free_threshold
+                    )
+                )
+                confirmed_obstacle = (
+                    (
+                        current
+                        <= self.global_mapper.free_threshold
+                    )
+                    & (
+                        incoming_existing
+                        >= self.global_mapper.occupied_threshold
+                    )
+                )
+                update[previously_observed] = (
+                    stronger
+                    | confirmed_clear
+                    | confirmed_obstacle
+                )
+            flat_scores[selected[update]] = incoming[update]
+            flat_observed[selected] = True
+        return scores, observed
+
+    def _combined_incremental_bounds(self):
+        all_bounds = []
+        for _, layer in self._mapping_layer_items():
+            bounds = layer[1].active_bounds()
+            if bounds is not None:
+                all_bounds.append(bounds)
+        if not all_bounds:
+            return None
+        return (
+            min(item[0] for item in all_bounds),
+            max(item[1] for item in all_bounds),
+            min(item[2] for item in all_bounds),
+            max(item[3] for item in all_bounds),
+        )
+
     def _global_world_bounds(self, current_pose):
         bounds = [
             tuple(float(value) for value in item)
@@ -1437,6 +1881,11 @@ class BevMapNode(Node):
             bounds.append(
                 tuple(float(value) for value in active)
             )
+        combined_incremental = (
+            self._combined_incremental_bounds()
+        )
+        if combined_incremental is not None:
+            bounds.append(combined_incremental)
         if not bounds:
             return None
         min_x = min(item[0] for item in bounds)
@@ -1577,7 +2026,7 @@ class BevMapNode(Node):
             origin_y=origin_y,
             view_range_m=view_range,
         )
-        global_bounds = self.incremental_global.active_bounds()
+        global_bounds = self._combined_incremental_bounds()
         if global_bounds is None:
             return None
         min_x, max_x, min_y, max_y = global_bounds
@@ -1647,7 +2096,7 @@ class BevMapNode(Node):
             display_world_y,
         )
         global_scores, global_inside = (
-            self.incremental_global.sample_world(
+            self._sample_incremental_layers(
                 display_world_x,
                 display_world_y,
             )
@@ -1751,9 +2200,18 @@ class BevMapNode(Node):
         unknown_mask = (
             (road_mask == 0) & (obstacle_mask == 0)
         ).astype(np.uint8) * 255
+        mapping_layers = self._mapping_layer_items()
+        total_tiles = sum(
+            len(layer[1].tiles)
+            for _, layer in mapping_layers
+        )
         with self.lock:
             self.global_incremental_status = {
                 "mode": "incremental_local_to_global",
+                "mapping_epoch": int(
+                    getattr(self, "mapping_epoch", 0)
+                ),
+                "mapping_epochs": int(len(mapping_layers)),
                 "revision": int(
                     self.incremental_global.revision
                 ),
@@ -1761,7 +2219,7 @@ class BevMapNode(Node):
                     self.incremental_global.commit_count
                 ),
                 "tiles": int(
-                    len(self.incremental_global.tiles)
+                    total_tiles
                 ),
                 "bounds": [round(value, 3) for value in (
                     global_bounds
@@ -2008,6 +2466,12 @@ class BevMapNode(Node):
             reset_epoch = self.pose_reset_epoch
             reset_count = int(self.pose_reset_count)
             reset_status = dict(self.pose_reset_status)
+            correction_count = int(
+                self.pose_correction_count
+            )
+            correction_status = dict(
+                self.pose_correction_status
+            )
         global_meta = {
             "stamp": (
                 message.header.stamp.sec
@@ -2053,6 +2517,8 @@ class BevMapNode(Node):
                 "pose_reset_epoch": reset_epoch,
                 "pose_reset_count": reset_count,
                 "pose_reset": reset_status,
+                "map_correction_count": correction_count,
+                "map_correction": correction_status,
                 "history_preserved": True,
             },
             "revision": int(self.global_mapper.revision),
@@ -2335,7 +2801,11 @@ def main():
     parser.add_argument("--odom-topic", default="/LIO/odom_vehicle")
     parser.add_argument(
         "--pose-reset-epoch-topic",
-        default="/LIO/pose_reset_epoch",
+        default="/LIO/pgo/pose_reset_epoch",
+    )
+    parser.add_argument(
+        "--map-correction-topic",
+        default="/LIO/pgo/map_correction",
     )
     parser.add_argument("--image-topic", default="/bev_map/image")
     parser.add_argument(

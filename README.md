@@ -31,9 +31,11 @@ colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 ```
 
-`ros_gz_*` 与 Gazebo Fortress 仅用于可选的物理仿真，SCAN-Planner 自带的 CPU 点云仿真不依赖它们。Foxy 迁移细节见 [`FOXY_MIGRATION.md`](FOXY_MIGRATION.md)。
+`ros_gz_*` 与 Gazebo Fortress 仅用于可选的物理仿真，SCAN-Planner 自带的 CPU 点云仿真不依赖它们。
 
-Go2 实机部署、DDS/TCP 桥接和排障见 [`必看.md`](必看.md)，日常启动命令见 [`启动命令.md`](启动命令.md)。
+Go2 实机部署、构建、启动和排障见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)，
+DDS/TCP 桥接及脚本细节见 [`tools/README.md`](tools/README.md)。首次部署可直接运行
+`./run_project.sh --help` 查看入口和配置。
 
 ### ROS 2 Humble（Ubuntu 22.04）
 

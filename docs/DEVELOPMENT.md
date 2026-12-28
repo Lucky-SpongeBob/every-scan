@@ -166,8 +166,8 @@ ros2 topic hz /LIO/clouds_lidar
 ## 文档入口
 
 - 快速构建与通用 ROS 2 用法：`README.md`
-- Go2 实机部署与排障：`必看.md`、`启动命令.md`
-- 脚本和网络/桥接细节：`tools/README.md`
+- Go2 实机启动、停止和排障：`run_project.sh --help`、`tools/start_scan_stack.sh --help`
+- 脚本、网络、桥接和部署细节：`tools/README.md`
 - 感知模型与运行环境：`perception/README.md`
 - 当前架构：`docs/ARCHITECTURE.md`
 - 调试资料约定：`debug/README.md`

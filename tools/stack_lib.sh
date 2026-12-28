@@ -81,10 +81,6 @@ front_camera_calibration_running() {
   pgrep -f 'go2_camera_calibration.*front_camera_calibration\.launch\.py' >/dev/null 2>&1
 }
 
-front_camera_overlay_running() {
-  pgrep -f 'yolo_overlay_node( |$)' >/dev/null 2>&1
-}
-
 front_camera_start() {
   local local_ws=$1
   local python=$2
@@ -103,7 +99,7 @@ front_camera_start() {
     fi
   fi
 
-  if ! front_camera_decoder_running && ! front_camera_overlay_running; then
+  if ! front_camera_decoder_running; then
     printf '启动相机 C++ 解码...\n'
     setsid -f bash -c \
       "cd $(printf '%q' "$local_ws") && exec ros2 run image_transport republish compressed in/compressed:=$(printf '%q' "$CAMERA_COMPRESSED_TOPIC") raw out:=$(printf '%q' "$CAMERA_TOPIC")" \

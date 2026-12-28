@@ -19,6 +19,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <geometry_msgs/msg/transform_stamped.hpp>
 #include <gtsam/geometry/Pose3.h>
 #include <iterator>
 #include <limits>
@@ -69,6 +70,7 @@ struct RawObservation {
 };
 struct FastlioResetRequest {
   gtsam::Pose3 anchor_pose;
+  gtsam::Pose3 map_correction;
   std::uint64_t epoch_base{0};
   bool service_accepted{false};
 };
@@ -181,6 +183,8 @@ private:
     fastlio_reset_epoch_topic_ = declare_parameter<std::string>("fastlio_reset_epoch_topic", "/fastlio/reset_epoch");
     output_odom_topic_ = declare_parameter<std::string>("output_odom_topic", "/LIO/pgo/odom");
     reset_epoch_topic_ = declare_parameter<std::string>("reset_epoch_topic", "/LIO/pgo/pose_reset_epoch");
+    map_correction_topic_ =
+        declare_parameter<std::string>("map_correction_topic", "/LIO/pgo/map_correction");
     health_topic_ = declare_parameter<std::string>("health_topic", "/LIO/pgo/health");
     status_topic_ = declare_parameter<std::string>("status_topic", "/LIO/pgo/status");
     loop_marker_topic_ = declare_parameter<std::string>("loop_marker_topic", "/LIO/pgo/loop_markers");
@@ -492,6 +496,8 @@ private:
     fastlio_reset_client_ = create_client<std_srvs::srv::Trigger>(fastlio_reset_service_);
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(output_odom_topic_, rclcpp::QoS(20).reliable());
     reset_epoch_pub_ = create_publisher<std_msgs::msg::UInt64>(reset_epoch_topic_, latched_qos);
+    map_correction_pub_ =
+        create_publisher<geometry_msgs::msg::TransformStamped>(map_correction_topic_, latched_qos);
     health_pub_ = create_publisher<std_msgs::msg::Bool>(health_topic_, latched_qos);
     status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_, rclcpp::QoS(5).reliable());
     loop_marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(loop_marker_topic_, latched_qos);
@@ -595,6 +601,39 @@ private:
     std_msgs::msg::UInt64 message;
     message.data = reset_epoch_;
     reset_epoch_pub_->publish(message);
+  }
+  void publishMapCorrection(const gtsam::Pose3 &correction, std::uint64_t source_epoch) {
+    if (!correction.matrix().allFinite()) {
+      RCLCPP_ERROR(get_logger(), "Ignoring non-finite BEV map correction");
+      return;
+    }
+    const PoseDelta delta = poseDelta(gtsam::Pose3(), correction);
+    if (!std::isfinite(delta.translation) || !std::isfinite(delta.rotation) ||
+        (delta.translation < 1e-4 && delta.rotation < 1e-4)) {
+      return;
+    }
+    geometry_msgs::msg::TransformStamped message;
+    message.header.stamp = now();
+    message.header.frame_id = map_frame_;
+    // A standard TransformStamped carries the correction while the child
+    // frame identifies which raw-pose session the transform belongs to.
+    message.child_frame_id = "epoch:" + std::to_string(source_epoch);
+    message.transform.translation.x = correction.x();
+    message.transform.translation.y = correction.y();
+    message.transform.translation.z = correction.z();
+    const auto rotation = correction.rotation().toQuaternion();
+    message.transform.rotation.x = rotation.x();
+    message.transform.rotation.y = rotation.y();
+    message.transform.rotation.z = rotation.z();
+    message.transform.rotation.w = rotation.w();
+    map_correction_pub_->publish(message);
+    RCLCPP_INFO(
+        get_logger(),
+        "Published map correction for pose epoch %llu: "
+        "translation %.3f m, rotation %.2f deg",
+        static_cast<unsigned long long>(source_epoch),
+        delta.translation,
+        delta.rotation * 180.0 / kPi);
   }
   void publishHealth(bool healthy) {
     if (healthy == last_reported_health_) { return; }
@@ -750,10 +789,16 @@ private:
         const PointCloud::Ptr anchor_cloud = voxelFilter(parsed, keyframe_voxel_size_);
         if (anchor_cloud->empty()) { return; }
         const gtsam::Pose3 anchor_pose = reset_request_->anchor_pose;
+        const gtsam::Pose3 map_correction = reset_request_->map_correction;
+        const std::uint64_t source_epoch = reset_epoch_;
         resetGraphLocked("FAST-LIO local map rebuilt after relocalization");
         keyframe_added = addKeyframeLocked(raw_pose, anchor_cloud, &anchor_pose);
         reset_request_.reset();
         recovery_.markOutputPending();
+        // Move the already-built BEV for the old pose session before the epoch
+        // discontinuity is announced. The new session is then anchored
+        // directly in the corrected global map.
+        publishMapCorrection(map_correction, source_epoch);
         bumpResetEpochLocked();
         anchored_new_session = true;
         RCLCPP_INFO(get_logger(),
@@ -1230,7 +1275,9 @@ private:
       const PoseDelta correction = poseDelta(predicted_global, map_current);
       last_relocalization_translation_m_ = correction.translation;
       last_relocalization_rotation_deg_ = correction.rotation * 180.0 / kPi;
-      reset_request_.emplace(FastlioResetRequest{map_current, *fastlio_reset_epoch_, false});
+      const gtsam::Pose3 map_correction = map_current * predicted_global.inverse();
+      reset_request_.emplace(
+          FastlioResetRequest{map_current, map_correction, *fastlio_reset_epoch_, false});
       recovery_.markResetRequested();
       ++relocalization_accepted_;
     }
@@ -1279,6 +1326,8 @@ private:
     bool correction_changed = false;
     bool relocalization_requested = false;
     std::uint64_t published_reset_epoch = 0;
+    std::optional<gtsam::Pose3> map_correction;
+    std::uint64_t map_correction_epoch = 0;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       if (!recovery_.isRunning()) { return; }
@@ -1303,6 +1352,8 @@ private:
           relocalization_requested = true;
         } else {
           graph_->commitCorrection(new_correction);
+          map_correction = new_correction * previous_correction->inverse();
+          map_correction_epoch = reset_epoch_;
           if (exceeds_gate) {
             correction_changed = true;
             bumpResetEpochLocked();
@@ -1314,6 +1365,9 @@ private:
       }
     }
     if (relocalization_requested) { wakeLoopWorker(); }
+    if (map_correction) {
+      publishMapCorrection(*map_correction, map_correction_epoch);
+    }
     if (correction_changed) {
       RCLCPP_INFO(get_logger(), "SC-PGO correction exceeded reset gate; published reset epoch %llu",
                   static_cast<unsigned long long>(published_reset_epoch));
@@ -1328,6 +1382,7 @@ private:
   std::string fastlio_reset_epoch_topic_;
   std::string output_odom_topic_;
   std::string reset_epoch_topic_;
+  std::string map_correction_topic_;
   std::string health_topic_;
   std::string status_topic_;
   std::string loop_marker_topic_;
@@ -1425,6 +1480,7 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_service_server_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr reset_epoch_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr map_correction_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr health_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr loop_marker_pub_;

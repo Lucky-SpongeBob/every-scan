@@ -34,6 +34,7 @@ FAST-LIO2
             -> /LIO/pgo/odom
             -> /LIO/pgo/health
             -> /LIO/pgo/pose_reset_epoch
+            -> /LIO/pgo/map_correction
             -> /LIO/pgo/status
             -> /LIO/pgo/loop_markers
             <-> /lio_sc_pgo/save_map
@@ -192,6 +193,17 @@ fresh scan. It then rebuilds only the active fixed-lag graph and anchors
 its first keyframe at `T_map_current`, while preserving the global map. Only
 after that anchor exists does it publish `/LIO/pgo/pose_reset_epoch` and resume
 output.
+
+Before a small loop correction is committed, the node publishes the planar
+world correction `T_map_new = delta * T_map_old` on
+`/LIO/pgo/map_correction`. The message is a latched
+`geometry_msgs/TransformStamped`; `child_frame_id` is `epoch:N`, identifying
+the raw-pose session to which the transform applies. The same convention is
+used immediately before a relocalization reset: existing observations in the
+old epoch are moved first, then the new FAST-LIO session is anchored directly
+in the corrected global map. This keeps historical BEV geometry consistent
+with corrected scans without applying later session corrections to completed
+map epochs.
 
 The bridge also latches a recovery request when its independent Sport-velocity
 comparison detects persistent drift or a pose jump. Short FAST-LIO health gaps

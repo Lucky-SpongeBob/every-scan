@@ -24,8 +24,9 @@ and 5 Hz cloud-rate patches, and builds `fast_lio`:
 ./tools/install_fastlio_foxy.sh ~/fastlio_ws
 ```
 
-The Go2 deployment and runtime sequence are documented in the repository root
-`必看.md`.
+The Go2 deployment and runtime sequence are documented in
+`docs/DEVELOPMENT.md`; `run_project.sh --help` prints the supported deployment
+options.
 
 # Drift protection and SC-PGO
 
@@ -86,7 +87,8 @@ SCAN visualization graph across the Go2 Wi-Fi link:
 
 - Go2 DDS: `eth0`, including `--server`
 - workstation DDS: `lo`, including `--client` and RViz
-- state and control: TCP `9000`
+- reliable state and goals: TCP `9000`
+- continuous odometry/TF: fragmented UDP `9002`
 - live LiDAR scan: UDP `9001`
 - occupancy and inflated occupancy maps: compressed TCP `9001`
 - legacy all-heavy fallback: TCP `9001`
@@ -113,26 +115,36 @@ destroyed after the last requesting client disconnects. This prevents unused
 topics, including publisher-on-subscription topics such as `/go2/imu_yaw`, from
 consuming Go2 CPU. Every uplink subscription receives raw serialized bytes,
 including Marker topics, and each frame is encoded once on Go2 and shared by
-all client writers. State and control traffic uses TCP port `9000`.
+all client writers. Reliable state and goals use TCP port `9000`.
+`/LIO/odom_vehicle` and `/tf` use a dedicated latest-frame UDP stream on port
+`9002`: these values are refreshed continuously, so dropping one frame is
+preferable to waiting for TCP retransmission while Wi-Fi retries accumulate.
+Static TF, reset epochs, map corrections, battery and navigation status stay
+on reliable TCP.
+
 `/LIO/clouds_lidar` uses UDP port `9001`: it is compressed once, split into
 MTU-safe fragments of at most 1200 bytes, and sent with a frame sequence number
 and fragment index/count. The workstation reassembles only complete frames; if
 a fragment is lost, that one frame is discarded and the next proceeds. UDP
 clients renew their topic subscription every 2 seconds and the server releases
-an inactive subscription after 8 seconds.
+an inactive subscription after 8 seconds. Realtime UDP and heavy UDP use
+separate server sockets and kernel buffers so point-cloud bursts cannot fill
+the odometry/TF queue.
 
 The rendered SCAN obstacle maps use `/grid_map/occupancy` (2 Hz) and
 `/grid_map/occupancy_inflate` (1 Hz). They are much larger than the live scan,
 so each is compressed once on Go2 and sent over the reliable TCP `9001` heavy
 channel. This preserves the filled obstacle-inflation map without letting a
 single lost UDP fragment blank the whole occupancy layer, and it keeps the
-separate TCP `9000` state/odometry channel free of head-of-line blocking. Use
-`--heavy-transport udp` only for diagnostics that do not need reliable maps,
-`--heavy-transport tcp` to force every heavy topic onto TCP, and `--heavy-port
-0` only for compatibility with a legacy single-port peer. Both ends request
-4 MB kernel socket buffers for UDP bursts; Linux may cap the effective value
-according to `net.core.rmem_max` and `net.core.wmem_max`. TCP channels have a
-12-second receive watchdog for automatic reconnection after an adapter reset.
+separate TCP `9000` state channel free of head-of-line blocking.
+`--heavy-transport tcp` forces every heavy topic onto TCP, while
+`--realtime-transport tcp` or `--realtime-port 0` restores the old
+odometry/TF-over-TCP behavior for diagnostics. `--heavy-port 0` is only for
+compatibility with a legacy single-port peer. Socket buffers are intentionally
+bounded: heavy UDP, realtime UDP and TCP use separate queues, and TCP limits
+unsent bytes so several seconds of stale pose cannot build up during weak
+Wi-Fi reception. TCP channels have a 12-second receive watchdog for automatic
+reconnection after an adapter reset.
 The default server accepts clients without an IP filter. Set
 `SCAN_BRIDGE_ALLOW_CLIENT` only when restricting access; list every workstation
 IP separated by commas so each operator can connect to the same server.
@@ -212,10 +224,15 @@ observations before they are cleared. `cartographer_bev_map.py` contains this
 ROS-free mapping logic and `test_cartographer_bev_map.py` covers ray insertion,
 overlap preservation, completed-submap history, confidence-gated updates and
 stale-obstacle clearing.
-The bridge also forwards `/LIO/pose_reset_epoch`. When SC-PGO intentionally
-rebuilds FAST-LIO after loop recovery or relocalization, BEV clears only its
-cross-epoch odometry queue and seals the active local submap; completed global
-history stays in place and corrected post-reset scans are registered into it.
+The bridge forwards `/LIO/pgo/pose_reset_epoch` and
+`/LIO/pgo/map_correction`. A small loop correction publishes the rigid
+world-frame delta that moves the current SC-PGO pose epoch; BEV applies the
+same delta to that epoch's Cartographer submaps and sparse global tiles before
+accepting later scans. On relocalization the old epoch is corrected first,
+the cross-epoch odometry interpolation queue is cleared, a new mapping epoch
+starts directly at the corrected pose, and completed epochs remain immutable
+probabilistic layers. This prevents current scans from moving while old global
+BEV cells stay at the pre-loop coordinates.
 For the VLM-facing geometric layers, cleaning runs at the `0.1 m` metric grid
 resolution: isolated elevated returns, short one-cell spurs and tiny
 disconnected obstacle fragments are suppressed, while continuous walls,
@@ -312,8 +329,22 @@ frame available while the Insta360 camera is initially off cannot remain in
 RViz and be mistaken for a live panorama. A read timeout or three consecutive
 stale frames switches the relay from the direct A4000 address to the existing
 `127.0.0.1:19997` SSH tunnel and retries after `0.5` seconds. Set the fallback
-with `SCAN_PANORAMA_FALLBACK_HOST` and `SCAN_PANORAMA_FALLBACK_PORT`. The Go2
-sender uses the latency guard from
+with `SCAN_PANORAMA_FALLBACK_HOST` and `SCAN_PANORAMA_FALLBACK_PORT`.
+
+The A4000 stitcher loads `libpanorama_udp_buffer.so` with a bounded receive
+buffer for port `9998`. The earlier 4 MB request produced an 8 MB kernel queue
+and multi-second latency, while Linux's roughly 425 KB default receive buffer
+dropped most incoming H.264 fragments during bursts and caused stitched-image
+ghosting. `tools/panorama_udp_buffer_shim.c` now accepts
+`PANORAMA_UDP_RCVBUF_BYTES` from 512 KB to 4 MB and defaults to a 512 KB request
+(about 1 MB after the kernel doubles it). The corresponding deployment patch is
+`tools/patches/a4000_panorama_udp_buffer_opt_in.patch`; `run-gpu0.sh` enables
+the shim and passes the bounded value by default. Override
+`PANORAMA_UDP_BUFFER_SHIM=0` for a diagnostic run without the shim, or choose a
+different `PANORAMA_UDP_RCVBUF_BYTES`, then recreate the container. Do not
+restore the old fixed 4 MB queue as a normal setting.
+
+The Go2 SuperMap sender source has the latency guard from
 `tools/patches/supermap_camera_queue_latency.patch`, bounding queued packets to
 500 ms or 2 MB so navigation traffic is not starved during congestion.
 
@@ -644,8 +675,8 @@ The Unitree source is 1920x1080; `front_camera_bridge.py` downsamples it to
 the required frames at 5 Hz, avoiding double-rate Go2 encoding and CPU load.
 The relay rate is `SCAN_CAMERA_FPS`; the resident Go2 service capture rate is
 set in `go2-front-camera.service`. Disable the camera with
-`SCAN_CAMERA_ENABLE=0`. YOLO, SegFormer, and the depth-color camera overlay are
-disabled by default and can be enabled explicitly with their `SCAN_*_ENABLE`
+`SCAN_CAMERA_ENABLE=0`. YOLO detection starts with the full stack; SegFormer
+and semantic overlay are optional and controlled by their `SCAN_*_ENABLE`
 environment variables.
 
 ## YOLO object detection
@@ -717,25 +748,10 @@ Use `结束当前任务` to immediately cancel the current task. SCAN still perf
 its normal planning, collision checks, and emergency stop. Set
 `SCAN_VLM_DRIVE=0` for display-only validation.
 
-Build the workstation node once:
-
-```bash
-source /opt/ros/foxy/setup.bash
-colcon build --packages-select scan_planner \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release
-```
-
-Start or stop the overlay without restarting LIO or SCAN:
+Start or stop the robot-side detector without restarting LIO or SCAN:
 
 ```bash
 ./tools/start_yolo_overlay.sh
-./tools/stop_yolo_overlay.sh
-```
-
-To start or stop the robot-side detector without restarting the camera stack:
-
-```bash
-SCAN_YOLO_LOCAL_OVERLAY=0 ./tools/start_yolo_overlay.sh
 ./tools/stop_yolo_overlay.sh
 ```
 
@@ -756,7 +772,7 @@ extra 1280x720 image encode on Orin.
 
 Useful overrides are `SCAN_YOLO_ENGINE`, `SCAN_YOLO_NAMES`,
 `SCAN_YOLO_CLASSES_SOURCE`, `SCAN_YOLO_CONFIDENCE`, `SCAN_YOLO_INTERVAL`,
-`SCAN_YOLO_PORT`, and `SCAN_YOLO_STALE`. Set `SCAN_YOLO_ENGINE` to
+and `SCAN_YOLO_PORT`. Set `SCAN_YOLO_ENGINE` to
 `perception/engines/yolov8n_fp16.engine` to fall back to the old COCO detector;
 omit `SCAN_YOLO_CLASSES_SOURCE` only when the remote `SCAN_YOLO_NAMES` file is
 already present.
@@ -768,7 +784,6 @@ Logs:
 
 - `/tmp/scan_planner_logs/yolo.log`
 - `/tmp/scan_planner_logs/yolo_http.log`
-- `/tmp/scan_planner_local_logs/combined_camera_overlay.log`
 
 `restart_rviz.sh` reopens only the workstation RViz window when the Go2 stack
 is still running. It validates `/tf`, `/LIO/clouds_lidar`, and `world -> body`,

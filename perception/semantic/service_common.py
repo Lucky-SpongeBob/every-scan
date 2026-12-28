@@ -93,7 +93,7 @@ class SemanticServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, format_string, *args):
+            def log_message(self, _format_string, *_args):
                 return
 
         self.httpd = ThreadingHTTPServer((self.host, self.port), Handler)

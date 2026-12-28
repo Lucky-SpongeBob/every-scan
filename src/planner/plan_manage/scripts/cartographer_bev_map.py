@@ -366,6 +366,75 @@ class LogOddsGrid:
             old_ix0:old_ix0 + columns,
         ]
 
+    def transform_world(self, dx, dy, yaw):
+        """Apply a planar world-frame rigid correction to this grid.
+
+        Loop closure and relocalization change the map-to-odometry transform.
+        Existing probabilistic cells must move with that transform; otherwise
+        newly corrected scans are accumulated over an old, shifted map.
+        """
+        dx = float(dx)
+        dy = float(dy)
+        yaw = float(yaw)
+        if not all(math.isfinite(value) for value in (dx, dy, yaw)):
+            raise ValueError("grid correction must be finite")
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9 and abs(yaw) < 1e-12:
+            return 0
+
+        ys, xs = np.nonzero(np.abs(self.values) > 1e-6)
+        if xs.size == 0:
+            return 0
+        old_x = (
+            self.origin_x
+            + (xs.astype(np.float64) + 0.5) * self.resolution
+        )
+        old_y = (
+            self.origin_y
+            + (ys.astype(np.float64) + 0.5) * self.resolution
+        )
+        cosine = math.cos(yaw)
+        sine = math.sin(yaw)
+        new_x = cosine * old_x - sine * old_y + dx
+        new_y = sine * old_x + cosine * old_y + dy
+        new_ix = np.rint(
+            new_x / self.resolution - 0.5
+        ).astype(np.int64)
+        new_iy = np.rint(
+            new_y / self.resolution - 0.5
+        ).astype(np.int64)
+        min_ix = int(new_ix.min())
+        min_iy = int(new_iy.min())
+        width = max(1, int(new_ix.max()) - min_ix + 1)
+        height = max(1, int(new_iy.max()) - min_iy + 1)
+        values = np.zeros(
+            height * width,
+            dtype=np.float64,
+        )
+        counts = np.zeros_like(values)
+        flat = (
+            (new_iy - min_iy) * width
+            + (new_ix - min_ix)
+        )
+        np.add.at(
+            values,
+            flat,
+            self.values[ys, xs].astype(np.float64),
+        )
+        np.add.at(counts, flat, 1.0)
+        occupied = counts > 0.0
+        values[occupied] /= counts[occupied]
+
+        self.origin_x = min_ix * self.resolution
+        self.origin_y = min_iy * self.resolution
+        self.width = width
+        self.height = height
+        self.values = np.clip(
+            values.reshape(height, width),
+            self.min_log_odds,
+            self.max_log_odds,
+        ).astype(np.float32)
+        return int(xs.size)
+
 
 def _pick_by_angle(points_xy, origin_xy, distances, bins, farthest=False):
     if points_xy.shape[0] == 0:
@@ -728,28 +797,42 @@ class CartographerBEVMapper:
         }
         return True
 
-    def reset_active_submap(self, reason="pose-reset"):
-        """Seal the current local grid after a coordinate discontinuity.
+    def transform_world(self, dx, dy, yaw):
+        """Move all probability grids owned by this mapping epoch."""
+        dx = float(dx)
+        dy = float(dy)
+        yaw = float(yaw)
+        if not all(math.isfinite(value) for value in (dx, dy, yaw)):
+            raise ValueError("BEV correction must be finite")
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9 and abs(yaw) < 1e-12:
+            return 0
 
-        Historical submaps stay in the global composite.  A fresh active grid
-        is then created from post-reset scans, so observations from two
-        incompatible local frames are never recentered into one another.
-        """
-        if self.local_grid is None:
-            return False
-        old_bounds = self._grid_active_bounds(self.local_grid)
-        if old_bounds is not None:
-            self.finished_submaps.append(self.local_grid)
-            self.finished_submap_bounds.append(old_bounds)
-        self.local_grid = None
-        self._active_bounds = None
+        changed = 0
+        for grid in self.finished_submaps:
+            changed += grid.transform_world(dx, dy, yaw)
+        if self.local_grid is not None:
+            changed += self.local_grid.transform_world(
+                dx,
+                dy,
+                yaw,
+            )
+        self.finished_submap_bounds = [
+            self._grid_active_bounds(grid)
+            for grid in self.finished_submaps
+        ]
+        self._active_bounds = (
+            self._grid_active_bounds(self.local_grid)
+            if self.local_grid is not None
+            else None
+        )
         self.revision += 1
         self.last_update = {
-            "pose_reset": True,
-            "reason": str(reason),
-            "archived_submaps": len(self.finished_submaps),
+            "world_correction": True,
+            "corrected_cells": int(changed),
+            "correction_translation_m": math.hypot(dx, dy),
+            "correction_yaw_deg": math.degrees(yaw),
         }
-        return True
+        return changed
 
     @property
     def ready(self):
@@ -873,10 +956,6 @@ class IncrementalGlobalBEV:
         self.commit_count = 0
         self.last_commit = {}
 
-    @property
-    def tile_size_m(self):
-        return self.tile_size_cells * self.resolution
-
     def _tile(self, tile_x, tile_y):
         key = (int(tile_x), int(tile_y))
         tile = self.tiles.get(key)
@@ -951,6 +1030,130 @@ class IncrementalGlobalBEV:
             )
             view[flat] = updated
         return changed
+
+    def transform_world(self, dx, dy, yaw):
+        """Transform the complete sparse probability map in world coordinates."""
+        dx = float(dx)
+        dy = float(dy)
+        yaw = float(yaw)
+        if not all(math.isfinite(value) for value in (dx, dy, yaw)):
+            raise ValueError("incremental BEV correction must be finite")
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9 and abs(yaw) < 1e-12:
+            return 0
+
+        cosine = math.cos(yaw)
+        sine = math.sin(yaw)
+        transformed = {}
+        corrected_cells = 0
+        for (tile_x, tile_y), tile in self.tiles.items():
+            local_y, local_x = np.nonzero(
+                np.abs(tile) > 1e-6
+            )
+            if local_x.size == 0:
+                continue
+            global_ix = (
+                int(tile_x) * self.tile_size_cells
+                + local_x.astype(np.int64)
+            )
+            global_iy = (
+                int(tile_y) * self.tile_size_cells
+                + local_y.astype(np.int64)
+            )
+            old_x = (
+                global_ix.astype(np.float64) + 0.5
+            ) * self.resolution
+            old_y = (
+                global_iy.astype(np.float64) + 0.5
+            ) * self.resolution
+            new_x = cosine * old_x - sine * old_y + dx
+            new_y = sine * old_x + cosine * old_y + dy
+            new_ix = np.rint(
+                new_x / self.resolution - 0.5
+            ).astype(np.int64)
+            new_iy = np.rint(
+                new_y / self.resolution - 0.5
+            ).astype(np.int64)
+            new_tile_x = np.floor_divide(
+                new_ix,
+                self.tile_size_cells,
+            )
+            new_tile_y = np.floor_divide(
+                new_iy,
+                self.tile_size_cells,
+            )
+            old_values = tile[
+                local_y,
+                local_x,
+            ].astype(np.float64)
+            for tx, ty in np.unique(
+                np.column_stack((new_tile_x, new_tile_y)),
+                axis=0,
+            ):
+                selected = (
+                    (new_tile_x == tx)
+                    & (new_tile_y == ty)
+                )
+                local_new_x = (
+                    new_ix[selected]
+                    - int(tx) * self.tile_size_cells
+                )
+                local_new_y = (
+                    new_iy[selected]
+                    - int(ty) * self.tile_size_cells
+                )
+                key = (int(tx), int(ty))
+                sums, counts = transformed.setdefault(
+                    key,
+                    (
+                        np.zeros(
+                            (
+                                self.tile_size_cells,
+                                self.tile_size_cells,
+                            ),
+                            dtype=np.float64,
+                        ),
+                        np.zeros(
+                            (
+                                self.tile_size_cells,
+                                self.tile_size_cells,
+                            ),
+                            dtype=np.float64,
+                        ),
+                    ),
+                )
+                np.add.at(
+                    sums,
+                    (local_new_y, local_new_x),
+                    old_values[selected],
+                )
+                np.add.at(
+                    counts,
+                    (local_new_y, local_new_x),
+                    1.0,
+                )
+                corrected_cells += int(
+                    np.count_nonzero(selected)
+                )
+
+        new_tiles = {}
+        for key, (sums, counts) in transformed.items():
+            occupied = counts > 0.0
+            sums[occupied] /= counts[occupied]
+            new_tiles[key] = np.clip(
+                sums,
+                self.min_log_odds,
+                self.max_log_odds,
+            ).astype(np.float32)
+        self.tiles = new_tiles
+        self.revision += 1
+        self.last_commit = {
+            "world_correction": True,
+            "corrected_cells": int(corrected_cells),
+            "correction_translation_m": math.hypot(dx, dy),
+            "correction_yaw_deg": math.degrees(yaw),
+            "tiles": int(len(self.tiles)),
+        }
+        return int(corrected_cells)
 
     def update_masks(
         self,

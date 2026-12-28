@@ -3,10 +3,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
-#define PANORAMA_UDP_RCVBUF_BYTES (4 * 1024 * 1024)
+#define PANORAMA_UDP_RCVBUF_DEFAULT_BYTES (512 * 1024)
+#define PANORAMA_UDP_RCVBUF_MIN_BYTES (512 * 1024)
+#define PANORAMA_UDP_RCVBUF_MAX_BYTES (4 * 1024 * 1024)
 
 typedef int (*setsockopt_fn)(
     int,
@@ -55,6 +58,29 @@ static int is_udp_socket(int fd)
     return 0;
 }
 
+static size_t panorama_udp_rcvbuf_bytes(void)
+{
+    const char *raw = getenv("PANORAMA_UDP_RCVBUF_BYTES");
+    char *end = NULL;
+    unsigned long long requested;
+
+    if (raw == NULL || *raw == '\0') {
+        return PANORAMA_UDP_RCVBUF_DEFAULT_BYTES;
+    }
+    errno = 0;
+    requested = strtoull(raw, &end, 10);
+    if (
+        errno != 0
+        || end == raw
+        || *end != '\0'
+        || requested < PANORAMA_UDP_RCVBUF_MIN_BYTES
+        || requested > PANORAMA_UDP_RCVBUF_MAX_BYTES
+    ) {
+        return PANORAMA_UDP_RCVBUF_DEFAULT_BYTES;
+    }
+    return (size_t)requested;
+}
+
 int setsockopt(
     int fd,
     int level,
@@ -64,6 +90,7 @@ int setsockopt(
 )
 {
     int requested;
+    size_t target_rcvbuf;
     setsockopt_fn real_setsockopt = resolve_setsockopt();
 
     if (real_setsockopt == NULL) {
@@ -76,13 +103,14 @@ int setsockopt(
         && option_value != NULL
         && option_len >= sizeof(requested)
     ) {
+        target_rcvbuf = panorama_udp_rcvbuf_bytes();
         memcpy(&requested, option_value, sizeof(requested));
         if (
             requested > 0
-            && requested < PANORAMA_UDP_RCVBUF_BYTES
+            && requested < (int)target_rcvbuf
             && is_udp_socket(fd)
         ) {
-            int desired = PANORAMA_UDP_RCVBUF_BYTES;
+            int desired = (int)target_rcvbuf;
             return real_setsockopt(
                 fd,
                 level,

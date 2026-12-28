@@ -18,6 +18,7 @@ from scan_wifi_bridge import (  # noqa: E402
     PRIORITY_FAST_TOPICS,
     SCAN_RVIZ_TOPICS,
     UDP_HEAVY_TOPIC_NAMES,
+    UDP_REALTIME_TOPIC_NAMES,
     UDP_FRAGMENT_HEADER,
     UDP_FRAGMENT_SIZE,
     UPLINK,
@@ -28,6 +29,7 @@ from scan_wifi_bridge import (  # noqa: E402
     recv_exact,
     split_client_topics,
     split_heavy_transports,
+    split_realtime_transports,
     udp_frame_fragments,
 )
 
@@ -45,6 +47,10 @@ def test_rviz_profile_includes_rendered_occupancy_and_inflation_maps():
     assert "/LIO/odom_vehicle" in SCAN_RVIZ_TOPICS
     assert "/LIO/pose_reset_epoch" in SCAN_RVIZ_TOPICS
     assert "/LIO/pose_reset_epoch" in PRIORITY_FAST_TOPICS
+    assert "/LIO/pgo/pose_reset_epoch" in SCAN_RVIZ_TOPICS
+    assert "/LIO/pgo/pose_reset_epoch" in PRIORITY_FAST_TOPICS
+    assert "/LIO/pgo/map_correction" in SCAN_RVIZ_TOPICS
+    assert "/LIO/pgo/map_correction" in PRIORITY_FAST_TOPICS
     assert "/grid_map/occupancy" in SCAN_RVIZ_TOPICS
     assert "/grid_map/occupancy_inflate" in SCAN_RVIZ_TOPICS
 
@@ -96,6 +102,31 @@ def test_lidar_cloud_uses_udp_while_visual_frames_leave_state_stream():
     )
     assert is_heavy_topic("/quad_0/path") is True
     assert is_heavy_topic("/LIO/odom_vehicle") is False
+
+
+def test_realtime_pose_streams_use_udp_without_weakening_latched_state():
+    fast, heavy = split_client_topics(SCAN_RVIZ_TOPICS)
+
+    realtime, tcp_state = split_realtime_transports(
+        fast,
+        "udp",
+    )
+
+    assert UDP_REALTIME_TOPIC_NAMES == {
+        "/LIO/odom_vehicle",
+        "/tf",
+    }
+    assert realtime == UDP_REALTIME_TOPIC_NAMES
+    assert realtime <= fast
+    assert not (realtime & heavy)
+    assert "/tf_static" in tcp_state
+    assert "/LIO/pose_reset_epoch" in tcp_state
+    assert "/LIO/pgo/map_correction" in tcp_state
+    assert "/go2/battery_percent" in tcp_state
+    assert split_realtime_transports(fast, "tcp") == (
+        set(),
+        fast,
+    )
 
 
 def test_control_state_is_written_before_visual_frames():

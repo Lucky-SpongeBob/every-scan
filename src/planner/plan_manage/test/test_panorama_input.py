@@ -66,6 +66,7 @@ from vlm_pixel_shadow import (  # noqa: E402
     filter_world_candidates_by_panorama_road_mask,
     format_agent_geometric_selection_rules,
     format_agent_rotation_policy_prompt,
+    format_locked_target_description,
     format_spatial_memory_prompt,
     fused_candidates_to_world,
     geometric_decision_indicates_exploration,
@@ -5543,6 +5544,188 @@ def test_query_worker_auto_approves_valid_unlocked_goal():
         is True
     )
     node.publish_result.assert_called_once()
+    assert node.busy is False
+
+
+def test_locked_target_description_prefers_source_and_world_xyz():
+    description = format_locked_target_description(
+        {
+            "target_source": "safe_observation_waypoint",
+            "target_xyz": [6.457, 4.015, 0.0],
+            "panorama_pixel": [703, 415],
+        }
+    )
+
+    assert description.startswith(
+        "target_source=safe_observation_waypoint "
+        "target_xyz=[6.457, 4.015, 0.000]"
+    )
+    assert "panorama_pixel=(703,415)" in description
+    assert "bev_normalized" not in description
+
+
+def test_query_worker_locks_safe_observation_without_bev_pixel():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.task_generation = 1
+    node.busy = True
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.navigation_instruction = "找到饮水机"
+    node.args = SimpleNamespace(lock_target=True)
+    node.goal_pub = object()
+    node.query = MagicMock(
+        return_value={
+            "ok": True,
+            "walkable": True,
+            "action": "none",
+            "target_xyz": [6.457, 4.015, 0.0],
+            "target_source": "safe_observation_waypoint",
+            "detected_target": {"label": "饮水机"},
+        }
+    )
+    prepared = dict(node.query.return_value)
+    prepared["observation_goal"] = {
+        "target_label": "饮水机",
+        "standoff_m": 1.95,
+    }
+    node.prepare_autonomous_safe_observation = MagicMock(
+        return_value=prepared
+    )
+    node.auto_approve_result = MagicMock(return_value=True)
+    node.finish_auto = MagicMock()
+    node.publish_result = MagicMock()
+    messages = []
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda message: messages.append(message),
+        warning=lambda *_: None,
+    )
+
+    node.query_worker(
+        "image",
+        "header",
+        "camera",
+        generation=1,
+    )
+
+    assert node.locked_result["target_source"] == (
+        "safe_observation_waypoint"
+    )
+    assert node.locked_result["target_xyz"] == [
+        6.457,
+        4.015,
+        0.0,
+    ]
+    assert any(
+        "target_source=safe_observation_waypoint "
+        "target_xyz=[6.457, 4.015, 0.000]" in message
+        for message in messages
+    )
+    node.auto_approve_result.assert_called_once_with(
+        node.locked_result
+    )
+    node.finish_auto.assert_not_called()
+    node.publish_result.assert_called_once()
+    assert node.busy is False
+
+
+def test_query_worker_distinguishes_vlm_request_failure():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.task_generation = 1
+    node.busy = True
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.navigation_instruction = "找到饮水机"
+    node.args = SimpleNamespace(lock_target=True)
+    node.query = MagicMock(
+        side_effect=RuntimeError("VLM service returned HTTP 503")
+    )
+    node.prepare_autonomous_safe_observation = MagicMock()
+    node.status_pub = SimpleNamespace(publish=MagicMock())
+    node.finish_auto = MagicMock()
+    warnings = []
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda message: warnings.append(message),
+    )
+
+    node.query_worker(
+        "image",
+        "header",
+        "camera",
+        generation=1,
+    )
+
+    status = json.loads(
+        node.status_pub.publish.call_args[0][0].data
+    )
+    assert status["error_type"] == "vlm_request_error"
+    assert status["error_phase"] == "vlm_request"
+    assert any(
+        "VLM request failed" in message
+        for message in warnings
+    )
+    node.prepare_autonomous_safe_observation.assert_not_called()
+    node.finish_auto.assert_called_once_with(
+        "VLM 查询异常，自动执行已停止",
+        failed=True,
+    )
+    assert node.busy is False
+
+
+def test_query_worker_distinguishes_local_postprocessing_failure():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.task_generation = 1
+    node.busy = True
+    node.auto_active = True
+    node.auto_phase = "selecting"
+    node.navigation_instruction = "找到饮水机"
+    node.args = SimpleNamespace(lock_target=True)
+    node.query = MagicMock(
+        return_value={
+            "ok": True,
+            "walkable": True,
+            "target_source": "safe_observation_waypoint",
+            "target_xyz": [6.457, 4.015, 0.0],
+        }
+    )
+    node.prepare_autonomous_safe_observation = MagicMock(
+        side_effect=KeyError("bev_pixel_normalized")
+    )
+    node.status_pub = SimpleNamespace(publish=MagicMock())
+    node.finish_auto = MagicMock()
+    warnings = []
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda message: warnings.append(message),
+    )
+
+    node.query_worker(
+        "image",
+        "header",
+        "camera",
+        generation=1,
+    )
+
+    status = json.loads(
+        node.status_pub.publish.call_args[0][0].data
+    )
+    assert status["error_type"] == "postprocessing_error"
+    assert status["error_phase"] == "postprocessing"
+    assert any(
+        "local post-processing failed" in message
+        for message in warnings
+    )
+    assert not any(
+        "VLM request failed" in message
+        for message in warnings
+    )
+    node.finish_auto.assert_called_once_with(
+        "本地后处理异常，自动执行已停止",
+        failed=True,
+    )
     assert node.busy is False
 
 

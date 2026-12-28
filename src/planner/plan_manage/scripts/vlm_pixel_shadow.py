@@ -160,6 +160,66 @@ def wrap_angle(angle):
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def format_locked_target_description(result):
+    """Format the locked target without assuming optional map fields exist."""
+    if not isinstance(result, dict):
+        return "target_source=unknown target_xyz=unavailable"
+
+    def finite_vector(value, count):
+        if not isinstance(value, (list, tuple)) or len(value) < 2:
+            return None
+        try:
+            parsed = tuple(
+                float(item) for item in value[:count]
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not all(math.isfinite(item) for item in parsed):
+            return None
+        return parsed
+
+    parts = []
+    source = str(result.get("target_source") or "").strip()
+    if source:
+        parts.append("target_source=%s" % source)
+
+    target_xyz = finite_vector(
+        result.get("target_xyz"),
+        3,
+    )
+    if target_xyz is not None:
+        parts.append(
+            "target_xyz=[%s]"
+            % ", ".join("%.3f" % value for value in target_xyz)
+        )
+
+    panorama_pixel = finite_vector(
+        result.get("panorama_pixel"),
+        2,
+    )
+    if panorama_pixel is not None:
+        parts.append(
+            "panorama_pixel=(%.0f,%.0f)" % panorama_pixel
+        )
+
+    front_pixel = finite_vector(result.get("pixel"), 2)
+    if front_pixel is not None:
+        parts.append("front_pixel=(%.0f,%.0f)" % front_pixel)
+
+    bev_point = finite_vector(
+        result.get("bev_pixel_normalized"),
+        2,
+    )
+    if bev_point is not None:
+        parts.append(
+            "bev_normalized=(%.3f,%.3f)" % bev_point
+        )
+
+    if not target_xyz:
+        parts.append("target_xyz=unavailable")
+    return " ".join(parts)
+
+
 def stabilize_candidate_robot_pose(
     anchor,
     current,
@@ -13975,6 +14035,7 @@ class VlmPixelShadow(Node):
         generation,
         minimum_panorama_stamp_ns=None,
     ):
+        query_phase = "vlm_request"
         try:
             query_kwargs = {
                 "task_generation": generation,
@@ -13989,6 +14050,7 @@ class VlmPixelShadow(Node):
                 camera_info,
                 **query_kwargs
             )
+            query_phase = "postprocessing"
             result = self.prepare_autonomous_safe_observation(
                 result
             )
@@ -14032,18 +14094,7 @@ class VlmPixelShadow(Node):
                 self.get_logger().info(
                     "VLM floor target locked at %s; waiting for "
                     "the next VLM decision or approval"
-                    % (
-                        "panorama pixel (%d,%d)"
-                        % tuple(result["panorama_pixel"])
-                        if result.get("panorama_pixel")
-                        else (
-                            "front pixel (%d,%d)"
-                            % tuple(result["pixel"])
-                            if result.get("pixel")
-                            else "BEV normalized (%.3f,%.3f)"
-                            % tuple(result["bev_pixel_normalized"])
-                        )
-                    )
+                    % format_locked_target_description(result)
                 )
                 if self.goal_pub is not None:
                     result["approval_required"] = True
@@ -14215,16 +14266,35 @@ class VlmPixelShadow(Node):
                 cancelled = generation != self.task_generation
             if cancelled:
                 return
+            is_request_error = (
+                query_phase == "vlm_request"
+            )
+            error_type = (
+                "vlm_request_error"
+                if is_request_error
+                else "postprocessing_error"
+            )
             result = {
                 "ok": False,
                 "error": str(exc),
+                "error_type": error_type,
+                "error_phase": query_phase,
                 "goal_publishing": False,
                 "unix_time": time.time(),
             }
             self.status_pub.publish(
                 String(data=json.dumps(result, ensure_ascii=False))
             )
-            self.get_logger().warning("VLM pixel query failed: %s" % exc)
+            if is_request_error:
+                self.get_logger().warning(
+                    "VLM request failed before a model response "
+                    "was available: %s" % exc
+                )
+            else:
+                self.get_logger().warning(
+                    "VLM local post-processing failed after "
+                    "receiving a model response: %s" % exc
+                )
             with self.lock:
                 auto_selecting = (
                     self.auto_active
@@ -14232,7 +14302,11 @@ class VlmPixelShadow(Node):
                 )
             if auto_selecting:
                 self.finish_auto(
-                    "VLM 查询异常，自动执行已停止",
+                    (
+                        "VLM 查询异常，自动执行已停止"
+                        if is_request_error
+                        else "本地后处理异常，自动执行已停止"
+                    ),
                     failed=True,
                 )
         finally:

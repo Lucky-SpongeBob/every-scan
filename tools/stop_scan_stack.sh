@@ -9,7 +9,6 @@ REMOTE_ROOT=${SCAN_REMOTE_ROOT:-$REMOTE_HOME/SCAN-Planner}
 REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
-KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-1}
 STOP_GO2=0
 panorama_ingest_tunnel_defaults || true
 
@@ -160,9 +159,6 @@ stop_local_pgids "Publish Point recorder" 'clicked_waypoint_recorder\.py'
 printf '停止工作站 TCP 状态桥...\n'
 stop_local_pgids "Wi-Fi TCP client" 'scan_wifi_bridge\.py --client'
 
-printf '停止工作站 YOLO 叠框...\n'
-stop_local_pgids "YOLO overlay" 'yolo_overlay_node( |$)'
-
 printf '停止工作站前置相机...\n'
 front_camera_stop
 
@@ -180,12 +176,6 @@ printf '停止工作站 VLM 节点...\n'
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
 stop_local_pgids "llama.cpp SSH tunnel" \
   'ssh .* -L 8001:127\.0\.0\.1:[0-9]+ (AnyaCoder|YiweiShuang)@10\.126\.62\.90'
-
-if [[ "$KEEP_VISUAL_JEV" == "1" ]]; then
-  printf '保留 A4000 Visual Jev 服务。\n'
-else
-  "$SCRIPT_DIR/start_visual_jev_a4000.sh" --stop || true
-fi
 
 if (( STOP_GO2 == 0 )); then
   printf '保留 Go2 校园网认证、前置相机、电量与开机常驻导航服务。\n'

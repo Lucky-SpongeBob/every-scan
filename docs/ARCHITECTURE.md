@@ -1,8 +1,8 @@
 # 项目架构
 
 本文只描述当前代码实际采用的链路。按日期积累的改动和现场验证结果见
-`CURRENT_CONSTRUCTION.md`；启动和排障命令见 `启动命令.md`、
-`tools/README.md` 与 `docs/DEVELOPMENT.md`。
+`CURRENT_CONSTRUCTION.md`；启动和排障命令见 `docs/DEVELOPMENT.md` 与
+`tools/README.md`。
 
 ## 总体原则
 

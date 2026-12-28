@@ -27,11 +27,6 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-1}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
-VISUAL_JEV_ENABLE=${SCAN_VISUAL_JEV_ENABLE:-0}
-VISUAL_JEV_HOST=${SCAN_VISUAL_JEV_HOST:-10.126.56.7}
-VISUAL_JEV_SERVER_HOST=${SCAN_VISUAL_JEV_SERVER_HOST:-AnyaCoder@10.126.56.7}
-VISUAL_JEV_GPU=${SCAN_VISUAL_JEV_GPU:-0}
-VISUAL_JEV_PORT=${SCAN_VISUAL_JEV_PORT:-8771}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
@@ -90,11 +85,6 @@ case "$SEMANTIC_ENABLE" in
   1|true|on) SEMANTIC_ENABLED=1 ;;
   0|false|off) SEMANTIC_ENABLED=0 ;;
   *) die "SCAN_SEMANTIC_ENABLE 只能是 1/0: $SEMANTIC_ENABLE" ;;
-esac
-case "$VISUAL_JEV_ENABLE" in
-  1|true|on) VISUAL_JEV_ENABLED=1 ;;
-  0|false|off) VISUAL_JEV_ENABLED=0 ;;
-  *) die "SCAN_VISUAL_JEV_ENABLE 只能是 1/0: $VISUAL_JEV_ENABLE" ;;
 esac
 case "$VLM_ENABLE" in
   1|true|on) VLM_ENABLED=1 ;;
@@ -471,7 +461,8 @@ for arg in "$@"; do
 用法: start_scan_stack.sh [--restart] [--resident-go2|--managed-go2]
 
 在工作站运行。Go2 的 ROS/DDS 只走 eth0，工作站的 ROS/DDS 只走 lo；
-跨机可视化状态和 RViz 目标只通过 Wi-Fi 上的 TCP 桥传输（默认 9000）。
+跨机可视化状态和 RViz 目标只通过 Wi-Fi 桥传输：可靠状态走 TCP
+9000，实时里程计/TF 走 UDP 9002，点云走 UDP 9001。
 默认在检测到 Go2 开机常驻服务后只启动工作站侧节点；没有常驻服务时仍由
 本脚本管理 Go2 节点。--resident-go2 强制使用 Go2 开机常驻服务，
 --managed-go2 强制由本脚本拉起 Go2 节点。
@@ -484,10 +475,6 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_CLICKED_WAYPOINTS_FILE=...      默认 <repo>/maps/clicked_waypoints.yaml
   SCAN_CLICKED_WAYPOINTS_Z=0.4         点击点未到达前使用的固定高度
   SCAN_CLICKED_WAYPOINTS_DRIVE=0       默认只记录；1 才会点选后立即发布目标
-  SCAN_VISUAL_JEV_ENABLE=0             1/0，默认跳过 A4000 Visual Jev
-  SCAN_VISUAL_JEV_HOST=10.126.56.7     Visual Jev 服务地址
-  SCAN_VISUAL_JEV_PORT=8771            Visual Jev HTTP 端口
-  SCAN_KEEP_VISUAL_JEV=1               停止项目时保留 Visual Jev 服务
   SCAN_CAMERA_ENABLE=1                 1/0，默认把 Go2 前置相机接入 RViz
   SCAN_CAMERA_URL=...                  默认 http://$GO2_WIFI_HOST:8765/frame.jpg
   SCAN_CAMERA_FPS=5                    相机显示帧率，约 94 KB/帧
@@ -524,14 +511,13 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_PANORAMA_MAX_CANDIDATES=12      全景候选点安全上限（按当前真实分支聚合）
   SCAN_PANORAMA_CANDIDATE_CLEARANCE=0.18 全景候选点最小道路净空（米，与 Astra 共用 Go2 参数）
   SCAN_PANORAMA_CAMERA_HEIGHT=0.45     全景相机离地高度（米）
-  SCAN_YOLO_ENABLE=1                   1/0，是否叠加 Go2 YOLO 检测框
-  SCAN_OVERLAY_WIDTH=0                 组合画面输出宽度；0 表示保持 1280x720
+  SCAN_YOLO_ENABLE=1                   1/0，是否启动 Go2 YOLO 检测服务
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 候选点节点
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
-  SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
+  SCAN_BRIDGE_PORT=9000                工作站与 Go2 的可靠状态 TCP 桥端口
   SCAN_BRIDGE_ALLOW_CLIENT=...         可选客户端白名单，以逗号分隔；默认允许所有客户端
   SCAN_BRIDGE_TOPICS=rviz              客户端话题配置：rviz/relocalization/all/none/逗号列表
   SCAN_GO2_STACK_MODE=auto             auto/resident/managed，Go2 节点由谁管理
@@ -590,9 +576,23 @@ fi
 check_local_workspace
 CLEANUP_ON_FAILURE=1
 ros2 daemon stop >/dev/null 2>&1 || true
+bridge_hash_before=$(
+  ssh "$GO2_HOST" \
+    "sha256sum '$REMOTE_ROOT/tools/scan_wifi_bridge.py' 2>/dev/null | awk '{print \$1}'" \
+    2>/dev/null || true
+)
 scp -q "$SCRIPT_DIR/scan_wifi_bridge.py" \
   "$GO2_HOST:$REMOTE_ROOT/tools/scan_wifi_bridge.py" || \
   die "无法同步 Wi-Fi 桥到 Go2"
+bridge_hash_after=$(
+  ssh "$GO2_HOST" \
+    "sha256sum '$REMOTE_ROOT/tools/scan_wifi_bridge.py' 2>/dev/null | awk '{print \$1}'" \
+    2>/dev/null || true
+)
+bridge_script_changed=0
+if [[ "$bridge_hash_before" != "$bridge_hash_after" ]]; then
+  bridge_script_changed=1
+fi
 scp -q "$SCRIPT_DIR/enable_go2_l1.py" \
   "$GO2_HOST:$REMOTE_ROOT/tools/enable_go2_l1.py" || \
   die "无法同步 Go2 L1 开关脚本"
@@ -604,6 +604,11 @@ if (( resident_go2 == 1 )); then
       'systemctl --user --failed --no-pager; systemctl --user status go2-l1.service --no-pager -l' \
       >&2 || true
     die "Go2 开机常驻导航服务未能启动"
+  fi
+  if (( bridge_script_changed == 1 )); then
+    printf 'Wi-Fi 桥脚本已更新，重启 Go2 共享桥服务...\n'
+    remote_run \
+      'systemctl --user restart go2-wifi-bridge.service'
   fi
   wait_for_remote_port "$BRIDGE_PORT" 120 || \
     die "Go2 常驻 TCP 桥未监听端口 $BRIDGE_PORT"
@@ -671,7 +676,9 @@ wait_for_remote_node /cmd_vel_sport_bridge 25 || \
 
 printf '[6/8] 启动 Wi-Fi TCP 状态桥\n'
 bridge_pid=$(remote_wifi_bridge_pid)
-if [[ -n "$bridge_pid" ]] && remote_wifi_bridge_matches_config "$bridge_pid"; then
+if [[ -n "$bridge_pid" ]] && \
+  remote_wifi_bridge_matches_config "$bridge_pid" && \
+  (( bridge_script_changed == 0 )); then
   printf '复用 Go2 多客户端 TCP 桥（端口 %s，PID %s）\n' "$BRIDGE_PORT" "$bridge_pid"
 else
   if [[ -n "$bridge_pid" ]]; then
@@ -687,7 +694,7 @@ else
   bridge_pid=$(remote_wifi_bridge_pid)
   if [[ -z "$bridge_pid" ]] || ! remote_wifi_bridge_matches_config "$bridge_pid"; then
     show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"
-    die "Go2 多客户端 TCP 桥未按配置启动"
+    die "Go2 多客户端 Wi-Fi 桥未按配置启动"
   fi
   wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
     { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
@@ -698,6 +705,7 @@ start_local wifi_bridge \
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "channel timestamps: native Go2 time" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
+wait_local_topic /LIO/odom_vehicle 25 || die "本地实时 UDP 桥未发布 /LIO/odom_vehicle"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
 wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
 printf '启动 BEV 俯视投影...\n'
@@ -711,17 +719,6 @@ if (( CAMERA_ENABLED == 1 )); then
     printf '前置相机已接入: %s (%s Hz, 独立进程直连)\n' "$CAMERA_URL" "$CAMERA_FPS"
   else
     printf '警告: 前置相机暂未出图，检查 Go2 的 %s\n' "$CAMERA_URL" >&2
-  fi
-  if (( VISUAL_JEV_ENABLED == 1 )); then
-    printf '启动 A4000 Visual Jev（TensorRT W4A16 整图，GPU %s）\n' "$VISUAL_JEV_GPU"
-    VISUAL_JEV_SERVER_HOST="$VISUAL_JEV_SERVER_HOST" \
-      VISUAL_JEV_HOST="$VISUAL_JEV_HOST" \
-      VISUAL_JEV_GPU="$VISUAL_JEV_GPU" \
-      VISUAL_JEV_PORT="$VISUAL_JEV_PORT" \
-      "$SCRIPT_DIR/start_visual_jev_a4000.sh" || \
-      printf '警告: A4000 Visual Jev 未就绪；场景判断按钮不可用，导航主链路继续启动。\n' >&2
-  else
-    printf '已跳过 A4000 Visual Jev（SCAN_VISUAL_JEV_ENABLE=0）\n'
   fi
 fi
 if (( PANORAMA_ENABLED == 1 )); then
@@ -758,7 +755,7 @@ else
 fi
 if (( YOLO_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
-    SCAN_YOLO_LOCAL_OVERLAY=0 "$SCRIPT_DIR/start_yolo_overlay.sh"
+    "$SCRIPT_DIR/start_yolo_overlay.sh"
   else
     printf '警告: SCAN_YOLO_ENABLE=1 但 SCAN_CAMERA_ENABLE=0，跳过 YOLO\n' >&2
   fi
@@ -821,7 +818,7 @@ else
 fi
 
 printf '\n[8/8] 打开工作站 RViz\n'
-export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
+export GO2_WIFI_HOST
 export SCAN_CAMERA_URL="$CAMERA_URL"
 printf '启动完成。Go2 服务模式: '
 if (( resident_go2 == 1 )); then
