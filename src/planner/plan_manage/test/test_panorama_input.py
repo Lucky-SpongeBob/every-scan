@@ -69,7 +69,6 @@ from vlm_pixel_shadow import (  # noqa: E402
     format_locked_target_description,
     format_spatial_memory_prompt,
     fused_candidates_to_world,
-    geometric_decision_indicates_exploration,
     global_bev_local_sampling_mask,
     odometry_motion_active,
     parse_agent_candidate_choice,
@@ -1050,6 +1049,138 @@ def test_near_panorama_target_skips_lidar_map_projection():
     assert node.panorama_detected_box["distance_band"] == "near"
 
 
+def test_panorama_distance_prefers_calibrated_floor_over_vlm_guess():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_camera_height_m=0.45,
+        panorama_target_max_range_m=15.0,
+        panorama_max_age=3.0,
+    )
+    node.latest_cloud = None
+    node.latest_cloud_header = None
+    node.latest_fused_ground_height_m = -0.45
+    node.panorama_camera_height_m = 0.45
+    node.panorama_detected_box = None
+    node.candidate_panorama_calibration = lambda: object()
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda *_: None,
+    )
+    snapshot = {
+        "image": np.zeros((50, 100, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+    }
+    detection = {
+        "bbox_norm": [0.52, 0.46, 0.54, 0.59],
+        "estimated_distance_m": 2.5,
+    }
+
+    with patch(
+        "vlm_pixel_shadow.panorama_bbox_to_local_ground",
+        return_value=np.asarray([0.96, 0.0, -0.45]),
+    ):
+        estimate = node.estimate_panorama_target_distance(
+            detection,
+            snapshot,
+        )
+
+    assert estimate["distance_m"] == 0.96
+    assert estimate["source"] == "calibrated_panorama_floor"
+    assert estimate["metric_verified"] is True
+    assert estimate["vlm_estimated_distance_m"] == 2.5
+
+
+def test_panorama_distance_prefers_lidar_and_records_floor_check():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_camera_height_m=0.45,
+        panorama_target_max_range_m=15.0,
+        panorama_max_age=3.0,
+        fused_cloud_coordinate_frame="body",
+        distance_frame="base",
+    )
+    node.latest_cloud = object()
+    node.latest_cloud_header = Header(
+        stamp=Time(sec=100, nanosec=0),
+    )
+    node.latest_cloud_header.frame_id = "body"
+    node.latest_odom = None
+    node.latest_fused_ground_height_m = -0.45
+    node.panorama_detected_box = None
+    node.candidate_panorama_calibration = lambda: object()
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda *_: None,
+    )
+    snapshot = {
+        "image": np.zeros((50, 100, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+    }
+    detection = {
+        "bbox_norm": [0.52, 0.46, 0.54, 0.59],
+        "estimated_distance_m": 2.5,
+    }
+
+    with patch(
+        "vlm_pixel_shadow.panorama_bbox_to_local_ground",
+        return_value=np.asarray([2.8, 0.0, -0.45]),
+    ), patch(
+        "vlm_pixel_shadow.pointcloud_xyz",
+        return_value=np.zeros((4, 3), dtype=np.float64),
+    ), patch(
+        "vlm_pixel_shadow.estimate_panorama_bbox_lidar_range",
+        return_value={
+            "distance_m": 1.05,
+            "source": "lidar_panorama_bbox",
+            "point_count": 20,
+            "cluster_point_count": 12,
+        },
+    ):
+        estimate = node.estimate_panorama_target_distance(
+            detection,
+            snapshot,
+        )
+
+    assert estimate["distance_m"] == 1.05
+    assert estimate["source"] == "lidar_panorama_bbox"
+    assert estimate["metric_verified"] is True
+    assert estimate["floor_lidar_difference_m"] == 1.75
+
+
+def test_panorama_vlm_distance_without_metric_evidence_is_marked_unverified():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        panorama_camera_height_m=0.45,
+        panorama_target_max_range_m=15.0,
+        panorama_max_age=3.0,
+    )
+    node.latest_cloud = None
+    node.latest_cloud_header = None
+    node.latest_fused_ground_height_m = -0.45
+    node.panorama_detected_box = None
+    node.candidate_panorama_calibration = lambda: None
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda *_: None,
+    )
+    snapshot = {
+        "image": np.zeros((50, 100, 3), dtype=np.uint8),
+        "header": Header(stamp=Time(sec=100, nanosec=0)),
+    }
+
+    estimate = node.estimate_panorama_target_distance(
+        {
+            "bbox_norm": [0.52, 0.46, 0.54, 0.59],
+            "estimated_distance_m": 2.5,
+        },
+        snapshot,
+    )
+
+    assert estimate["distance_m"] == 2.5
+    assert estimate["source"] == "vlm_estimated"
+    assert estimate["metric_verified"] is False
+
+
 def test_autonomous_target_completion_uses_semantic_target_and_distance():
     near = autonomous_target_completion_status(
         {
@@ -1361,8 +1492,6 @@ def test_live_panorama_overlay_publishes_cached_candidates_without_query():
         }
     ]
     node.panorama_candidate_revision = ("test", 1)
-    node.panorama_overlay_last_frame_stamp_ns = None
-    node.panorama_overlay_last_candidate_revision = None
     published = []
     node.panorama_candidate_overlay_pub = SimpleNamespace(
         publish=published.append
@@ -1406,8 +1535,6 @@ def test_live_overlay_marks_selected_fused_candidate_in_panorama():
         }
     ]
     node.panorama_candidate_revision = ("test", 1)
-    node.panorama_overlay_last_frame_stamp_ns = None
-    node.panorama_overlay_last_candidate_revision = None
     node.selected_panorama_target = None
     published = []
     node.panorama_candidate_overlay_pub = SimpleNamespace(
@@ -1581,8 +1708,6 @@ def test_live_overlay_reprojects_stationary_anchor_for_stability_window():
         }
     ]
     node.panorama_candidate_revision = ("test", 1)
-    node.panorama_overlay_last_frame_stamp_ns = None
-    node.panorama_overlay_last_candidate_revision = None
     node.motion_ready = True
     node.is_moving = False
     node.latest_fused_candidate_monotonic = time.monotonic() - 3.0
@@ -2106,8 +2231,8 @@ def test_autonomous_target_without_safe_observation_fails_closed():
 
 def test_agent_choice_parser_normalizes_source_and_prefixed_id():
     assert parse_agent_candidate_choice(
-        {"route_source": "HSGM", "candidate_id": "H3"}
-    ) == ("hsgm", 3)
+        {"route_source": "GEOMETRIC_FRONTIER", "candidate_id": "F3"}
+    ) == ("frontier", 3)
     assert parse_agent_candidate_choice(
         {"map_source": "fused_local_bev", "candidate_id": "P#7"}
     ) == ("panorama", 7)
@@ -2118,7 +2243,7 @@ def test_agent_choice_parser_normalizes_source_and_prefixed_id():
         {"route_source": "unknown", "candidate_id": "9"}
     ) == ("", 9)
     assert parse_agent_candidate_choice(
-        {"route_source": "hsgm", "candidate_id": "P3"}
+        {"route_source": "frontier", "candidate_id": "P3"}
     ) == ("", 3)
     assert parse_agent_candidate_choice(
         {
@@ -2546,10 +2671,15 @@ def test_agent_selection_is_fixed_to_geometry_map():
     assert 'route_source="geometric"' in geometric_rule
     assert 'route_source="panorama_road"' in geometric_rule
     assert '"route_source":"panorama_road"' in geometric_json
-    assert "不要返回 P# 作为常规离散候选目标" in geometric_note
+    assert (
+        "青色 P# 仅用于核对，不要作为常规离散候选目标"
+        in geometric_note
+    )
+    assert 'route_source=frontier' in geometric_note
+    assert 'candidate_id="F#"' in geometric_note
 
     rejected_candidate = validate_agent_selection_decision(
-        {"route_source": "hsgm", "candidate_id": 1},
+        {"route_source": "panorama", "candidate_id": 1},
         [{"id": 1, "world_x": 1.0, "world_y": 0.0}],
         [],
         None,
@@ -2561,13 +2691,12 @@ def test_agent_selection_is_fixed_to_geometry_map():
     )
 
     accepted_candidate = validate_agent_selection_decision(
-        {"route_source": "hsgm", "candidate_id": 1},
+        {"route_source": "frontier", "candidate_id": "F1"},
         [{"id": 1, "world_x": 1.0, "world_y": 0.0}],
         [],
         None,
         None,
         [],
-        allow_validated_candidate=True,
     )
     assert accepted_candidate["error"] == ""
 
@@ -2712,6 +2841,116 @@ def test_hsgm_agent_copy_labels_candidates_with_h_prefix():
     assert np.count_nonzero(annotated[45:75, 65:95]) > 0
 
 
+def test_autonomous_geometry_uses_clean_safety_image_for_robot_pose():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        hsgm_output_size=256,
+        hsgm_vlm_image_width=64,
+        panorama_road_map_opacity=0.38,
+        fused_global_map_max_age=3.0,
+    )
+    node.latest_odom = None
+    node.odometry_trajectory = []
+    node.get_logger = lambda: SimpleNamespace(
+        info=lambda *_: None,
+        warning=lambda *_: None,
+    )
+    node._encode_vlm_image = lambda *_args: b"encoded"
+
+    header = Header(stamp=Time(sec=100, nanosec=0))
+    safety_image = np.full(
+        (64, 64, 3),
+        (24, 24, 26),
+        dtype=np.uint8,
+    )
+    safety_image[6:58, 4:32] = (120, 170, 105)
+    safety_image[6:58, 40:60] = (120, 170, 105)
+    display_image = safety_image.copy()
+    # Display annotations must never become A* occupancy evidence.
+    display_image[24:40, 16:32] = (255, 0, 255)
+    global_meta = {
+        "size": 64,
+        "stamp": 100.0,
+        "center_x": 2.0,
+        "center_y": 1.0,
+        "view_range_m": 12.0,
+        "robot_x": 0.5,
+        "robot_y": 0.5,
+        "robot_z": 0.0,
+        "robot_yaw": 0.0,
+    }
+    snapshot = {
+        "header": header,
+        "global_image": display_image,
+        "global_header": header,
+        "global_safety_image": safety_image,
+        "global_safety_header": header,
+        "global_meta": global_meta,
+        "semantic_objects": [],
+        "geometric_candidates": [
+            {
+                "id": 1,
+                "world_x": -0.19,
+                "world_y": 0.52,
+                "world_z": 0.0,
+            },
+            {
+                "id": 2,
+                "world_x": 5.52,
+                "world_y": 0.52,
+                "world_z": 0.0,
+            },
+        ],
+        "panorama_road_mask": None,
+        "panorama_road_projection": {},
+    }
+
+    observation = node.append_autonomous_global_bev_observations(
+        [],
+        snapshot,
+        header.stamp,
+        panorama_candidates=None,
+        robot_pose=(0.5, 0.5, 0.0),
+    )
+
+    geometric_meta = observation["geometric_meta"]
+    masks = observation["geometric_masks"]
+    _, _, map_size, _ = geometric_meta["map_rect"]
+    robot_x = round(
+        (
+            0.5
+            + (
+                global_meta["robot_x"]
+                - global_meta["center_x"]
+            )
+            / global_meta["view_range_m"]
+        )
+        * (map_size - 1)
+    )
+    robot_y = round(
+        (
+            0.5
+            - (
+                global_meta["robot_y"]
+                - global_meta["center_y"]
+            )
+            / global_meta["view_range_m"]
+        )
+        * (map_size - 1)
+    )
+    assert geometric_meta["safety_mask_source"] == (
+        "global_safety_image"
+    )
+    assert masks["walkable"][robot_y, robot_x] > 0
+    assert [
+        item["id"] for item in observation["geometric_candidates"]
+    ] == [1]
+    assert geometric_meta["global_navigation_candidate_filter"][
+        "rejected_count"
+    ] == 1
+
+
 def test_agent_query_uses_geometric_point_with_candidate_fallback():
     def run_query(
         route_source,
@@ -2749,7 +2988,7 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             confirmation_decision is not None
         )
         header = Header(stamp=Time(sec=100, nanosec=0))
-        hsgm_candidate = {
+        frontier_candidate = {
             "id": 2,
             "canvas_u": 60,
             "canvas_v": 50,
@@ -2761,6 +3000,8 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             "forward_m": 2.5,
             "left_m": 0.5,
             "radius_m": 2.55,
+            "candidate_source": "geometric_frontier",
+            "frontier": True,
         }
         panorama_candidate = {
             "id": 5,
@@ -2785,8 +3026,8 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             "header": header,
             "age_s": 0.02,
         }
-        hsgm_candidates = (
-            [hsgm_candidate] if include_candidates else []
+        frontier_candidates = (
+            [frontier_candidate] if include_candidates else []
         )
         panorama_candidates = (
             [panorama_candidate] if include_candidates else []
@@ -2889,23 +3130,11 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             cv2.LINE_AA,
         )
         node.snapshot_vlm_bev = lambda: {
-            "image": np.zeros((128, 128, 3), dtype=np.uint8),
-            "header": header,
-            "meta": {
-                "size": 128,
-                "map_rect": [0, 0, 100, 100],
-                "robot_x": 0.5,
-                "robot_y": 0.5,
-                "robot_z": 0.0,
-            },
-                "candidates": hsgm_candidates,
             "semantic_objects": [],
-            "local_semantic_objects": [],
-            "using_hsgm": True,
             "global_image": global_image,
             "global_header": header,
-                "global_safety_image": global_safety_image,
-                "global_safety_header": header,
+            "global_safety_image": global_safety_image,
+            "global_safety_header": header,
             "global_meta": {
                 "size": 64,
                 "stamp": 100.0,
@@ -2917,6 +3146,8 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
                 "robot_z": 0.0,
                 "robot_yaw": 0.0,
             },
+            "geometric_candidates": [],
+            "frontier_candidates": frontier_candidates,
         }
         node.snapshot_live_fused_selection = lambda: {
             "ready": True,
@@ -3029,6 +3260,8 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
                     "panorama_y": 0.63,
                 }
             )
+        elif route_source == "frontier":
+            decision["candidate_id"] = "F2"
         else:
             decision["candidate_id"] = (
                 5
@@ -3074,7 +3307,7 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         if three_image_calls:
             primary_query_call = three_image_calls[0]
             prompt = primary_query_call[0][1]
-            assert "本轮不输入累计几何-语义地图" in prompt
+            assert "本轮输入不含物体类别地图" in prompt
             assert "route_source" in prompt
             assert "detected_target" in prompt
             assert "bbox_norm" in prompt
@@ -3084,10 +3317,7 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
             assert "PANORAMA" in (
                 primary_query_call[0][2][2]["label"]
             )
-            assert all(
-                "SEMANTIC-GEOMETRIC GLOBAL BEV" not in item["label"]
-                for item in primary_query_call[0][2]
-            )
+            assert "橙色 F#" in prompt
             assert 'route_source="panorama_road"' in prompt
             assert "route_source=\"geometric\"" in prompt
             assert "geometric_x" in prompt
@@ -3144,6 +3374,20 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
         item["id"]
         for item in road_node.last_resolver_alignment_candidates
     ] == [5]
+
+    frontier_node, frontier_result, calls = run_query("frontier")
+    assert calls == 1
+    assert frontier_result["route_source"] == "frontier"
+    assert frontier_result["candidate_id"] == 2
+    assert frontier_result["target_source"] == "geometric_frontier"
+    assert frontier_result["selected_map_source"] == (
+        "geometric_global_bev"
+    )
+    assert frontier_result["frontier"] is True
+    assert frontier_result["global_plan"]["source"] == (
+        "bev_geometric_astar"
+    )
+    assert frontier_node.hsgm_display_target == (3.0, 1.0)
 
     _, near_target_result, calls = run_query(
         "geometric",
@@ -3467,7 +3711,8 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
     )
     assert calls == 3
     assert program_fallback["walkable"] is True
-    assert program_fallback["route_source"] == "panorama"
+    assert program_fallback["route_source"] == "frontier"
+    assert program_fallback["candidate_id"] == 2
     assert (
         program_fallback["selection_fallback"]["resolution"]
         == "program_validated_candidate"
@@ -3483,7 +3728,8 @@ def test_agent_query_uses_geometric_point_with_candidate_fallback():
     )
     assert calls == 3
     assert recovery_error_fallback["walkable"] is True
-    assert recovery_error_fallback["route_source"] == "panorama"
+    assert recovery_error_fallback["route_source"] == "frontier"
+    assert recovery_error_fallback["candidate_id"] == 2
     assert (
         recovery_error_fallback["selection_fallback"]["resolution"]
         == "program_validated_candidate"
@@ -4356,7 +4602,7 @@ def test_global_navigation_filter_rejects_candidate_behind_narrow_gap():
     )
 
 
-def test_hsgm_agent_candidate_gets_global_bev_a_star_plan():
+def test_frontier_agent_candidate_gets_global_bev_a_star_plan():
     masks = {
         "walkable": np.ones((100, 100), dtype=np.uint8) * 255,
         "obstacle": np.zeros((100, 100), dtype=np.uint8),
@@ -4378,6 +4624,8 @@ def test_hsgm_agent_candidate_gets_global_bev_a_star_plan():
         "world_z": 0.0,
         "bev_x": 0.6,
         "bev_y": 0.45,
+        "candidate_source": "geometric_frontier",
+        "frontier": True,
     }
 
     planned, error = plan_agent_candidate_global_route(
@@ -4388,8 +4636,8 @@ def test_hsgm_agent_candidate_gets_global_bev_a_star_plan():
     )
     validated = validate_agent_selection_decision(
         {
-            "route_source": "hsgm",
-            "candidate_id": 3,
+            "route_source": "frontier",
+            "candidate_id": "F3",
         },
         [candidate],
         [],
@@ -4397,7 +4645,6 @@ def test_hsgm_agent_candidate_gets_global_bev_a_star_plan():
         layout,
         [],
         global_robot_radius_m=0.12,
-        allow_validated_candidate=True,
     )
 
     assert error == ""
@@ -5065,9 +5312,9 @@ def test_spatial_memory_records_approved_goal_order_and_distance():
         {
             "target_xyz": [5.0, 5.0, 0.1],
             "candidate_id": 3,
-            "target_source": "agent_hsgm_waypoint",
-            "route_source": "hsgm",
-            "selected_map_source": "hsgm",
+            "target_source": "geometric_frontier",
+            "route_source": "frontier",
+            "selected_map_source": "geometric_global_bev",
         },
         SimpleNamespace(sec=101, nanosec=0),
         "/move_base_simple/goal",
@@ -5080,7 +5327,7 @@ def test_spatial_memory_records_approved_goal_order_and_distance():
     assert second["world_z"] == 0.1
     assert second["distance_from_previous_m"] == 5.0
     assert second["candidate_id"] == 3
-    assert second["route_source"] == "hsgm"
+    assert second["route_source"] == "frontier"
     assert second["selected_at"] == 101.0
     assert len(memory) == 2
 
@@ -5279,7 +5526,7 @@ def test_agent_candidate_filter_removes_reached_goal_cells():
             "reached": True,
         },
     ]
-    hsgm_candidates = [
+    frontier_candidates = [
         {"id": 1, "world_x": 5.1, "world_y": 0.0},
         {"id": 2, "world_x": 7.0, "world_y": 0.0},
     ]
@@ -5288,21 +5535,21 @@ def test_agent_candidate_filter_removes_reached_goal_cells():
         {"id": 4, "world_x": 4.0, "world_y": 2.0},
     ]
 
-    hsgm, panorama, summary = (
+    frontier, panorama, summary = (
         filter_agent_candidates_with_spatial_memory(
-            hsgm_candidates,
+            frontier_candidates,
             panorama_candidates,
             memory,
             (4.0, 0.0, 0.0),
         )
     )
 
-    assert [item["id"] for item in hsgm] == [2]
+    assert [item["id"] for item in frontier] == [2]
     assert [item["id"] for item in panorama] == [4]
     assert summary["filter_active"] is True
-    assert summary["removed_hsgm_ids"] == [1]
+    assert summary["removed_frontier_ids"] == [1]
     assert summary["removed_panorama_ids"] == [3]
-    assert summary["remaining_hsgm_count"] == 1
+    assert summary["remaining_frontier_count"] == 1
     assert summary["remaining_panorama_count"] == 1
 
 
@@ -5315,7 +5562,7 @@ def test_agent_candidate_filter_removes_all_candidates_in_visited_area():
             "reached": True,
         }
     ]
-    hsgm_candidates = [
+    frontier_candidates = [
         {"id": 1, "world_x": 0.1, "world_y": 0.0},
         {"id": 2, "world_x": 0.7, "world_y": 0.0},
     ]
@@ -5323,22 +5570,22 @@ def test_agent_candidate_filter_removes_all_candidates_in_visited_area():
         {"id": 1, "world_x": 0.3, "world_y": 0.2},
     ]
 
-    hsgm, panorama, summary = (
+    frontier, panorama, summary = (
         filter_agent_candidates_with_spatial_memory(
-            hsgm_candidates,
+            frontier_candidates,
             panorama_candidates,
             memory,
             (0.0, 0.0, 0.0),
         )
     )
 
-    assert hsgm == []
+    assert frontier == []
     assert panorama == []
     assert summary["filter_active"] is True
     assert summary["all_candidates_overlap_visited"] is True
-    assert summary["removed_hsgm_ids"] == [1, 2]
+    assert summary["removed_frontier_ids"] == [1, 2]
     assert summary["removed_panorama_ids"] == [1]
-    assert summary["remaining_hsgm_count"] == 0
+    assert summary["remaining_frontier_count"] == 0
     assert summary["remaining_panorama_count"] == 0
 
 
@@ -5352,7 +5599,7 @@ def test_agent_candidate_filter_treats_stalled_goal_as_visited():
         }
     ]
 
-    hsgm, panorama, summary = (
+    frontier, panorama, summary = (
         filter_agent_candidates_with_spatial_memory(
             [{"id": 1, "world_x": 2.1, "world_y": 1.0}],
             [{"id": 2, "world_x": 4.0, "world_y": 1.0}],
@@ -5361,10 +5608,10 @@ def test_agent_candidate_filter_treats_stalled_goal_as_visited():
         )
     )
 
-    assert hsgm == []
+    assert frontier == []
     assert [item["id"] for item in panorama] == [2]
     assert summary["visited_sequences"] == [3]
-    assert summary["removed_hsgm_ids"] == [1]
+    assert summary["removed_frontier_ids"] == [1]
 
 
 def test_mark_latest_goal_reached_uses_robot_distance():
@@ -5412,7 +5659,8 @@ def test_auto_tick_replans_when_stationary_goal_produces_no_motion():
     node.args = SimpleNamespace(
         agent_stall_replan_seconds=12.0
     )
-    node.motion_state = lambda: ("stationary", 2.0)
+    node.motion_state = lambda: ("stationary", 12.5)
+    node.scan_recovery_guard_until = 0.0
     node.mark_latest_goal_reached = lambda: None
     node.mark_latest_goal_stalled = lambda elapsed: {
         "sequence": 4,
@@ -5436,6 +5684,108 @@ def test_auto_tick_replans_when_stationary_goal_produces_no_motion():
     )
     assert node.auto_stall_replan_count == 1
     assert "VLM 正在重新选点" in node.auto_message
+
+
+def test_auto_tick_waits_for_continuous_stationary_stall_time():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.auto_active = True
+    node.auto_phase = "waiting_motion"
+    node.busy = False
+    node.auto_action = "goal"
+    node.auto_action_started_at = 80.0
+    node.rotation_active = False
+    node.backup_active = False
+    node.auto_stall_replan_count = 0
+    node.auto_message = ""
+    node.scan_recovery_guard_until = 0.0
+    node.args = SimpleNamespace(
+        agent_stall_replan_seconds=12.0
+    )
+    node.motion_state = lambda: ("stationary", 2.0)
+    node.mark_latest_goal_reached = lambda: None
+    node.mark_latest_goal_stalled = MagicMock()
+    node.start_auto_selection = MagicMock()
+    node.publish_auto_status = lambda force=False: None
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda *_: None,
+        info=lambda *_: None,
+    )
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        node.auto_tick()
+
+    node.mark_latest_goal_stalled.assert_not_called()
+    node.start_auto_selection.assert_not_called()
+    assert node.auto_stall_replan_count == 0
+
+
+def test_auto_tick_respects_scan_recovery_guard():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.auto_active = True
+    node.auto_phase = "waiting_motion"
+    node.busy = False
+    node.auto_action = "goal"
+    node.auto_action_started_at = 80.0
+    node.rotation_active = False
+    node.backup_active = False
+    node.auto_stall_replan_count = 0
+    node.auto_message = ""
+    node.scan_recovery_guard_until = 110.0
+    node.args = SimpleNamespace(
+        agent_stall_replan_seconds=12.0
+    )
+    node.motion_state = lambda: ("stationary", 15.0)
+    node.mark_latest_goal_reached = lambda: None
+    node.mark_latest_goal_stalled = MagicMock()
+    node.start_auto_selection = MagicMock()
+    node.publish_auto_status = lambda force=False: None
+    node.get_logger = lambda: SimpleNamespace(
+        warning=lambda *_: None,
+        info=lambda *_: None,
+    )
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        node.auto_tick()
+
+    node.mark_latest_goal_stalled.assert_not_called()
+    node.start_auto_selection.assert_not_called()
+
+
+def test_scan_recovery_status_extends_agent_stall_guard():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.args = SimpleNamespace(
+        agent_recovery_grace_seconds=12.0
+    )
+    node.scan_navigation_status = {}
+    node.scan_recovery_guard_until = 0.0
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        node.scan_navigation_status_callback(
+            SimpleNamespace(
+                data=json.dumps(
+                    {
+                        "event": "recovery_backup",
+                        "detail": "SCAN is backing up",
+                        "goal_id": "",
+                    }
+                )
+            )
+        )
+
+    assert node.scan_navigation_status["event"] == "recovery_backup"
+    assert node.scan_recovery_guard_until == pytest.approx(112.0)
 
 
 def test_start_auto_selection_can_keep_previous_execution_paused():
@@ -5553,6 +5903,7 @@ def test_locked_target_description_prefers_source_and_world_xyz():
             "target_source": "safe_observation_waypoint",
             "target_xyz": [6.457, 4.015, 0.0],
             "panorama_pixel": [703, 415],
+            "bev_pixel_normalized": [0.40, 0.50],
         }
     )
 
@@ -6378,10 +6729,10 @@ def _new_vlm_task_node():
     node.latest_geometric_global_bev_image = None
     node.latest_geometric_global_bev_meta = None
     node.latest_geometric_global_bev_header = None
-    node.latest_hsgm_image = None
-    node.latest_hsgm_meta = None
-    node.latest_hsgm_header = None
-    node.global_semantic_objects = []
+    node.latest_geometric_global_bev_candidates = []
+    node.latest_geometric_global_bev_frontiers = []
+    node.semantic_objects = []
+    node.semantic_objects_updated_at = 0.0
     node.latest_odom = None
     node.panorama_overlay_wake_event = threading.Event()
     node.get_clock = lambda: SimpleNamespace(
@@ -6545,19 +6896,7 @@ def test_instruction_decomposition_uses_all_three_core_observations():
     )
     node.odometry_trajectory = []
     node.snapshot_vlm_bev = lambda: {
-        "image": np.zeros((64, 64, 3), dtype=np.uint8),
-        "header": header,
-        "meta": {
-            "size": 64,
-            "map_rect": [0, 0, 64, 64],
-            "robot_x": 0.5,
-            "robot_y": 0.5,
-            "robot_z": 0.0,
-        },
-        "candidates": [],
         "semantic_objects": [],
-        "local_semantic_objects": [],
-        "using_hsgm": True,
         "global_image": np.zeros((64, 64, 3), dtype=np.uint8),
         "global_header": header,
         "global_meta": {
@@ -6571,6 +6910,8 @@ def test_instruction_decomposition_uses_all_three_core_observations():
             "robot_z": 0.0,
             "robot_yaw": 0.0,
         },
+        "geometric_candidates": [],
+        "frontier_candidates": [],
     }
 
     def fake_append_panorama(
@@ -6605,7 +6946,7 @@ def test_instruction_decomposition_uses_all_three_core_observations():
     assert "GEOMETRIC GLOBAL BEV" in images[1]["label"]
     assert "PANORAMA" in images[2]["label"]
     assert "几何全局 BEV" in prompt
-    assert "本轮不提供累计语义图" in prompt
+    assert "本轮不提供独立物体类别地图" in prompt
     assert "由 Agent 根据每一轮" in prompt
 
 
@@ -6645,9 +6986,7 @@ def test_subtask_verification_uses_all_three_core_observations():
     node.front_clearance = lambda: {"distance_m": 0.8}
     node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
     node.snapshot_vlm_bev = lambda: {
-        "candidates": [],
         "semantic_objects": [],
-        "using_hsgm": True,
     }
 
     def fake_global(
@@ -6666,7 +7005,6 @@ def test_subtask_verification_uses_all_three_core_observations():
         )
         return {
             "geometry_number": 2,
-            "semantic_number": None,
             "panorama_number": 3,
             "prompt_block": "几何图和全景必须联合判断。",
         }
@@ -6752,9 +7090,7 @@ def test_subtask_verification_completes_near_return_start():
     node.front_clearance = lambda: {"distance_m": 0.50}
     node.get_logger = lambda: SimpleNamespace(info=lambda *_: None)
     node.snapshot_vlm_bev = lambda: {
-        "candidates": [],
         "semantic_objects": [],
-        "using_hsgm": True,
     }
 
     def fake_global(
@@ -6771,7 +7107,6 @@ def test_subtask_verification_completes_near_return_start():
         )
         return {
             "geometry_number": 2,
-            "semantic_number": None,
             "panorama_number": 3,
             "prompt_block": "返回起点时依据距离容差和停稳状态判断。",
         }
@@ -6816,7 +7151,7 @@ def test_subtask_verification_completes_near_return_start():
     assert "必须判定 completed=true" in prompt
 
 
-def test_selected_target_is_drawn_on_semantic_and_geometric_bevs():
+def test_selected_target_is_drawn_on_geometric_global_bev():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.lock = threading.Lock()
     node.hsgm_render_lock = threading.Lock()
@@ -6840,22 +7175,19 @@ def test_selected_target_is_drawn_on_semantic_and_geometric_bevs():
         "view_range_m": 10.0,
     }
     node.latest_global_bev_header = header
-    node.global_semantic_objects = []
+    node.semantic_objects = []
+    node.semantic_objects_updated_at = 0.0
     node.hsgm_display_target = (2.0, -3.0)
     node.detected_target = None
     node.latest_fused_global_candidates = []
+    node.latest_fused_candidate_stability = {}
     node.odometry_trajectory = []
     node.latest_odom = None
-    node.latest_hsgm_image = None
-    node.latest_hsgm_meta = None
-    node.latest_hsgm_header = None
-    node.latest_hsgm_candidates = []
     node.latest_geometric_global_bev_image = None
     node.latest_geometric_global_bev_header = None
     node.latest_geometric_global_bev_meta = None
     node.latest_geometric_global_bev_candidates = []
-    node.hsgm_image_pub = SimpleNamespace(publish=lambda *_: None)
-    node.hsgm_meta_pub = SimpleNamespace(publish=lambda *_: None)
+    node.latest_geometric_global_bev_frontiers = []
     node.hsgm_geometry_image_pub = SimpleNamespace(
         publish=lambda *_: None
     )
@@ -6867,32 +7199,15 @@ def test_selected_target_is_drawn_on_semantic_and_geometric_bevs():
     def fake_render(
         global_image,
         global_meta,
-        semantic_objects,
         **kwargs,
     ):
-        render_calls.append(
-            {
-                "semantic_objects": semantic_objects,
-                **kwargs,
-            }
-        )
-        if kwargs.get("include_semantics", True):
-            return (
-                np.zeros((512, 512, 3), dtype=np.uint8),
-                {
-                    "stamp": 100.0,
-                    "candidates": [],
-                    "center_x": 0.0,
-                    "center_y": 0.0,
-                    "view_range_m": 10.0,
-                },
-                {},
-            )
+        render_calls.append(dict(kwargs))
         return (
             np.zeros((512, 512, 3), dtype=np.uint8),
             {
                 "stamp": 100.0,
                 "candidates": [],
+                "frontier_candidates": [],
                 "center_x": 0.0,
                 "center_y": 0.0,
                 "view_range_m": 10.0,
@@ -6904,22 +7219,25 @@ def test_selected_target_is_drawn_on_semantic_and_geometric_bevs():
         "vlm_pixel_shadow.render_hsgm_base",
         return_value=({}, {}, {}),
     ), patch(
-        "vlm_pixel_shadow.build_hsgm_candidates",
+        "vlm_pixel_shadow.build_geometric_frontier_candidates",
         return_value=[],
     ), patch(
         "vlm_pixel_shadow.render_hsgm_bev",
         side_effect=fake_render,
+    ), patch.object(
+        node,
+        "panorama_road_geometric_projection",
+        return_value=(None, {}),
     ), patch(
         "vlm_pixel_shadow.bgr_to_image_message",
         return_value="image-message",
     ):
         node.render_hsgm_view(force=True)
 
-    assert len(render_calls) == 2
+    assert len(render_calls) == 1
     assert render_calls[0]["target_world"] == [2.0, -3.0]
-    assert render_calls[0]["target_label"] == "TARGET"
-    assert render_calls[1]["target_world"] == [2.0, -3.0]
-    assert render_calls[1]["target_label"] == "VLM POINT"
+    assert render_calls[0]["target_label"] == "VLM POINT"
+    assert render_calls[0]["title_text"] == "GEOMETRIC GLOBAL BEV"
 
 
 def test_vlm_maps_current_panorama_road_mask_to_geometry_grid():

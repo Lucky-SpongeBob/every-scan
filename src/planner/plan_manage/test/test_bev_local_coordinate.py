@@ -66,6 +66,17 @@ def _odom(x, y):
     )
 
 
+def _stamped_odom(stamp_ns, x=0.0, y=0.0):
+    message = _odom(x, y)
+    message.header = SimpleNamespace(
+        stamp=SimpleNamespace(
+            sec=int(stamp_ns // 1_000_000_000),
+            nanosec=int(stamp_ns % 1_000_000_000),
+        )
+    )
+    return message
+
+
 def test_global_safety_image_preserves_occupancy_before_annotation():
     road = np.zeros((40, 50), dtype=np.uint8)
     obstacle = np.zeros_like(road)
@@ -257,7 +268,8 @@ def _global_node(
     )
     node.tf_buffer = None
     node.latest_odom = None
-    node.odom_history = deque(maxlen=10)
+    node.odom_history_limit = 10
+    node.odom_history = deque()
     node.global_last_update_monotonic = None
     node.global_last_cloud_stamp = None
     node.global_last_update_result = {}
@@ -282,6 +294,42 @@ def _global_node(
     node.pose_correction_count = 0
     node.pose_correction_status = {}
     return node
+
+
+def test_odom_callback_handles_out_of_order_sample_when_history_is_full():
+    node = _global_node()
+    node.odom_history_limit = 4
+    second = 1_000_000_000
+
+    for factor in (1, 2, 3, 4):
+        node.odom_callback(_stamped_odom(factor * second))
+
+    node.odom_callback(_stamped_odom(int(2.5 * second)))
+    assert [item[0] for item in node.odom_history] == [
+        2 * second,
+        int(2.5 * second),
+        3 * second,
+        4 * second,
+    ]
+
+    node.odom_callback(_stamped_odom(3 * second, x=7.0))
+    assert [item[0] for item in node.odom_history] == [
+        2 * second,
+        int(2.5 * second),
+        3 * second,
+        4 * second,
+    ]
+    assert node.odom_history[2][1] == 7.0
+
+    node.odom_callback(_stamped_odom(second // 2))
+    assert len(node.odom_history) == 4
+    node.odom_callback(_stamped_odom(5 * second))
+    assert [item[0] for item in node.odom_history] == [
+        int(2.5 * second),
+        3 * second,
+        4 * second,
+        5 * second,
+    ]
 
 
 def _ground_scan(obstacle=None):

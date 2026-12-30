@@ -43,6 +43,10 @@ require_text(
   "L1 fusion must reject sweeps that cannot be aligned to the current motion pose")
 require_text(
   "${bridge_config}"
+  "drift_magnitude_topic: /LIO/bridge/drift_disagreement_m"
+  "SC-PGO must receive fresh bridge drift evidence during runtime recovery")
+require_text(
+  "${bridge_config}"
   "cloud_min_range_m: 0.20"
   "raw fused clouds must reject self-returns and metric outliers")
 require_text(

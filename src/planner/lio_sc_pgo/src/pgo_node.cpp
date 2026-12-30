@@ -53,14 +53,8 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 using ApproximateTimePolicy =
     message_filters::sync_policies::ApproximateTime<nav_msgs::msg::Odometry, sensor_msgs::msg::PointCloud2>;
-struct MotionSample {
-  double steady_sec{0.0};
-  gtsam::Pose3 pose;
-};
-struct ChassisSpeedSample {
-  double steady_sec{0.0};
-  double speed_mps{0.0};
-};
+using MotionSample = RelocalizationMotionSample;
+using ChassisSpeedSample = RelocalizationChassisSample;
 struct RawObservation {
   gtsam::Pose3 pose;
   double stamp_sec{0.0};
@@ -178,6 +172,8 @@ private:
     input_cloud_topic_ = declare_parameter<std::string>("input_cloud_topic", "/cloud_registered_body");
     input_health_topic_ = declare_parameter<std::string>("input_health_topic", "/fastlio/valid");
     drift_signal_topic_ = declare_parameter<std::string>("drift_signal_topic", "/LIO/bridge/drift");
+    drift_magnitude_topic_ =
+        declare_parameter<std::string>("drift_magnitude_topic", "/LIO/bridge/drift_disagreement_m");
     chassis_speed_topic_ = declare_parameter<std::string>("chassis_speed_topic", "/LIO/bridge/chassis_speed");
     fastlio_reset_service_ = declare_parameter<std::string>("fastlio_reset_service", "/fastlio/reset_localization");
     fastlio_reset_epoch_topic_ = declare_parameter<std::string>("fastlio_reset_epoch_topic", "/fastlio/reset_epoch");
@@ -293,6 +289,24 @@ private:
     relocalization_consensus_count_ = declare_parameter<int>("relocalization_consensus_count", 2);
     relocalization_consensus_translation_m_ = declare_parameter<double>("relocalization_consensus_translation_m", 0.20);
     relocalization_consensus_rotation_deg_ = declare_parameter<double>("relocalization_consensus_rotation_deg", 3.0);
+    relocalization_consensus_min_span_sec_ =
+        declare_parameter<double>("relocalization_consensus_min_span_sec", 1.5);
+    const int relocalization_consensus_candidate_index_delta =
+        declare_parameter<int>("relocalization_consensus_candidate_index_delta", 2);
+    relocalization_consensus_candidate_index_delta_ =
+        relocalization_consensus_candidate_index_delta >= 0
+            ? static_cast<std::size_t>(relocalization_consensus_candidate_index_delta)
+            : 0;
+    relocalization_runtime_max_correction_translation_m_ =
+        declare_parameter<double>("relocalization_runtime_max_correction_translation_m", 1.20);
+    relocalization_runtime_max_correction_rotation_deg_ =
+        declare_parameter<double>("relocalization_runtime_max_correction_rotation_deg", 10.0);
+    relocalization_drift_consistency_factor_ =
+        declare_parameter<double>("relocalization_drift_consistency_factor", 1.50);
+    relocalization_drift_consistency_margin_m_ =
+        declare_parameter<double>("relocalization_drift_consistency_margin_m", 0.35);
+    relocalization_drift_evidence_max_age_sec_ =
+        declare_parameter<double>("relocalization_drift_evidence_max_age_sec", 1.0);
     relocalization_stationary_window_sec_ = declare_parameter<double>("relocalization_stationary_window_sec", 0.8);
     relocalization_stationary_translation_m_ =
         declare_parameter<double>("relocalization_stationary_translation_m", 0.03);
@@ -350,6 +364,19 @@ private:
     if (relocalization_fitness_threshold_ <= 0.0 || relocalization_min_inlier_ratio_ < 0.0 ||
         relocalization_min_inlier_ratio_ > 1.0 || relocalization_consensus_count_ < 1 ||
         relocalization_consensus_translation_m_ <= 0.0 || relocalization_consensus_rotation_deg_ <= 0.0 ||
+        !std::isfinite(relocalization_consensus_min_span_sec_) ||
+        relocalization_consensus_min_span_sec_ < 0.0 ||
+        !std::isfinite(
+            relocalization_runtime_max_correction_translation_m_) ||
+        relocalization_runtime_max_correction_translation_m_ <= 0.0 ||
+        !std::isfinite(relocalization_runtime_max_correction_rotation_deg_) ||
+        relocalization_runtime_max_correction_rotation_deg_ <= 0.0 ||
+        !std::isfinite(relocalization_drift_consistency_factor_) ||
+        relocalization_drift_consistency_factor_ <= 0.0 ||
+        !std::isfinite(relocalization_drift_consistency_margin_m_) ||
+        relocalization_drift_consistency_margin_m_ < 0.0 ||
+        !std::isfinite(relocalization_drift_evidence_max_age_sec_) ||
+        relocalization_drift_evidence_max_age_sec_ <= 0.0 ||
         relocalization_stationary_window_sec_ <= 0.0 || relocalization_stationary_translation_m_ <= 0.0 ||
         relocalization_stationary_rotation_deg_ <= 0.0 || relocalization_stationary_chassis_speed_mps_ <= 0.0 ||
         chassis_speed_max_age_sec_ <= 0.0) {
@@ -487,6 +514,11 @@ private:
     drift_signal_sub_ = create_subscription<std_msgs::msg::Bool>(
         drift_signal_topic_, latched_qos,
         [this](std_msgs::msg::Bool::ConstSharedPtr message) { onDriftSignal(message); });
+    drift_magnitude_sub_ = create_subscription<std_msgs::msg::Float32>(
+        drift_magnitude_topic_, latched_qos,
+        [this](std_msgs::msg::Float32::ConstSharedPtr message) {
+          onDriftMagnitude(message);
+        });
     chassis_speed_sub_ = create_subscription<std_msgs::msg::Float32>(
         chassis_speed_topic_, rclcpp::QoS(5).reliable(),
         [this](std_msgs::msg::Float32::ConstSharedPtr message) { onChassisSpeed(message); });
@@ -531,38 +563,27 @@ private:
       chassis_speed_samples_.pop_front();
     }
   }
-  bool stationaryLocked(double now_sec) const {
-    if (!inputFreshLocked(now_sec) || resume_after_gap_ || (fastlio_valid_ && !*fastlio_valid_)) { return false; }
-    if (!chassis_speed_samples_.empty() &&
-        now_sec - chassis_speed_samples_.back().steady_sec <= chassis_speed_max_age_sec_) {
-      const double cutoff = now_sec - relocalization_stationary_window_sec_;
-      auto first = std::find_if(chassis_speed_samples_.begin(), chassis_speed_samples_.end(),
-                                [cutoff](const ChassisSpeedSample &sample) { return sample.steady_sec >= cutoff; });
-      if (first == chassis_speed_samples_.end() ||
-          chassis_speed_samples_.back().steady_sec - first->steady_sec < relocalization_stationary_window_sec_ * 0.8) {
-        return false;
-      }
-      return std::all_of(first, chassis_speed_samples_.end(), [this](const ChassisSpeedSample &sample) {
-        return sample.speed_mps <= relocalization_stationary_chassis_speed_mps_;
-      });
+  RelocalizationStationaryResult stationaryResultLocked(double now_sec) const {
+    RelocalizationStationaryResult result;
+    if (!inputFreshLocked(now_sec) || resume_after_gap_ ||
+        (fastlio_valid_ && !*fastlio_valid_)) {
+      result.reason = "input-unhealthy";
+      return result;
     }
-    if (motion_samples_.size() < 2) { return false; }
-    const double cutoff = now_sec - relocalization_stationary_window_sec_;
-    auto first = std::find_if(motion_samples_.begin(), motion_samples_.end(),
-                              [cutoff](const MotionSample &sample) { return sample.steady_sec >= cutoff; });
-    if (first == motion_samples_.end()) { return false; }
-    if (motion_samples_.back().steady_sec - first->steady_sec < relocalization_stationary_window_sec_ * 0.8) {
-      return false;
-    }
-    double path_translation = 0.0;
-    double path_rotation = 0.0;
-    for (auto previous = first, current = std::next(first); current != motion_samples_.end(); ++previous, ++current) {
-      const PoseDelta step = poseDelta(previous->pose, current->pose);
-      path_translation += step.translation;
-      path_rotation += step.rotation;
-    }
-    return path_translation <= relocalization_stationary_translation_m_ &&
-           path_rotation <= relocalization_stationary_rotation_deg_ * kPi / 180.0;
+    return evaluateRelocalizationStationary(
+        stationaryConfigLocked(), now_sec, motion_samples_,
+        chassis_speed_samples_);
+  }
+  RelocalizationStationaryConfig stationaryConfigLocked() const {
+    RelocalizationStationaryConfig config;
+    config.window_sec = relocalization_stationary_window_sec_;
+    config.max_raw_translation_m = relocalization_stationary_translation_m_;
+    config.max_raw_rotation_rad =
+        relocalization_stationary_rotation_deg_ * kPi / 180.0;
+    config.max_chassis_speed_mps =
+        relocalization_stationary_chassis_speed_mps_;
+    config.chassis_max_age_sec = chassis_speed_max_age_sec_;
+    return config;
   }
   void recordMotionSampleLocked(double steady_sec, const gtsam::Pose3 &raw_pose) {
     motion_samples_.push_back(MotionSample{steady_sec, raw_pose});
@@ -665,10 +686,19 @@ private:
   bool requestRecoveryLocked(const std::string &reason) {
     if (!recovery_.isRunning()) { return false; }
     if (graph_->empty()) { return false; }
+    runtime_recovery_requested_ = true;
     recovery_.requestRelocalization();
     publishHealth(false);
     RCLCPP_WARN(get_logger(), "SC-PGO recovery requested: %s", reason.c_str());
     return true;
+  }
+  void onDriftMagnitude(const std_msgs::msg::Float32::ConstSharedPtr &message) {
+    if (!message || !std::isfinite(message->data) || message->data < 0.0f) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    bridge_drift_disagreement_m_ = static_cast<double>(message->data);
+    bridge_drift_magnitude_steady_sec_ = steadySeconds();
   }
   void onDriftSignal(const std_msgs::msg::Bool::ConstSharedPtr &message) {
     if (!message || !message->data) { return; }
@@ -676,6 +706,10 @@ private:
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       should_wake = requestRecoveryLocked("bridge velocity drift guard");
+      if (should_wake ||
+          (recovery_.needsRelocalization() && runtime_recovery_requested_)) {
+        bridge_drift_triggered_ = true;
+      }
     }
     if (should_wake) { wakeLoopWorker(); }
   }
@@ -794,6 +828,10 @@ private:
         resetGraphLocked("FAST-LIO local map rebuilt after relocalization");
         keyframe_added = addKeyframeLocked(raw_pose, anchor_cloud, &anchor_pose);
         reset_request_.reset();
+        bridge_drift_triggered_ = false;
+        runtime_recovery_requested_ = false;
+        bridge_drift_disagreement_m_ = 0.0;
+        bridge_drift_magnitude_steady_sec_ = 0.0;
         recovery_.markOutputPending();
         // Move the already-built BEV for the old pose session before the epoch
         // discontinuity is announced. The new session is then anchored
@@ -849,6 +887,16 @@ private:
       }
       last_observation_.emplace(RawObservation{raw_pose, stamp_sec, cloud_stamp_sec, steady_now, parsed});
       recordMotionSampleLocked(steady_now, raw_pose);
+      if (recovery_.needsRelocalization() && !motion_samples_.empty()) {
+        RCLCPP_INFO_THROTTLE(
+            get_logger(), *get_clock(), 1000,
+            "Relocalization input window: samples=%zu span=%.3f s "
+            "age=%.3f s",
+            motion_samples_.size(),
+            motion_samples_.back().steady_sec -
+                motion_samples_.front().steady_sec,
+            steady_now - last_observation_->receive_sec);
+      }
       relocalization_required = recovery_.needsRelocalization();
       publishHealth(inputHealthyLocked(steady_now));
       if (!relocalization_required && !anchored_new_session) {
@@ -977,40 +1025,57 @@ private:
     std::chrono::steady_clock::time_point next_detection = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point next_relocalization = std::chrono::steady_clock::now();
     while (!stop_.load(std::memory_order_acquire)) {
-      bool relocalize = false;
+      if (recovery_.needsRelocalization()) {
+        if (std::chrono::steady_clock::now() < next_relocalization) {
+          std::this_thread::sleep_until(next_relocalization);
+        }
+        if (stop_.load(std::memory_order_acquire)) { return; }
+        next_relocalization =
+            std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(loop_detection_period_sec_));
+        try {
+          attemptRelocalization();
+        } catch (const std::exception &error) {
+          RCLCPP_ERROR(get_logger(),
+                       "SC-PGO relocalization worker failed: %s",
+                       error.what());
+        }
+        continue;
+      }
+
+      bool detect = false;
       {
         std::unique_lock<std::mutex> lock(loop_wake_mutex_);
-        loop_wake_cv_.wait(lock, [this]() {
-          return stop_.load(std::memory_order_acquire) || keyframe_serial_ > processed_keyframe_serial_ ||
-                 recovery_.needsRelocalization();
-        });
+        loop_wake_cv_.wait_for(
+            lock, std::chrono::milliseconds(100), [this]() {
+              return stop_.load(std::memory_order_acquire) ||
+                     keyframe_serial_ > processed_keyframe_serial_ ||
+                     recovery_.needsRelocalization();
+            });
         if (stop_.load(std::memory_order_acquire)) { return; }
-        relocalize = recovery_.needsRelocalization();
-        const auto now = std::chrono::steady_clock::now();
-        const auto ready = relocalize ? next_relocalization : next_detection;
-        if (ready > now) {
-          loop_wake_cv_.wait_until(lock, ready, [this, relocalize]() {
-            if (stop_.load(std::memory_order_acquire)) { return true; }
-            return recovery_.needsRelocalization() != relocalize;
-          });
-          if (stop_.load(std::memory_order_acquire)) { return; }
+        if (recovery_.needsRelocalization()) {
           continue;
         }
+        if (keyframe_serial_ <= processed_keyframe_serial_) {
+          continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (next_detection > now) { continue; }
+        detect = true;
         processed_keyframe_serial_ = keyframe_serial_;
       }
-      const auto now = std::chrono::steady_clock::now();
       try {
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(loop_detection_period_sec_));
-        if (relocalize) {
-          next_relocalization = now + period;
-          attemptRelocalization();
-        } else {
-          next_detection = now + period;
+        if (detect) {
+          next_detection =
+              std::chrono::steady_clock::now() + period;
           detectAndAddLoop();
         }
       } catch (const std::exception &error) {
-        RCLCPP_ERROR(get_logger(), "SC-PGO loop/relocalization worker failed: %s", error.what());
+        RCLCPP_ERROR(get_logger(),
+                     "SC-PGO loop worker failed: %s", error.what());
       }
     }
   }
@@ -1174,13 +1239,14 @@ private:
     PointCloud::Ptr raw_cloud;
     gtsam::Pose3 raw_pose;
     double raw_stamp_sec = 0.0;
-    double raw_receive_sec = 0.0;
     std::uint64_t generation = 0;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       if (!recovery_.needsRelocalization() || !last_observation_) { return; }
-      if (!stationaryLocked(steadySeconds())) {
-        recovery_.reject("not-stationary");
+      const RelocalizationStationaryResult stationary =
+          stationaryResultLocked(steadySeconds());
+      if (!stationary.ready) {
+        recovery_.reject("not-stationary:" + stationary.reason);
         return;
       }
       if (recovery_.hasConsumedObservation(last_observation_->stamp_sec)) { return; }
@@ -1188,7 +1254,6 @@ private:
       raw_cloud = last_observation_->cloud;
       raw_pose = last_observation_->pose;
       raw_stamp_sec = last_observation_->stamp_sec;
-      raw_receive_sec = last_observation_->receive_sec;
       generation = graph_generation_;
     }
     PointCloud::Ptr source = voxelFilter(raw_cloud, keyframe_voxel_size_);
@@ -1248,20 +1313,92 @@ private:
         return;
       }
       const double steady_now = steadySeconds();
-      if (steady_now - raw_receive_sec > input_timeout_sec_ || !stationaryLocked(steady_now)) {
-        recovery_.reject("stale-or-moving-during-alignment");
+      const RelocalizationStationaryResult stationary =
+          stationaryResultLocked(steady_now);
+      bool alignment_stationary = stationary.ready;
+      std::string stationary_reason = stationary.reason;
+      if (!alignment_stationary &&
+          stationary.reason == "raw-window-too-short" &&
+          last_observation_ && inputFreshLocked(steady_now) &&
+          !resume_after_gap_ && (!fastlio_valid_ || *fastlio_valid_)) {
+        const PoseDelta alignment_motion =
+            poseDelta(raw_pose, last_observation_->pose);
+        const RelocalizationChassisStationaryResult chassis =
+            evaluateRelocalizationChassisStationary(
+                stationaryConfigLocked(), steady_now,
+                chassis_speed_samples_);
+        alignment_stationary =
+            alignment_motion.translation <=
+                relocalization_stationary_translation_m_ &&
+            alignment_motion.rotation <=
+                relocalization_stationary_rotation_deg_ * kPi / 180.0 &&
+            chassis.accepted;
+        if (!alignment_stationary) {
+          if (alignment_motion.translation >
+                  relocalization_stationary_translation_m_ ||
+              alignment_motion.rotation >
+                  relocalization_stationary_rotation_deg_ * kPi / 180.0) {
+            stationary_reason = "raw-pose-moving";
+          } else {
+            stationary_reason = chassis.reason;
+          }
+        }
+      }
+      if (!alignment_stationary) {
+        recovery_.reject("stale-or-moving-during-alignment:" +
+                         stationary_reason);
         return;
       }
       map_current = submap.candidate_pose * alignment.relative_pose;
       const bool consensus_reached = recovery_.appendHypothesis(
           raw_stamp_sec, map_current, static_cast<std::size_t>(relocalization_consensus_count_),
-          relocalization_consensus_translation_m_, relocalization_consensus_rotation_deg_ * kPi / 180.0);
+          relocalization_consensus_translation_m_,
+          relocalization_consensus_rotation_deg_ * kPi / 180.0,
+          static_cast<std::int64_t>(candidate_index),
+          relocalization_consensus_min_span_sec_,
+          relocalization_consensus_candidate_index_delta_);
       if (!consensus_reached) {
         recovery_.setDecision("consensus-pending");
         RCLCPP_DEBUG(get_logger(),
                      "Relocalization hypothesis accepted; waiting for %d consistent "
-                     "stationary observations",
-                     relocalization_consensus_count_);
+                     "stationary observations over at least %.2f s",
+                     relocalization_consensus_count_,
+                     relocalization_consensus_min_span_sec_);
+        return;
+      }
+      const PoseDelta correction = poseDelta(predicted_global, map_current);
+      last_relocalization_translation_m_ = correction.translation;
+      last_relocalization_rotation_deg_ = correction.rotation * 180.0 / kPi;
+      const bool drift_evidence_fresh =
+          bridge_drift_magnitude_steady_sec_ > 0.0 &&
+          steady_now >= bridge_drift_magnitude_steady_sec_ &&
+          steady_now - bridge_drift_magnitude_steady_sec_ <=
+              relocalization_drift_evidence_max_age_sec_;
+      RelocalizationRuntimeGateConfig gate_config;
+      gate_config.max_translation_m =
+          relocalization_runtime_max_correction_translation_m_;
+      gate_config.max_rotation_rad =
+          relocalization_runtime_max_correction_rotation_deg_ * kPi / 180.0;
+      gate_config.drift_consistency_factor =
+          relocalization_drift_consistency_factor_;
+      gate_config.drift_consistency_margin_m =
+          relocalization_drift_consistency_margin_m_;
+      const RelocalizationRuntimeGateResult gate =
+          evaluateRuntimeRelocalizationCorrection(
+              gate_config, correction, runtime_recovery_requested_,
+              bridge_drift_triggered_, drift_evidence_fresh,
+              bridge_drift_disagreement_m_);
+      if (!gate.accepted) {
+        recovery_.reject(gate.decision);
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 1000,
+            "Rejected runtime relocalization correction %.3f m / %.1f deg "
+            "at keyframe %zu: %s (allowed translation %.3f m, "
+            "bridge disagreement %.3f m)",
+            correction.translation,
+            correction.rotation * 180.0 / kPi,
+            candidate_index, gate.decision.c_str(),
+            gate.allowed_translation_m, bridge_drift_disagreement_m_);
         return;
       }
       if (!fastlio_reset_client_->service_is_ready()) {
@@ -1272,9 +1409,6 @@ private:
         recovery_.reject("reset-epoch-unavailable");
         return;
       }
-      const PoseDelta correction = poseDelta(predicted_global, map_current);
-      last_relocalization_translation_m_ = correction.translation;
-      last_relocalization_rotation_deg_ = correction.rotation * 180.0 / kPi;
       const gtsam::Pose3 map_correction = map_current * predicted_global.inverse();
       reset_request_.emplace(
           FastlioResetRequest{map_current, map_correction, *fastlio_reset_epoch_, false});
@@ -1377,6 +1511,7 @@ private:
   std::string input_cloud_topic_;
   std::string input_health_topic_;
   std::string drift_signal_topic_;
+  std::string drift_magnitude_topic_;
   std::string chassis_speed_topic_;
   std::string fastlio_reset_service_;
   std::string fastlio_reset_epoch_topic_;
@@ -1418,6 +1553,13 @@ private:
   int relocalization_consensus_count_{2};
   double relocalization_consensus_translation_m_{0.20};
   double relocalization_consensus_rotation_deg_{3.0};
+  double relocalization_consensus_min_span_sec_{1.5};
+  std::size_t relocalization_consensus_candidate_index_delta_{2};
+  double relocalization_runtime_max_correction_translation_m_{1.20};
+  double relocalization_runtime_max_correction_rotation_deg_{10.0};
+  double relocalization_drift_consistency_factor_{1.50};
+  double relocalization_drift_consistency_margin_m_{0.35};
+  double relocalization_drift_evidence_max_age_sec_{1.0};
   double relocalization_stationary_window_sec_{0.8};
   double relocalization_stationary_translation_m_{0.03};
   double relocalization_stationary_rotation_deg_{1.5};
@@ -1441,6 +1583,10 @@ private:
   std::optional<RawObservation> last_observation_;
   std::deque<MotionSample> motion_samples_;
   std::deque<ChassisSpeedSample> chassis_speed_samples_;
+  double bridge_drift_disagreement_m_{0.0};
+  double bridge_drift_magnitude_steady_sec_{0.0};
+  bool bridge_drift_triggered_{false};
+  bool runtime_recovery_requested_{false};
   std::optional<bool> fastlio_valid_;
   bool resume_after_gap_{false};
   bool last_reported_health_{false};
@@ -1474,6 +1620,7 @@ private:
   std::shared_ptr<message_filters::Synchronizer<ApproximateTimePolicy>> synchronizer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr input_health_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr drift_signal_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr drift_magnitude_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr chassis_speed_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr fastlio_reset_epoch_sub_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr fastlio_reset_client_;

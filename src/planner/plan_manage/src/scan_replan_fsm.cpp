@@ -205,6 +205,10 @@ namespace scan_planner
       return;
     }
 
+    const bool interrupting_recovery =
+        exec_state_ == RECOVERY_BACKUP ||
+        exec_state_ == EMERGENCY_STOP;
+
     cout << "Triggered!" << endl;
     trigger_ = true;
     replan_fail_count_ = 0;
@@ -237,12 +241,27 @@ namespace scan_planner
       end_vel_.setZero();
       have_target_ = true;
       have_new_target_ = true;
+      if (interrupting_recovery)
+      {
+        recovery_done_ = true;
+        need_hover_stop_ = false;
+        flag_escape_emergency_ = false;
+        std_msgs::msg::Bool cancel;
+        cancel.data = true;
+        if (cancel_execution_pub_)
+          cancel_execution_pub_->publish(cancel);
+        RCLCPP_INFO(
+            node_->get_logger(),
+            "New goal preempted %s state",
+            exec_state_ == RECOVERY_BACKUP ? "RECOVERY_BACKUP"
+                                          : "EMERGENCY_STOP");
+      }
 
       /*** FSM ***/
-      if (exec_state_ == WAIT_TARGET)
-        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
-      else if (exec_state_ == EXEC_TRAJ)
+      if (exec_state_ == EXEC_TRAJ)
         changeFSMExecState(REPLAN_TRAJ, "TRIG");
+      else
+        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
 
       // visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(1, 0, 0, 1), 0.3, 0);
       visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0);
@@ -1180,6 +1199,29 @@ namespace scan_planner
   {
 
     getLocalTarget();
+
+    constexpr double target_reached_tolerance_m = 0.2;
+    const double target_distance_m =
+        (start_pt_ - end_pt_).norm();
+    if (target_distance_m <= target_reached_tolerance_m)
+    {
+      RCLCPP_INFO(
+          node_->get_logger(),
+          "Target reached within %.3f m; stopping without recovery",
+          target_distance_m);
+      have_target_ = false;
+      have_new_target_ = false;
+      trigger_ = false;
+      replan_fail_count_ = 0;
+      recovery_attempts_ = 0;
+      recovery_done_ = true;
+      next_replan_attempt_sec_ = 0.0;
+      need_hover_stop_ = false;
+      flag_escape_emergency_ = false;
+      callEmergencyStop(start_pt_);
+      cout << "target_reached=1 final_plan_success=1" << endl;
+      return true;
+    }
 
     bool plan_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);

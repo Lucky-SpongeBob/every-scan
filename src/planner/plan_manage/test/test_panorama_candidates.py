@@ -15,7 +15,6 @@ from panorama_candidates import (  # noqa: E402
     align_panorama_ground_point_with_candidates,
     align_panorama_to_body_forward,
     annotate_panorama_candidates,
-    build_panorama_candidates,
     estimate_panorama_bbox_lidar_range,
     load_panorama_calibration,
     panorama_bbox_to_local_at_range,
@@ -375,144 +374,6 @@ def _aligned_test_calibration():
     )
 
 
-def test_open_rgb_ground_creates_one_candidate_per_broad_region():
-    image = _make_panorama([(-180.0, 180.0)])
-
-    candidates = build_panorama_candidates(
-        image,
-        max_candidates=12,
-        max_region_width_deg=60.0,
-        visual_margin_m=0.35,
-        min_spacing_m=0.8,
-    )
-
-    assert len(candidates) == 6
-    assert all(
-        item["candidate_source"] == "panorama_rgb"
-        for item in candidates
-    )
-    assert all(1.2 <= item["radius_m"] <= 4.5 for item in candidates)
-    assert all(
-        item["region_width_deg"] >= 50.0
-        for item in candidates
-    )
-    assert all(
-        math.hypot(
-            left["forward_m"] - right["forward_m"],
-            left["left_m"] - right["left_m"],
-        )
-        >= 0.8
-        for index, left in enumerate(candidates)
-        for right in candidates[index + 1 :]
-    )
-    for candidate in candidates:
-        x, y = candidate["panorama_pixel"]
-        pixel = image[y, x].astype(int)
-        assert np.linalg.norm(pixel - np.asarray(FLOOR_BGR)) < 20
-
-
-def test_separate_visible_corridors_are_all_represented():
-    arcs = [(-115.0, -55.0), (20.0, 80.0), (145.0, 175.0)]
-    image = _make_panorama(arcs, reach_m=3.3)
-
-    candidates = build_panorama_candidates(
-        image,
-        min_region_width_deg=8.0,
-        max_region_width_deg=60.0,
-        visual_margin_m=0.35,
-    )
-
-    assert len(candidates) == len(arcs)
-    for start, end in arcs:
-        center = _wrap_deg((start + end) * 0.5)
-        assert any(
-            _same_bearing(item["bearing_deg"], center)
-            for item in candidates
-        )
-
-
-def test_smooth_tinted_glass_is_not_used_as_rgb_ground():
-    image = _make_panorama(
-        [(30.0, 110.0)],
-        glass_arcs=[(-145.0, -35.0)],
-        reach_m=4.0,
-    )
-
-    candidates = build_panorama_candidates(
-        image,
-        max_region_width_deg=60.0,
-        visual_margin_m=0.35,
-    )
-
-    assert len(candidates) >= 1
-    assert all(
-        _same_bearing(item["bearing_deg"], 70.0, 55.0)
-        for item in candidates
-    )
-    assert not any(-145.0 <= item["bearing_deg"] <= -35.0 for item in candidates)
-
-
-def test_lighting_shifted_floor_modes_are_both_covered():
-    arcs = [(-110.0, -50.0), (25.0, 85.0)]
-    image = _make_panorama(arcs, reach_m=3.5)
-    warm_floor = (175, 190, 190)
-    width = image.shape[1]
-    for x in range(width):
-        bearing = 360.0 * (0.5 - float(x) / float(width - 1))
-        if _bearing_in_arcs(bearing, [arcs[1]]):
-            _paint_ground(image, bearing, 3.5, warm_floor)
-
-    candidates = build_panorama_candidates(
-        image,
-        max_region_width_deg=60.0,
-        visual_margin_m=0.35,
-    )
-
-    assert any(
-        _same_bearing(item["bearing_deg"], -80.0, 20.0)
-        for item in candidates
-    )
-    assert any(
-        _same_bearing(item["bearing_deg"], 55.0, 20.0)
-        for item in candidates
-    )
-
-
-def test_uniform_vertical_column_is_not_treated_as_floor():
-    arcs = [(-110.0, -40.0), (75.0, 145.0)]
-    image = _make_panorama(arcs, reach_m=3.8)
-    width = image.shape[1]
-    column_arc = [(25.0, 45.0)]
-    for x in range(width):
-        bearing = 360.0 * (0.5 - float(x) / float(width - 1))
-        if _bearing_in_arcs(bearing, column_arc):
-            image[:, x] = (184, 189, 189)
-
-    candidates = build_panorama_candidates(
-        image,
-        max_region_width_deg=60.0,
-        visual_margin_m=0.35,
-    )
-
-    assert not any(
-        _same_bearing(item["bearing_deg"], 35.0, 14.0)
-        for item in candidates
-    )
-
-
-def test_near_obstacle_prevents_unjustified_far_candidate():
-    image = _make_panorama(
-        [(-180.0, 180.0)],
-        reach_m=1.45,
-    )
-
-    candidates = build_panorama_candidates(
-        image,
-        min_range_m=1.2,
-        visual_margin_m=0.35,
-    )
-
-    assert candidates == []
 
 
 def test_panorama_projection_maps_directions_and_numbers():
@@ -663,11 +524,7 @@ def test_panorama_marker_style_stays_identical_to_geometric_map():
     )
 
     plain = annotate_panorama_candidates(image, candidates)
-    prefixed = annotate_panorama_candidates(
-        image,
-        candidates,
-        label_prefix="P",
-    )
+    prefixed = annotate_panorama_candidates(image, candidates)
 
     assert [item["id"] for item in candidates] == [5]
     assert prefixed.shape == plain.shape

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#005bac">
+  <title>具身导航系统</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">
+        <img src="/assets/bjtu-emblem.png" alt="北京交通大学校徽">
+      </span>
+      <div class="brand-copy">
+        <strong>具身导航系统</strong>
+        <span>北京交通大学</span>
+      </div>
+    </div>
+    <div class="top-meta">
+      <span id="connection-pill" class="status-pill">正在连接</span>
+      <span
+        id="battery-pill"
+        class="battery-pill offline"
+        title="等待机械狗电量数据"
+      >
+        <span class="battery-glyph" aria-hidden="true">
+          <span id="battery-fill" class="battery-fill"></span>
+        </span>
+        <span class="battery-label">电量</span>
+        <strong id="battery-value">--%</strong>
+      </span>
+      <span id="task-pill" class="task-pill">等待任务</span>
+      <span class="top-divider"></span>
+      <time id="clock">--:--:--</time>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="visuals" aria-label="自主导航任务与实时观测">
+      <section class="panel execution-panel" aria-label="自主导航任务状态">
+        <span class="workflow-label">任务状态</span>
+        <ol id="mission-steps" class="workflow" aria-label="自主导航 Workflow">
+          <li data-step="0"><i>01</i><div><strong>接收任务</strong></div></li>
+          <li data-step="1"><i>02</i><div><strong>拆解指令</strong></div></li>
+          <li data-step="2"><i>03</i><div><strong>停稳观测</strong></div></li>
+          <li data-step="3"><i>04</i><div><strong>VLM 决策</strong></div></li>
+          <li data-step="4"><i>05</i><div><strong>路径执行</strong></div></li>
+          <li data-step="5"><i>06</i><div><strong>子任务验证</strong></div></li>
+          <li data-step="6"><i>07</i><div><strong>任务完成</strong></div></li>
+        </ol>
+      </section>
+
+      <section class="visual-grid" aria-label="实时观测">
+        <article class="panel image-card" data-tile="panorama">
+          <header class="panel-head">
+            <div class="title-block">
+              <h2>全景相机</h2>
+            </div>
+            <div class="stream-meta">
+              <span class="live-dot" id="panorama-dot"></span>
+              <span class="image-state" id="panorama-status">等待</span>
+            </div>
+          </header>
+          <div class="viewport">
+            <img id="panorama-image" alt="机械狗全景相机实时画面">
+            <div class="placeholder" id="panorama-placeholder">
+              <strong>等待全景相机</strong>
+              <span>图像到达后自动显示</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel image-card" data-tile="front">
+          <header class="panel-head">
+            <div class="title-block">
+              <h2>前置相机</h2>
+            </div>
+            <div class="stream-meta">
+              <span class="live-dot" id="front-dot"></span>
+              <span class="image-state" id="front-status">等待</span>
+            </div>
+          </header>
+          <div class="viewport front-viewport">
+            <img id="front-image" alt="机械狗前置相机实时画面">
+            <div class="placeholder" id="front-placeholder">
+              <strong>等待前置相机</strong>
+              <span>图像到达后自动显示</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel image-card map-card" data-tile="geometric">
+          <header class="panel-head">
+            <div class="title-block">
+              <h2>几何地图</h2>
+            </div>
+            <div class="stream-meta">
+              <span class="live-dot" id="geometric-dot"></span>
+              <span class="image-state" id="geometric-status">等待</span>
+            </div>
+          </header>
+          <div class="viewport">
+            <img id="geometric-image" alt="几何全局 BEV 地图">
+            <div class="placeholder" id="geometric-placeholder">
+              <strong>等待几何地图</strong>
+              <span>地图发布后自动显示</span>
+            </div>
+            <svg id="geometric-overlay" class="map-overlay" aria-hidden="true"></svg>
+          </div>
+        </article>
+
+      </section>
+    </section>
+
+    <aside class="panel decision-panel" aria-label="VLM 决策输入与输出">
+      <header class="decision-header">
+        <div class="agent-identity">
+          <span class="agent-avatar">V</span>
+          <div>
+            <h2>VLM 决策</h2>
+            <p>任务输入与模型输出</p>
+          </div>
+        </div>
+        <div id="decision-meta" class="decision-meta"></div>
+      </header>
+
+      <div class="decision-body">
+        <section class="io-card input-card">
+          <header class="io-heading">
+            <span class="io-kind input">INPUT</span>
+            <div>
+              <strong>决策输入</strong>
+              <small>本轮任务上下文与观测来源</small>
+            </div>
+          </header>
+          <div class="input-grid">
+            <div class="input-item">
+              <span>任务指令</span>
+              <strong id="decision-input-instruction">尚未开始任务</strong>
+            </div>
+            <div class="input-item">
+              <span>执行上下文</span>
+              <strong id="decision-input-context">等待自主导航</strong>
+            </div>
+          </div>
+          <div class="input-sources">
+            <span class="sources-label">观测输入</span>
+            <div id="decision-input-sources" class="source-list"></div>
+          </div>
+        </section>
+
+        <div id="decision-empty" class="decision-empty">
+          <span class="empty-orbit" aria-hidden="true"></span>
+          <strong>尚未收到 VLM 输出</strong>
+          <span>开始自主导航后，本轮判断、选点类型、位置和理由会显示在这里。</span>
+        </div>
+
+        <section id="decision-content" class="io-card output-card" hidden>
+          <header class="io-heading">
+            <span class="io-kind output">OUTPUT</span>
+            <div>
+              <strong>决策输出</strong>
+              <small id="decision-output-kind">VLM 判断与选点</small>
+            </div>
+            <span id="decision-severity" class="severity-pill">信息</span>
+          </header>
+
+          <div class="decision-concise-grid">
+            <div class="decision-concise-item judgment">
+              <span>判断</span>
+              <strong id="decision-judgment">-</strong>
+            </div>
+            <div class="decision-concise-item type">
+              <span>选点类型</span>
+              <strong id="decision-choice-type">-</strong>
+            </div>
+            <div class="decision-concise-item point">
+              <span>选点位置</span>
+              <strong id="decision-choice-point">-</strong>
+            </div>
+            <div class="decision-concise-item reason">
+              <span>选择理由</span>
+              <p id="decision-reason">-</p>
+            </div>
+          </div>
+
+          <details id="decision-output-block" class="raw-output">
+            <summary>查看完整输出</summary>
+            <pre id="decision-output"></pre>
+          </details>
+        </section>
+      </div>
+
+      <form id="navigation-form" class="composer">
+        <div class="quick-prompts" aria-label="常用指令">
+          <button type="button" class="quick-prompt" data-prompt="找到饮水机">找到饮水机</button>
+          <button type="button" class="quick-prompt" data-prompt="找到白色的大门">找到白色大门</button>
+          <button type="button" class="quick-prompt" data-prompt="回到一开始出发的位置">返回起点</button>
+        </div>
+        <div class="composer-row">
+          <textarea
+            id="instruction-input"
+            maxlength="240"
+            rows="2"
+            placeholder="输入自主导航指令，例如：找到饮水机"
+          ></textarea>
+          <div class="composer-actions">
+            <button id="start-navigation" class="send-button" type="submit">开始</button>
+            <button id="end-task" class="stop-button" type="button" disabled>结束任务</button>
+          </div>
+        </div>
+        <p id="navigation-message" class="composer-message">输入任务后，VLM 会自主完成观测、决策和导航。</p>
+      </form>
+    </aside>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="assertive"></div>
+</body>
+</html>

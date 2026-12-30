@@ -126,7 +126,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   bev_click_layout->setContentsMargins(8, 8, 8, 8);
   bev_click_layout->setSpacing(6);
   bev_click_label_ = new QLabel(
-    "Semantic-Geometric/Geometric Global BEV 点击目标：无", this);
+    "Geometric Global BEV 点击目标：无", this);
   bev_click_label_->setWordWrap(true);
   bev_click_layout->addWidget(bev_click_label_);
   bev_waypoint_split_checkbox_ = new QCheckBox(
@@ -720,7 +720,7 @@ void VlmApprovalPanel::bevClickCallback(
   publishBevGoalMarker(world_x, world_y);
   status_label_->setText(
     QString(
-      "已收到 Semantic-Geometric/Geometric Global BEV 点击目标 "
+      "已收到 Geometric Global BEV 点击目标 "
       "[%1, %2]，请点击“BEV 全局规划”。")
       .arg(world_x, 0, 'f', 3)
       .arg(world_y, 0, 'f', 3));
@@ -1123,7 +1123,7 @@ void VlmApprovalPanel::clearBevClick()
   clearBevGoalMarker();
   refreshBevClickStatus();
   status_label_->setText(
-    "已取消 Semantic-Geometric/Geometric Global BEV 点击目标。");
+    "已取消 Geometric Global BEV 点击目标。");
 }
 
 void VlmApprovalPanel::requestBevPlan()
@@ -1640,7 +1640,7 @@ void VlmApprovalPanel::refreshBevClickStatus()
   }
   if (has_target) {
     QString text = QString(
-      "Semantic-Geometric/Geometric Global BEV 点击目标："
+      "Geometric Global BEV 点击目标："
       "世界坐标 [%1, %2]")
         .arg(world_x, 0, 'f', 3)
         .arg(world_y, 0, 'f', 3);
@@ -1657,7 +1657,7 @@ void VlmApprovalPanel::refreshBevClickStatus()
     bev_click_label_->setText(text);
   } else {
     bev_click_label_->setText(
-      "Semantic-Geometric/Geometric Global BEV 点击目标：无");
+      "Geometric Global BEV 点击目标：无");
   }
   if (has_target) {
     if (planning) {
@@ -1752,8 +1752,13 @@ void VlmApprovalPanel::refreshStatus()
     }
     const std::string selected_source =
       root.get("selected_map_source", "").asString();
-    if (selected_source == "hsgm") {
-      display << "选点来源: Semantic-Geometric Global BEV";
+    if (selected_source == "geometric_global_bev") {
+      display << "选点来源: Geometric Global BEV";
+      const std::string route_source =
+        root.get("route_source", "").asString();
+      if (route_source == "frontier") {
+        display << "（前沿探索点）";
+      }
       if (root.isMember("candidate_id")) {
         display << " #" << root["candidate_id"].asInt();
       }

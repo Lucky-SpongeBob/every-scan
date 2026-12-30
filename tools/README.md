@@ -202,7 +202,7 @@ access.
 The backend local and global occupancy maps use Cartographer-style log-odds
 occupancy grids. They are no longer displayed as standalone `Local BEV` or
 `Global BEV` views; they remain internal evidence required by the fused local
-BEV and Semantic-Geometric Global BEV, so removing the old views does not disrupt either map.
+BEV and Geometric Global BEV, so removing the old views does not disrupt either map.
 The displayable Geometric Global BEV subscribes directly to the fused dual-LiDAR
 topic `/LIO/clouds_lidar` (Mid-360 plus L1), transforms `body` points into the
 level `base` frame, and interpolates odometry at the cloud timestamp. It does
@@ -249,7 +249,7 @@ not spread into the global map. Obstacles take priority over road in the clean
 safety-mask companion image. This cleanup is global-geometry evidence only;
 SCAN's collision grid and execution safeguards are unchanged.
 
-The Semantic-Geometric/Geometric global viewer supports two-stage target navigation.
+The Geometric Global BEV viewer supports two-stage target navigation.
 Clicking a walkable cell publishes `/bev_map/clicked_goal`; the panel then offers
 `BEV 全局规划`. That runs A* over the current global BEV road mask, publishes
 `/bev_map/global_plan`, and draws a blue route in the BEV image. RViz also
@@ -265,21 +265,15 @@ A*/B-spline trajectory for each intermediate waypoint.
 The RViz panel option `按前沿航点拆分执行` is enabled by default. Clear it to
 send only the final BEV goal directly to SCAN-Planner.
 
-A Semantic-Geometric Global BEV is generated from
-`/bev_map/global_image` and `/bev_map/global_meta`. It is published on
-`/bev_map/hsgm_image` with JSON metadata on `/bev_map/hsgm_meta`. The map uses
-light gray for traversable space, black for obstacles, hatched white for
-unknown space, colored numbered diamonds for accumulated semantic objects,
-compact numbered cyan dots for reachable candidate waypoints, and a blue arrow
-for the robot pose. `person` instances are excluded from this Semantic-Geometric Global BEV
-layer, its candidate clearance, and its metadata; other semantic objects remain
-visible. The VLM uses this view as its primary BEV input when available.
-`/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` provide the
-matching **Geometric Global BEV** without semantic labels. It is rendered by
-the VLM node from the current global occupancy and projects only the current
-fused-local BEV candidates into world coordinates. Candidate IDs are preserved,
-off-map points are omitted, and Geometric Global BEV no longer auto-samples its
-own candidate set while H candidates remain specific to Semantic-Geometric Global BEV.
+`/bev_map/hsgm_geometry_image` and `/bev_map/hsgm_geometry_meta` publish the
+single **Geometric Global BEV** shown to the VLM. It is rendered from the
+current global occupancy without semantic class labels. Light gray is
+traversable space, black is obstacle, hatched white is unknown, and the blue
+arrow is the robot pose. Compact cyan circles `P#` preserve the current
+fused-local BEV candidates. Orange diamonds `F#` are exploration frontiers
+built on robot-connected confirmed road cells next to unknown space using the
+former semantic-geometric map's sector, clearance and spacing method. `P#`
+and `F#` use separate arrays and ID spaces. Off-map points are omitted.
 Geometric Global BEV displays the robot's actual session trajectory from
 `/LIO/odom_vehicle` rather than joining approved goals with straight lines.
 Odometry samples are recorded after at least `0.08 m` of movement, capped at
@@ -298,11 +292,10 @@ Approved navigation goals remain in a separate session-only
 VLM context and duplicate-goal suppression, but are no longer connected or
 drawn as the geometric trajectory. Both actual trajectory and goal memory are
 cleared when the VLM node restarts; neither is written to disk or used to
-modify fused-local, semantic-geometric, or occupancy maps.
+modify fused-local, geometric, or occupancy maps.
 The BEV Viewer opens in
 Fused Local BEV mode; press `M` to switch between Fused Local BEV and
-Semantic-Geometric Global BEV, and use number keys `1`–`3` for Fused Local BEV, Semantic-Geometric Global BEV,
-and Geometric Global BEV. The old standalone `Global BEV` and `Local BEV`
+Geometric Global BEV, or use number keys `1`–`2`. The old standalone `Global BEV` and `Local BEV`
 modes, subscriptions, and redundant Local-BEV display topic have been removed.
 
 The workstation pulls the Go2 front camera directly from
@@ -349,7 +342,7 @@ The Go2 SuperMap sender source has the latency guard from
 500 ms or 2 MB so navigation traffic is not starved during congestion.
 
 The VLM control panel has one fixed navigation mode, `自主导航`; the former
-manual `前视相机`, `Semantic-Geometric Global BEV`, `全景相机`, and
+manual `前视相机`, `Geometric Global BEV`, `全景相机`, and
 `融合局部 BEV` navigation-mode selector and their independent query paths
 were removed. Selection is also fixed to `几何地图选点`; the RViz
 `选点方式：几何地图点/离散候选点` toggle and its
@@ -376,10 +369,10 @@ already confirmed point's position and ID while the robot is stationary; it
 never changes the K-means generation.
 The map is available on
 `/vlm_pixel_shadow/fused_local_bev`. The standalone `bev_viewer.py` window
-displays it in one image canvas together with `/bev_map/hsgm_image`: it starts
-with the fused local BEV, `M` switches to Semantic-Geometric Global BEV, and another `M`
-switches back. Number keys `1`–`3` select Fused Local BEV, Semantic-Geometric Global BEV,
-and Geometric Global BEV; legacy Global BEV and Local BEV views are not
+displays it in one image canvas together with
+`/bev_map/hsgm_geometry_image`: it starts with the fused local BEV, and `M`
+toggles Geometric Global BEV. Number keys `1`–`2` make the same selection;
+legacy Global BEV and Local BEV views are not
 available. The calibrated equirectangular
 image is sampled on an azimuth/range
 ground-plane grid. Its adaptive near-ground appearance model detects
@@ -401,19 +394,20 @@ completion-check request receives the same three core observations:
 - the live 360-degree panorama, including `P#` candidates projected from the
   current geometry;
 - the world-aligned Geometric Global BEV, which contains traversable,
-  obstacle, unknown, robot-pose, and travel-history geometry without semantic
-  class labels; and
-- the Semantic-Geometric Global BEV, which uses the same world geometry plus
-  accumulated `S#` object classes/positions and independent `H#` candidates.
+  obstacle, unknown, robot-pose, travel-history geometry, cyan `P#` local
+  fusion candidates, and orange `F#` unknown-boundary frontier candidates;
+  and
+- the current front camera, used for close-range confirmation.
 
 The VLM is explicitly told how the three views relate and how to reconcile
-them. Current visible obstacles in the panorama can veto a candidate, the
-geometry map decides global connectivity and unknown space, and the semantic
-map links named objects to global positions. Its preferred route mode is
+them. Current visible obstacles in the panorama can veto a candidate, and the
+geometry map decides global connectivity and unknown space. When the current
+explored view has not found the target, the VLM may choose an orange `F#`
+frontier to explore new unknown space. Its preferred free-road route mode is
 `{"route_source":"geometric","geometric_x":X,"geometric_y":Y}`, where the
 coordinates are normalized inside the Geometric Global BEV map border rather
 than the full title-and-legend canvas. This lets the VLM choose a continuous
-point between the sparse `P#`/`H#` candidates. The program accepts the point
+point between the sparse `P#`/`F#` candidates. The program accepts the point
 only when it is in the robot-connected confirmed walkable component, has at
 least the configured obstacle and semantic-object clearance, and remains
 within the accepted navigation range. It then runs the same
@@ -515,7 +509,7 @@ The overlay is 960 pixels wide by default
 (`SCAN_PANORAMA_OVERLAY_WIDTH`). Its lightweight display loop wakes on each new
 panorama frame and checks at most every `0.10 s`
 (`SCAN_PANORAMA_OVERLAY_INTERVAL`). Candidate fusion, fused-BEV publication
-and Semantic-Geometric Global BEV rendering run in a separate background loop;
+and Geometric Global BEV rendering run in a separate background loop;
 configure that heavier loop with `SCAN_PANORAMA_FUSION_REFRESH_INTERVAL`
 (default `0.5 s`). The display loop never waits for K-means or multi-source
 fusion, and one panorama timestamp is published at most twice: the initial
@@ -725,6 +719,7 @@ query the VLM; enter a natural-language instruction and click `开始自主导�
 The Agent requests a new decision on each navigation cycle. Set
 `SCAN_VLM_AUTO_SELECT=1` only when the legacy off-mission periodic query loop
 is explicitly desired.
+
 The launcher now defaults to the multimodal
 `unsloth/Qwen3.5-27B-GGUF` llama.cpp server behind an SSH tunnel to
 `YiweiShuang@10.126.62.90:127.0.0.1:8001`. The tunnel exposes it locally on
@@ -747,6 +742,99 @@ verified autonomous-Agent goals follow the normal autonomous execution path.
 Use `结束当前任务` to immediately cancel the current task. SCAN still performs
 its normal planning, collision checks, and emergency stop. Set
 `SCAN_VLM_DRIVE=0` for display-only validation.
+
+## Autonomous navigation mission console
+
+`start_scan_stack.sh` starts a local, dependency-free mission console by
+default:
+
+```text
+http://127.0.0.1:8080
+```
+
+The page intentionally focuses on one operation: autonomous navigation. It
+exposes only natural-language instruction submission and task cancellation.
+All manual VLM approval, recovery, BEV targeting, A* planning, 2D Goal, and
+Publish Point controls are absent from the page.
+
+The desktop layout follows Astra's fixed one-screen workspace: the left column
+contains the enlarged current execution stage, the seven-step workflow, and a
+three-tile live observation grid: panorama above front camera on the left and
+the taller geometric map on the right. The right column contains only the VLM
+decision input/output and a pinned instruction composer. The document itself
+does not scroll at desktop widths; narrower layouts collapse to one column.
+
+The first screen shows:
+
+- the current instruction and a large, unambiguous current execution stage;
+- a seven-step workflow from instruction intake and decomposition through
+  stationary observation, VLM decision, SCAN execution, subtask verification,
+  and completion;
+- a VLM decision input card listing the task instruction, execution context,
+  panorama, front camera, Geometric Global BEV, and task context;
+- a VLM decision output card with the latest result, visible reasoning when the
+  model provides it, parsed navigation fields, validation state, and expandable
+  raw model output.
+
+Battery level, robot pose, motion status, a separate subtask list, a historical
+timeline, and redundant technical topic labels are intentionally absent. The
+stage title and workflow carry progress; the right panel stays focused on the
+inputs delivered to the VLM and the decision it returned.
+
+Task and decision data are held only in memory by the dashboard process; the
+page does not write snapshots to disk. The trace always follows the latest
+event so a failed autonomous task can be diagnosed from the sequence of
+requests, validation decisions, and execution states.
+
+The bottom observation area is display-only and shows the live front camera,
+the annotated 360-degree panorama, and the Geometric Global BEV. The two camera
+tiles are stacked on the left and the geometric map spans the full height on
+the right. Camera tiles automatically prefer the fresh diagnostic overlay and
+fall back to the raw stream. The map renders the current target, global route,
+waypoints, and robot pose as read-only overlays.
+
+The page sends only `mission_start` and `task_cancel` to `/api/action`.
+`POST /api/action` requires `application/json`, and browser requests with a
+cross-origin `Origin` header are rejected before they can reach ROS. SCAN
+retains trajectory planning, collision checking, and final motion authority.
+
+The console subscribes to these existing visual topics:
+
+```text
+/go2/front_camera/image_raw/compressed
+/go2/front_camera/vlm_point_overlay
+/go2/panorama/image_raw/compressed
+/go2/panorama/vlm_candidate_overlay
+/bev_map/hsgm_geometry_image
+```
+
+`vlm_pixel_shadow.py` publishes structured lifecycle records on
+`/vlm_pixel_shadow/decision_events`. The console also reads the retained
+`/vlm_pixel_shadow/vlm_reasoning`, `/vlm_pixel_shadow/status`,
+`/vlm_pixel_shadow/auto_status`, and `/vlm_pixel_shadow/instruction_tasks`
+topics, plus `/go2/battery_percent`, `/LIO/odom_vehicle`,
+`/planning/navigation_status`, the two BEV metadata topics, and the BEV
+planning/path topics, so an older VLM process still produces a useful partial
+decision view and the visible state remains accurate. Battery, pose, and motion
+remain available in the snapshot API for diagnostics even though they are not
+rendered in the focused page.
+
+Start or restart only the dashboard:
+
+```bash
+./tools/start_navigation_dashboard.sh
+```
+
+Useful overrides are `SCAN_DASHBOARD_ENABLE=0`, `SCAN_DASHBOARD_HOST`,
+`SCAN_DASHBOARD_PORT`, and the `--image-max-fps`, `--max-image-width`, and
+`--jpeg-quality` options of `navigation_dashboard.py`. The default bind address
+is `127.0.0.1`; only set `SCAN_DASHBOARD_HOST=0.0.0.0` when another workstation
+needs LAN access. Image encoding uses one bounded-rate OpenCV thread so the
+diagnostic page does not compete with SCAN or odometry. The default is 15 fps
+with weighted round-robin slots:
+two for each live camera overlay and one for each global BEV map. The page
+polls at a fixed 150 ms cadence and swaps decoded frames through a two-image
+buffer, so the previous image remains visible until the next one is ready.
 
 Start or stop the robot-side detector without restarting LIO or SCAN:
 

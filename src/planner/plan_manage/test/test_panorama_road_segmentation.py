@@ -398,11 +398,6 @@ def test_road_paint_publishes_new_frames_without_stale_candidates():
         }
     ]
     node.panorama_candidate_revision = ("test", 1)
-    node.panorama_overlay_last_frame_stamp_ns = None
-    node.panorama_overlay_last_candidate_revision = None
-    node.panorama_overlay_last_target_revision = None
-    node.panorama_overlay_last_selected_key = None
-    node.panorama_overlay_last_road_revision = None
     node.panorama_road_segmenter = StaticRoadWorker(
         np.ones((160, 320), dtype=bool)
     )
@@ -500,11 +495,6 @@ def test_road_paint_does_not_carry_stale_astra_candidates():
         )
     )
     node.panorama_candidate_revision = ("test", 1)
-    node.panorama_overlay_last_frame_stamp_ns = None
-    node.panorama_overlay_last_candidate_revision = None
-    node.panorama_overlay_last_target_revision = None
-    node.panorama_overlay_last_selected_key = None
-    node.panorama_overlay_last_road_revision = None
     node.panorama_road_segmenter = StaticRoadWorker(
         np.ones((160, 320), dtype=bool)
     )
@@ -560,11 +550,6 @@ def test_stationary_stable_candidate_reprojects_without_vanishing():
         }
     ]
     node.panorama_candidate_revision = ("stationary", 1)
-    node.panorama_overlay_last_frame_stamp_ns = None
-    node.panorama_overlay_last_candidate_revision = None
-    node.panorama_overlay_last_target_revision = None
-    node.panorama_overlay_last_selected_key = None
-    node.panorama_overlay_last_road_revision = None
     node.selected_panorama_target = None
     node.panorama_road_segmenter = None
     node.detected_target_boxes_for_panorama = lambda *args, **kwargs: []

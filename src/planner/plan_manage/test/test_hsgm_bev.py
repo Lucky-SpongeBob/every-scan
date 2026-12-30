@@ -8,12 +8,13 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from hsgm_bev import (  # noqa: E402
+    GEOMETRIC_FRONTIER_BGR,
     HSGM_CANDIDATE_OUTLINE_RADIUS,
     HSGM_CANDIDATE_OUTLINE_THICKNESS,
     HSGM_OBSTACLE_BGR,
     HSGM_WALKABLE_BGR,
-    SEMANTIC_GEOMETRIC_BEV_TITLE,
     annotate_hsgm,
+    build_geometric_frontier_candidates,
     build_hsgm_candidates,
     global_bev_reachable_mask,
     hsgm_pixel_to_world,
@@ -43,13 +44,6 @@ def _synthetic_global_bev():
     return image, meta
 
 
-def test_semantic_geometric_bev_uses_english_display_name():
-    assert (
-        SEMANTIC_GEOMETRIC_BEV_TITLE
-        == "SEMANTIC-GEOMETRIC GLOBAL BEV"
-    )
-
-
 def test_hsgm_renderer_separates_geometry_and_unknown():
     image, meta = _synthetic_global_bev()
     canvas, layout, masks = render_hsgm_base(
@@ -76,22 +70,18 @@ def test_panorama_road_overlay_is_visual_and_preserves_safety_masks():
     without, _, masks_without = render_hsgm_bev(
         image,
         meta,
-        [],
         output_size=768,
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
     )
     road_mask = np.zeros((600, 600), dtype=bool)
     road_mask[70:190, 130:250] = True
     rendered, output_meta, masks_with = render_hsgm_bev(
         image,
         meta,
-        [],
         output_size=768,
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
         panorama_road_mask=road_mask,
         panorama_road_opacity=0.38,
     )
@@ -108,16 +98,22 @@ def test_panorama_road_overlay_is_visual_and_preserves_safety_masks():
         masks_with["unknown"],
         masks_without["unknown"],
     )
+    supported_overlay = (
+        (road_mask > 0) & (masks_without["walkable"] > 0)
+    )
     assert output_meta["panorama_road_overlay"] == {
         "available": True,
-        "map_pixels": 120 * 120,
+        "map_pixels": int(np.count_nonzero(supported_overlay)),
         "opacity": 0.38,
         "visual_overlay_only": True,
     }
     # The overlay changes the map pixels but not the underlying safety masks.
     map_left, map_top, map_size, _ = output_meta["map_rect"]
-    sample_v = map_top + 130
-    sample_u = map_left + 190
+    sample_v_local, sample_u_local = np.argwhere(
+        supported_overlay
+    )[0]
+    sample_v = map_top + int(sample_v_local)
+    sample_u = map_left + int(sample_u_local)
     sample = rendered[sample_v, sample_u]
     baseline = without[sample_v, sample_u]
     assert not np.array_equal(sample, baseline)
@@ -132,16 +128,67 @@ def test_panorama_road_overlay_is_visual_and_preserves_safety_masks():
     obstacle_rendered, obstacle_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         output_size=768,
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
         panorama_road_mask=obstacle_only,
     )
     assert np.array_equal(obstacle_rendered, without)
     assert obstacle_meta["panorama_road_overlay"]["available"] is False
     assert obstacle_meta["panorama_road_overlay"]["map_pixels"] == 0
+
+
+def test_hsgm_safety_masks_ignore_robot_annotations_on_display_image():
+    safety_image, meta = _synthetic_global_bev()
+    display_image = safety_image.copy()
+    # The display image contains a robot marker over confirmed road.  The
+    # safety mask must continue to see the road underneath it.
+    display_image[94:106, 44:56] = (255, 0, 255)
+
+    _, layout, expected_masks = render_hsgm_base(
+        safety_image,
+        meta,
+        output_size=768,
+    )
+    _, _, annotated_masks = render_hsgm_base(
+        display_image,
+        meta,
+        output_size=768,
+    )
+    rendered, output_meta, safety_masks = render_hsgm_bev(
+        display_image,
+        meta,
+        output_size=768,
+        build_candidates=False,
+        safety_image=safety_image,
+    )
+    robot_u, robot_v = world_to_hsgm_pixel(
+        meta["robot_x"],
+        meta["robot_y"],
+        layout,
+    )
+    map_left, map_top, map_size, _ = layout["map_rect"]
+    robot_x = int(round(robot_u - map_left))
+    robot_y = int(round(robot_v - map_top))
+    robot_x = max(0, min(map_size - 1, robot_x))
+    robot_y = max(0, min(map_size - 1, robot_y))
+
+    assert expected_masks["walkable"][robot_y, robot_x] > 0
+    assert annotated_masks["walkable"][robot_y, robot_x] == 0
+    assert rendered is not None
+    assert output_meta["safety_mask_source"] == "global_safety_image"
+    assert np.array_equal(
+        safety_masks["walkable"],
+        expected_masks["walkable"],
+    )
+    assert np.array_equal(
+        safety_masks["obstacle"],
+        expected_masks["obstacle"],
+    )
+    assert np.array_equal(
+        safety_masks["unknown"],
+        expected_masks["unknown"],
+    )
 
 
 def test_global_reachability_excludes_branch_behind_narrow_gap():
@@ -217,7 +264,7 @@ def test_vlm_road_refinement_rejects_unknown_and_moves_to_center():
     assert refined["correction_distance_m"] > 1.0
 
 
-def test_hsgm_world_roundtrip_and_semantic_candidates():
+def test_hsgm_world_roundtrip_and_clearance_candidates():
     image, meta = _synthetic_global_bev()
     canvas, layout, masks = render_hsgm_base(image, meta)
     semantic_objects = [
@@ -249,14 +296,12 @@ def test_hsgm_world_roundtrip_and_semantic_candidates():
     rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        semantic_objects,
         candidates=candidates,
         build_candidates=False,
     )
     assert rendered.shape == (768, 768, 3)
     assert output_meta["candidates"] == candidates
-    assert output_meta["semantic_objects"][0]["label"] == "chair"
-    assert output_meta["semantic_objects"][0]["forward_m"] is not None
+    assert "semantic_objects" not in output_meta
 
 
 def test_hsgm_free_point_accepts_connected_road_and_rejects_unsafe_cells():
@@ -362,9 +407,9 @@ def test_hsgm_free_point_rejects_disconnected_road_component():
     assert reason == "clicked_point_disconnected_from_robot"
 
 
-def test_hsgm_excludes_person_from_objects_and_candidates():
+def test_hsgm_candidates_ignore_person_for_clearance():
     image, meta = _synthetic_global_bev()
-    canvas, layout, masks = render_hsgm_base(image, meta)
+    _, layout, masks = render_hsgm_base(image, meta)
     person = {
         "global_id": 1,
         "label": " Person ",
@@ -390,54 +435,56 @@ def test_hsgm_excludes_person_from_objects_and_candidates():
     )
     assert with_person_candidates == without_person_candidates
 
-    with_person, output_meta, _ = render_hsgm_bev(
+    rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [person, chair],
-        candidates=with_person_candidates,
-        build_candidates=False,
-    )
-    without_person, expected_meta, _ = render_hsgm_bev(
-        image,
-        meta,
-        [chair],
         candidates=without_person_candidates,
         build_candidates=False,
     )
-    assert np.array_equal(with_person, without_person)
-    assert output_meta == expected_meta
-    assert [
-        item["label"] for item in output_meta["semantic_objects"]
-    ] == ["chair"]
+    assert rendered.shape == (768, 768, 3)
+    assert "semantic_objects" not in output_meta
 
 
-def test_geometry_only_render_omits_all_semantic_labels():
+def test_geometric_frontier_candidates_are_distinct_from_fused_candidates():
     image, meta = _synthetic_global_bev()
-    semantic_objects = [
+    _, layout, masks = render_hsgm_base(image, meta)
+    frontier_candidates = build_geometric_frontier_candidates(
+        masks,
+        layout,
+        max_range_m=12.0,
+        max_candidates=12,
+    )
+    assert frontier_candidates
+    assert all(
+        item["candidate_source"] == "geometric_frontier"
+        and item["frontier"] is True
+        for item in frontier_candidates
+    )
+    fused_candidates = [
         {
-            "global_id": 1,
-            "label": "chair",
-            "confidence": 0.9,
-            "world_xyz": [-2.5, 1.0, 0.0],
+            "id": 1,
+            "world_x": -4.0,
+            "world_y": 0.0,
+            "candidate_source": "fused_local_bev",
         }
     ]
-    with_semantics_ignored, meta_a, _ = render_hsgm_bev(
+    rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        semantic_objects,
-        include_semantics=False,
+        candidates=fused_candidates,
+        frontier_candidates=frontier_candidates,
         build_candidates=False,
     )
-    empty, meta_b, _ = render_hsgm_bev(
-        image,
-        meta,
-        [],
-        include_semantics=False,
-        build_candidates=False,
+    assert output_meta["candidates"] == fused_candidates
+    assert output_meta["frontier_candidates"] == frontier_candidates
+    assert "semantic_objects" not in output_meta
+    pixel_colors = rendered.reshape(-1, 3)
+    assert np.any(
+        np.all(
+            pixel_colors == np.asarray(GEOMETRIC_FRONTIER_BGR),
+            axis=1,
+        )
     )
-    assert np.array_equal(with_semantics_ignored, empty)
-    assert meta_a == meta_b
-    assert meta_a["semantic_objects"] == []
 
 
 def test_geometry_render_uses_only_supplied_fused_candidates():
@@ -460,18 +507,14 @@ def test_geometry_render_uses_only_supplied_fused_candidates():
     rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=fused_candidates,
         build_candidates=False,
-        include_semantics=False,
     )
     empty, empty_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
     )
 
     assert [item["id"] for item in output_meta["candidates"]] == [7, 2]
@@ -496,21 +539,17 @@ def test_geometry_render_marks_detected_target_and_safe_observation():
     rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         target_world=observation_world,
         build_candidates=False,
-        include_semantics=False,
         detected_target=detected_target,
         target_label="OBSERVE",
     )
     empty, empty_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
     )
 
     assert not np.array_equal(rendered, empty)
@@ -528,20 +567,16 @@ def test_geometry_render_marks_vlm_point_without_detected_object():
     rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         target_world=target_world,
         build_candidates=False,
-        include_semantics=False,
         target_label="VLM TARGET",
     )
     empty, _, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
     )
 
     assert not np.array_equal(rendered, empty)
@@ -568,9 +603,7 @@ def test_global_candidate_markers_are_compact_numbered_points():
     annotated = annotate_hsgm(
         canvas,
         layout,
-        [],
-        [candidate],
-        include_semantics=False,
+        candidates=[candidate],
         trajectory=[],
     )
 
@@ -624,28 +657,22 @@ def test_geometry_render_draws_approved_goal_history():
     rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
         trajectory=trajectory,
     )
     without_history, empty_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
         trajectory=[],
     )
     legacy, legacy_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
     )
 
     assert not np.array_equal(rendered, without_history)
@@ -693,10 +720,8 @@ def test_geometry_trajectory_does_not_join_across_odometry_gap():
     rendered, output_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
         trajectory=trajectory,
     )
     joined = [dict(item) for item in trajectory]
@@ -705,10 +730,8 @@ def test_geometry_trajectory_does_not_join_across_odometry_gap():
     joined_image, joined_meta, _ = render_hsgm_bev(
         image,
         meta,
-        [],
         candidates=[],
         build_candidates=False,
-        include_semantics=False,
         trajectory=joined,
     )
 

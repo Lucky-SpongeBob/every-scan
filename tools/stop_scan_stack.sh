@@ -24,7 +24,7 @@ for arg in "$@"; do
       cat <<'EOF'
 用法: stop_scan_stack.sh [--stop-go2]
 
-默认只停止工作站侧 RViz、桥接、相机、BEV 和 VLM，保留 Go2 的校园网认证
+默认只停止工作站侧 RViz、诊断页面、桥接、相机、BEV 和 VLM，保留 Go2 的校园网认证
 与开机常驻导航服务。传入 --stop-go2 时还会停止 Go2 的雷达、LIO、SCAN、
 速度桥和 Wi-Fi 状态桥。
 EOF
@@ -152,6 +152,8 @@ REMOTE
 printf '停止工作站 RViz...\n'
 stop_local_pgids "RViz" 'rviz2 .*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
 stop_local_pgids "BEV viewer" 'bev_viewer\.py'
+stop_local_pgids "Autonomous navigation dashboard" \
+  'navigation_dashboard\.py'
 
 printf '停止工作站 Publish Point 记录器...\n'
 stop_local_pgids "Publish Point recorder" 'clicked_waypoint_recorder\.py'

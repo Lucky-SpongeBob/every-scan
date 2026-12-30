@@ -170,14 +170,23 @@ moves the current corrected pose by at least `0.25 m` or `5 deg`, recovery begin
 
 1. freezes the pose graph and stops adding keyframes;
 2. keeps the last trusted correction and publishes `/LIO/pgo/health=false`;
-3. waits until the chassis reports near-zero speed for `0.8 s` (or falls back
-   to a stationary raw pose when chassis speed is unavailable);
+3. waits until the FAST-LIO raw pose stays within its maximum excursion for
+   `0.8 s` and fresh chassis speed is near zero for the same window; stale
+   chassis evidence falls back to the raw-pose check. The registered scan
+   window needs at least 70% time coverage because the 5 Hz stream may leave
+   only four samples between window boundaries;
 4. queries the bounded persistent global Scan Context map without modifying
    its descriptor database;
 5. builds the candidate-centered global submap and runs ICP against the live
    scan;
-6. requires at least `2` consecutive stationary hypotheses from distinct fresh
-   scans whose resulting global poses agree within `0.20 m` and `3 deg`.
+6. requires at least `2` consecutive stationary hypotheses spanning at least
+   `1.5 s`, from fresh scans whose global candidate indices differ by no more
+   than `2` and whose resulting global poses agree within `0.20 m` and `3 deg`.
+7. rejects a runtime recovery when its correction exceeds `1.20 m` or `10 deg`.
+   When bridge drift started recovery, the correction must also fit
+   `1.5 * bridge_disagreement + 0.35 m` using fresh
+   `/LIO/bridge/drift_disagreement_m` evidence. Startup relocalization remains
+   exempt because a persisted map can require a legitimate large first match.
 
 For an accepted live-scan hypothesis:
 
@@ -208,7 +217,10 @@ map epochs.
 The bridge also latches a recovery request when its independent Sport-velocity
 comparison detects persistent drift or a pose jump. Short FAST-LIO health gaps
 pause output without deleting history. A pose discontinuity starts the same
-global relocalization and local-map rebuild path.
+global relocalization and local-map rebuild path. While its pose outputs are
+paused, the bridge continues publishing the current drift disagreement at
+10 Hz on `/LIO/bridge/drift_disagreement_m`; SC-PGO uses its receipt time to
+reject recovery if this evidence stream is unavailable.
 
 The node latches `/LIO/pgo/health=false` at startup and publishes only health
 changes; late subscribers receive the retained state. Loop markers update
@@ -264,15 +276,30 @@ and use Go2-specific integration parameters:
   map, so it needs a slightly wider fitness gate than normal loop closure.
   The inlier-ratio, consensus and stationary checks remain strict; ordinary
   loops still use the `0.03` threshold above.
+- `relocalization_consensus_min_span_sec: 1.5` and
+  `relocalization_consensus_candidate_index_delta: 2` prevent two adjacent
+  tries from confirming a transient global candidate.
+- `relocalization_runtime_max_correction_translation_m: 1.20` and
+  `relocalization_runtime_max_correction_rotation_deg: 10.0` bound recovery
+  during an active session. `relocalization_drift_consistency_factor: 1.50`,
+  `relocalization_drift_consistency_margin_m: 0.35`, and
+  `relocalization_drift_evidence_max_age_sec: 1.0` additionally require a
+  bridge-triggered correction to agree with the measured bridge drift.
 - `max_keyframes: 1000` bounds the active fixed-lag pose-graph window.
 - `max_global_keyframes: 4000` bounds the persistent recovery map.
 - `persistent_map_path` defaults to
   `/home/unitree/SCAN-Planner/maps/lio_sc_pgo_global.map`;
   `persistent_map_load_enabled` and `persistent_map_save_enabled` can disable
   loading or saving independently.
-- `relocalization_stationary_chassis_speed_mps: 0.05` and
-  `chassis_speed_max_age_sec: 0.30` define the chassis stillness signal used
-  before relocalization.
+- `relocalization_stationary_translation_m: 0.03`,
+  `relocalization_stationary_rotation_deg: 1.5`,
+  `relocalization_stationary_chassis_speed_mps: 0.05`, and
+  `chassis_speed_max_age_sec: 0.30` define the raw-pose and fresh chassis
+  stillness checks used together before relocalization. Raw translation is
+  the maximum offset from the first sample, not the sum of zero-mean scan
+  jitter. Long ICP alignments are rechecked against fresh input, end-to-end
+  raw pose motion, and fresh chassis speed, while recovery retries use a
+  dedicated periodic worker path.
 - `mapping_min_range_m`, `mapping_min_z_m`, `mapping_max_z_m`,
   `mapping_min_points`, `mapping_min_occupied_azimuth_bins` and
   `mapping_min_elevated_points` filter raw scans before keyframe creation.

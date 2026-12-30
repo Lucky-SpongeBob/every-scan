@@ -4,6 +4,7 @@ lio_sc_pgo:
     input_cloud_topic: /cloud_registered_body
     input_health_topic: /fastlio/valid
     drift_signal_topic: /LIO/bridge/drift
+    drift_magnitude_topic: /LIO/bridge/drift_disagreement_m
     chassis_speed_topic: /LIO/bridge/chassis_speed
     fastlio_reset_service: /fastlio/reset_localization
     fastlio_reset_epoch_topic: /fastlio/reset_epoch
@@ -108,6 +109,16 @@ lio_sc_pgo:
     relocalization_consensus_count: 2
     relocalization_consensus_translation_m: 0.20
     relocalization_consensus_rotation_deg: 3.0
+    relocalization_consensus_min_span_sec: 1.5
+    relocalization_consensus_candidate_index_delta: 2
+    # Runtime relocalization may not teleport the robot through a false global
+    # match. Its correction must remain small and consistent with the drift
+    # magnitude that the bridge observed.
+    relocalization_runtime_max_correction_translation_m: 1.20
+    relocalization_runtime_max_correction_rotation_deg: 10.0
+    relocalization_drift_consistency_factor: 1.50
+    relocalization_drift_consistency_margin_m: 0.35
+    relocalization_drift_evidence_max_age_sec: 1.0
     relocalization_stationary_window_sec: 0.8
     relocalization_stationary_translation_m: 0.03
     relocalization_stationary_rotation_deg: 1.5

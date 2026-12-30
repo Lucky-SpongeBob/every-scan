@@ -47,6 +47,8 @@ public:
     output_health_topic_ = declare_parameter<std::string>("output_health_topic", "/LIO/health");
     output_pose_reset_topic_ = declare_parameter<std::string>("output_pose_reset_topic", "/LIO/pose_reset_epoch");
     drift_signal_topic_ = declare_parameter<std::string>("drift_signal_topic", "/LIO/bridge/drift");
+    drift_magnitude_topic_ =
+        declare_parameter<std::string>("drift_magnitude_topic", "/LIO/bridge/drift_disagreement_m");
     chassis_speed_topic_ = declare_parameter<std::string>("chassis_speed_topic", "/LIO/bridge/chassis_speed");
     secondary_cloud_enabled_ = declare_parameter<bool>("secondary_cloud_enabled", true);
     secondary_cloud_topic_ = declare_parameter<std::string>("secondary_cloud_topic", "/utlidar/cloud_base");
@@ -190,17 +192,23 @@ public:
     output_health_pub_ = create_publisher<std_msgs::msg::Bool>(output_health_topic_, latched_qos);
     output_pose_reset_pub_ = create_publisher<std_msgs::msg::UInt64>(output_pose_reset_topic_, latched_qos);
     drift_pub_ = create_publisher<std_msgs::msg::Bool>(drift_signal_topic_, latched_qos);
+    drift_magnitude_pub_ =
+        create_publisher<std_msgs::msg::Float32>(drift_magnitude_topic_, latched_qos);
     chassis_speed_pub_ = create_publisher<std_msgs::msg::Float32>(chassis_speed_topic_, speed_output_qos);
     std_msgs::msg::Bool initial_false;
     initial_false.data = false;
     output_health_pub_->publish(initial_false);
     drift_pub_->publish(initial_false);
+    publishDriftMagnitude();
     std_msgs::msg::UInt64 initial_reset;
     initial_reset.data = 0;
     output_pose_reset_pub_->publish(initial_reset);
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     stats_timer_ = create_wall_timer(std::chrono::seconds(1), [this]() { logStats(); });
     health_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this]() { updateHealth(); });
+    drift_magnitude_timer_ =
+        create_wall_timer(std::chrono::milliseconds(100),
+                          [this]() { publishDriftMagnitude(); });
     RCLCPP_INFO(get_logger(),
                 "LIO bridge ready: odom=%s, cloud=%s, secondary_cloud=%s, "
                 "input health=%s, output frame=%s child=%s, "
@@ -243,6 +251,16 @@ private:
     return !drift_latched_.load(std::memory_order_relaxed) && pose_quality_ok_.load(std::memory_order_relaxed) &&
            sourceFresh() && input_health_ok_.load(std::memory_order_relaxed);
   }
+  void publishDriftMagnitude() {
+    const double disagreement =
+        drift_disagreement_m_.load(std::memory_order_relaxed);
+    std_msgs::msg::Float32 message;
+    message.data =
+        std::isfinite(disagreement) && disagreement >= 0.0
+            ? static_cast<float>(disagreement)
+            : 0.0f;
+    drift_magnitude_pub_->publish(message);
+  }
   void updateHealth() {
     std::lock_guard<std::mutex> lock(health_mutex_);
     const bool healthy = outputHealthy();
@@ -275,6 +293,9 @@ private:
     last_input_pose_reset_epoch_ = msg->data;
     velocity_estimator_.reset();
     velocity_drift_guard_.reset();
+    drift_disagreement_m_.store(0.0, std::memory_order_relaxed);
+    drift_lio_speed_mps_.store(0.0, std::memory_order_relaxed);
+    drift_sport_speed_mps_.store(0.0, std::memory_order_relaxed);
     drift_settle_until_.store(now().seconds() + drift_settle_after_reset_sec_,
                               std::memory_order_relaxed);
     clearSportVelocityHistory();
@@ -441,6 +462,8 @@ private:
         const double speed = dt > 1e-6 ? step / dt : std::numeric_limits<double>::infinity();
         if (step > max_step_distance_m_ || speed > max_step_speed_mps_) {
           rejected_pose_jumps_.fetch_add(1, std::memory_order_relaxed);
+          drift_disagreement_m_.store(
+              std::isfinite(step) ? step : 0.0, std::memory_order_relaxed);
           setDriftLatched(true);
           RCLCPP_WARN(get_logger(), "LIO pose jump latched: step=%.3f m, speed=%.3f m/s", step, speed);
           return;
@@ -652,6 +675,7 @@ private:
   std::string output_health_topic_;
   std::string output_pose_reset_topic_;
   std::string drift_signal_topic_;
+  std::string drift_magnitude_topic_;
   std::string chassis_speed_topic_;
   bool secondary_cloud_enabled_;
   std::string secondary_cloud_topic_;
@@ -698,10 +722,12 @@ private:
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr output_health_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr output_pose_reset_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr drift_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr drift_magnitude_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr chassis_speed_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
   rclcpp::TimerBase::SharedPtr health_timer_;
+  rclcpp::TimerBase::SharedPtr drift_magnitude_timer_;
   std::atomic<uint64_t> odom_rx_{0};
   std::atomic<uint64_t> cloud_rx_{0};
   std::atomic<uint64_t> secondary_cloud_rx_{0};

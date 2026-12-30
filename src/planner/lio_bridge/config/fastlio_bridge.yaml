@@ -20,6 +20,7 @@ lio_bridge:
     # L1 arrives around 15 Hz. A tighter arrival window prevents a stale L1
     # sweep from being stamped with the newer Mid-360 pose while the dog moves.
     secondary_cloud_max_age: 0.12
+    drift_magnitude_topic: /LIO/bridge/drift_disagreement_m
     drift_settle_after_reset_sec: 4.0
     # T_body_base: raw /utlidar/cloud_base is already in Go2 base_link.
     # Translation is the base_link origin in the FAST-LIO body frame, derived

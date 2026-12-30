@@ -1,4 +1,4 @@
-"""Semantic-geometric global BEV rendering for the VLM."""
+"""Geometric global BEV and exploration-frontier rendering for the VLM."""
 
 from collections import deque
 import math
@@ -26,18 +26,11 @@ HSGM_CANDIDATE_RADIUS = 6
 HSGM_CANDIDATE_OUTLINE_RADIUS = 7
 HSGM_CANDIDATE_OUTLINE_THICKNESS = 2
 HSGM_CANDIDATE_LABEL_SCALE = 0.28
-SEMANTIC_GEOMETRIC_BEV_TITLE = "SEMANTIC-GEOMETRIC GLOBAL BEV"
+GEOMETRIC_FRONTIER_BGR = (0, 135, 255)
+GEOMETRIC_FRONTIER_OUTLINE_BGR = (22, 24, 30)
+GEOMETRIC_FRONTIER_RADIUS = 7
+GEOMETRIC_FRONTIER_OUTLINE_THICKNESS = 2
 HSGM_EXCLUDED_SEMANTIC_LABELS = frozenset({"person"})
-HSGM_SEMANTIC_COLORS_BGR = (
-    (30, 120, 255),
-    (220, 70, 200),
-    (40, 200, 80),
-    (255, 150, 40),
-    (30, 220, 220),
-    (200, 80, 255),
-    (180, 220, 40),
-    (80, 80, 240),
-)
 HSGM_CJK_FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -130,7 +123,7 @@ def render_hsgm_base(
     global_image,
     global_meta,
     output_size=768,
-    title_text=SEMANTIC_GEOMETRIC_BEV_TITLE,
+    title_text="GEOMETRIC GLOBAL BEV",
 ):
     if global_image is None or global_meta is None:
         return None, None, None
@@ -267,7 +260,7 @@ def _semantic_world_xyz(item):
 
 
 def filter_hsgm_semantic_objects(semantic_objects):
-    """Keep objects while excluding people from the semantic-geometric map."""
+    """Filter objects used only as internal geometric-safety clearance hints."""
     filtered = []
     for item in semantic_objects or []:
         if not isinstance(item, dict):
@@ -277,14 +270,6 @@ def filter_hsgm_semantic_objects(semantic_objects):
             continue
         filtered.append(item)
     return filtered
-
-
-def _semantic_color(label):
-    index = sum(
-        (position + 1) * ord(character)
-        for position, character in enumerate(str(label))
-    ) % len(HSGM_SEMANTIC_COLORS_BGR)
-    return HSGM_SEMANTIC_COLORS_BGR[index]
 
 
 def _relative_position(world_xyz, layout):
@@ -301,12 +286,16 @@ def _relative_position(world_xyz, layout):
 def build_hsgm_candidates(
     masks,
     layout,
-    semantic_objects,
+    semantic_objects=None,
     min_range_m=1.2,
     max_range_m=4.5,
     max_candidates=12,
     semantic_clearance_m=0.5,
     candidate_spacing_m=0.85,
+    *,
+    unknown_frontier_only=False,
+    frontier_proximity_m=1.5,
+    candidate_source="geometric_global_bev",
 ):
     if masks is None or layout is None:
         return []
@@ -348,6 +337,39 @@ def build_hsgm_candidates(
         1e-6,
     )
     min_clearance_px = max(2.0, 0.28 * pixels_per_m)
+    frontier_distance = None
+    frontier_limit_m = max(0.0, float(frontier_proximity_m))
+    if unknown_frontier_only:
+        unknown = masks.get("unknown")
+        if (
+            not isinstance(unknown, np.ndarray)
+            or unknown.shape != raw_walkable.shape
+        ):
+            return []
+        unknown_mask = unknown > 0
+        if not np.any(unknown_mask):
+            return []
+        # A ray casting/map-update frontier is the boundary between confirmed
+        # robot-reachable free space and never-observed (unknown) cells.  The
+        # distance transform keeps candidates on known, safe road cells while
+        # preferring the inward frontier of an unexplored opening.
+        frontier_contact = (
+            (reachable > 0)
+            & (
+                cv2.dilate(
+                    unknown_mask.astype(np.uint8),
+                    np.ones((3, 3), np.uint8),
+                )
+                > 0
+            )
+        )
+        if not np.any(frontier_contact):
+            return []
+        frontier_distance = cv2.distanceTransform(
+            (~frontier_contact).astype(np.uint8),
+            cv2.DIST_L2,
+            5,
+        )
     ys, xs = np.nonzero(
         (reachable > 0) & (clearance >= min_clearance_px)
     )
@@ -382,6 +404,21 @@ def build_hsgm_candidates(
             if semantic_distance < semantic_clearance_m:
                 continue
         clearance_m = float(clearance[y, x]) / pixels_per_m
+        frontier_distance_m = None
+        frontier_bonus = 0.0
+        if frontier_distance is not None:
+            frontier_distance_m = (
+                float(frontier_distance[y, x]) / pixels_per_m
+            )
+            if frontier_distance_m > frontier_limit_m:
+                continue
+            frontier_bonus = 0.50 * (
+                1.0
+                - min(
+                    1.0,
+                    frontier_distance_m / max(frontier_limit_m, 1e-6),
+                )
+            )
         angle = math.atan2(left, forward)
         sector = int(
             math.floor((angle + math.pi) / (2.0 * math.pi) * 12)
@@ -390,10 +427,11 @@ def build_hsgm_candidates(
             clearance_m
             - 0.12 * abs(radius_m - 2.8)
             + 0.03 * max(0.0, radius_m - 2.0)
+            + frontier_bonus
         )
         current = sector_best.get(sector)
         if current is None or score > current["score"]:
-            sector_best[sector] = {
+            candidate = {
                 "score": score,
                 "canvas_u": int(map_left + x),
                 "canvas_v": int(map_top + y),
@@ -406,8 +444,16 @@ def build_hsgm_candidates(
                 "left_m": round(left, 3),
                 "radius_m": round(radius_m, 3),
                 "clearance_m": round(clearance_m, 3),
+                "candidate_source": str(candidate_source),
                 "sector": sector,
             }
+            if frontier_distance_m is not None:
+                candidate["frontier"] = True
+                candidate["unknown_frontier_distance_m"] = round(
+                    frontier_distance_m,
+                    3,
+                )
+            sector_best[sector] = candidate
     selected = []
     for item in sorted(
         sector_best.values(),
@@ -437,6 +483,52 @@ def build_hsgm_candidates(
     return candidates
 
 
+def build_geometric_frontier_candidates(
+    masks,
+    layout,
+    semantic_objects=None,
+    *,
+    min_range_m=1.2,
+    max_range_m=5.5,
+    max_candidates=12,
+    semantic_clearance_m=0.5,
+    candidate_spacing_m=0.85,
+    frontier_proximity_m=1.5,
+):
+    """Build F# exploration points from the geometric global BEV.
+
+    This is the candidate construction migrated from the former
+    semantic-geometric map: one point per real directional branch, with
+    clearance and object-clearance checks.  Geometric frontier candidates
+    additionally prefer confirmed walkable cells on the inward edge of an
+    unknown region so an unsuccessful target search has a safe next area to
+    explore.
+    """
+    try:
+        candidates = build_hsgm_candidates(
+            masks,
+            layout,
+            semantic_objects,
+            min_range_m=min_range_m,
+            max_range_m=max_range_m,
+            max_candidates=max_candidates,
+            semantic_clearance_m=semantic_clearance_m,
+            candidate_spacing_m=candidate_spacing_m,
+            unknown_frontier_only=True,
+            frontier_proximity_m=frontier_proximity_m,
+            candidate_source="geometric_frontier",
+        )
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return []
+    result = []
+    for candidate in candidates:
+        item = dict(candidate)
+        item["frontier"] = True
+        item["candidate_source"] = "geometric_frontier"
+        result.append(item)
+    return result
+
+
 def validate_hsgm_free_point(
     masks,
     layout,
@@ -461,7 +553,7 @@ def validate_hsgm_free_point(
     move along the same connected component to the nearest point satisfying
     the clearance requirement.  It never jumps to a disconnected component or
     crosses an obstacle/unknown gap.  Returning a candidate-shaped dictionary
-    keeps the later world-coordinate path identical to selected H candidates.
+    keeps the later world-coordinate path identical to discrete candidates.
     """
     if masks is None or not isinstance(layout, dict):
         return None, "geometric_global_bev_unavailable"
@@ -1341,10 +1433,9 @@ def _history_color(index, count):
 def annotate_hsgm(
     image,
     layout,
-    semantic_objects,
     candidates,
+    frontier_candidates=None,
     target_world=None,
-    include_semantics=True,
     trajectory=None,
     detected_target=None,
     target_label="TARGET",
@@ -1358,7 +1449,6 @@ def annotate_hsgm(
         opacity=panorama_road_opacity,
     )
     map_left, map_top, map_size, _ = layout["map_rect"]
-    object_rows = []
     trajectory_points = [
         point
         for point in list(trajectory or [])
@@ -1417,65 +1507,6 @@ def annotate_hsgm(
             -1,
             cv2.LINE_AA,
         )
-    semantic_objects = (
-        filter_hsgm_semantic_objects(semantic_objects)
-        if include_semantics
-        else []
-    )
-    for fallback_index, item in enumerate(semantic_objects, start=1):
-        world_xyz = _semantic_world_xyz(item)
-        if world_xyz is None:
-            continue
-        pixel = world_to_hsgm_pixel(world_xyz[0], world_xyz[1], layout)
-        if pixel is None:
-            continue
-        u, v = pixel
-        if not (
-            map_left <= u < map_left + map_size
-            and map_top <= v < map_top + map_size
-        ):
-            continue
-        color = _semantic_color(item.get("label", "object"))
-        center = (int(round(u)), int(round(v)))
-        radius = 9
-        diamond = np.array(
-            [
-                [center[0], center[1] - radius],
-                [center[0] + radius, center[1]],
-                [center[0], center[1] + radius],
-                [center[0] - radius, center[1]],
-            ],
-            dtype=np.int32,
-        )
-        cv2.fillConvexPoly(annotated, diamond, color, cv2.LINE_AA)
-        cv2.polylines(
-            annotated,
-            [diamond],
-            True,
-            (250, 250, 250),
-            2,
-            cv2.LINE_AA,
-        )
-        object_id = int(item.get("global_id", fallback_index))
-        label = str(item.get("label", "object"))[:18]
-        text = "S%d %s" % (object_id, label)
-        _draw_text_box(
-            annotated,
-            text,
-            (center[0] + 13, max(map_top + 12, center[1] - 12)),
-            color,
-        )
-        forward, left, distance = _relative_position(world_xyz, layout)
-        object_rows.append(
-            (
-                object_id,
-                label,
-                color,
-                forward,
-                left,
-                distance,
-            )
-        )
 
     for candidate in candidates or []:
         center = _candidate_canvas_center(candidate, layout)
@@ -1513,6 +1544,58 @@ def annotate_hsgm(
             cv2.FONT_HERSHEY_SIMPLEX,
             HSGM_CANDIDATE_LABEL_SCALE,
             (18, 20, 24),
+            1,
+            cv2.LINE_AA,
+        )
+
+    for candidate in frontier_candidates or []:
+        center = _candidate_canvas_center(candidate, layout)
+        if center is None:
+            continue
+        u = int(round(center[0]))
+        v = int(round(center[1]))
+        try:
+            frontier_id = int(candidate["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        diamond = np.array(
+            [
+                [u, v - GEOMETRIC_FRONTIER_RADIUS],
+                [u + GEOMETRIC_FRONTIER_RADIUS, v],
+                [u, v + GEOMETRIC_FRONTIER_RADIUS],
+                [u - GEOMETRIC_FRONTIER_RADIUS, v],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(
+            annotated,
+            diamond,
+            GEOMETRIC_FRONTIER_BGR,
+            cv2.LINE_AA,
+        )
+        cv2.polylines(
+            annotated,
+            [diamond],
+            True,
+            GEOMETRIC_FRONTIER_OUTLINE_BGR,
+            GEOMETRIC_FRONTIER_OUTLINE_THICKNESS,
+            cv2.LINE_AA,
+        )
+        text = "F%d" % frontier_id
+        scale = 0.23 if len(text) > 2 else 0.28
+        size = cv2.getTextSize(
+            text,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            1,
+        )[0]
+        cv2.putText(
+            annotated,
+            text,
+            (u - size[0] // 2, v + size[1] // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            GEOMETRIC_FRONTIER_OUTLINE_BGR,
             1,
             cv2.LINE_AA,
         )
@@ -1687,15 +1770,12 @@ def annotate_hsgm(
         ("OBSTACLE", HSGM_OBSTACLE_BGR, "box"),
         ("UNKNOWN", HSGM_UNKNOWN_BGR, "outline"),
         ("ROBOT", HSGM_ROBOT_BGR, "box"),
-        ("CANDIDATE", HSGM_CANDIDATE_BGR, "circle"),
+        ("CANDIDATE P", HSGM_CANDIDATE_BGR, "circle"),
+        ("FRONTIER F", GEOMETRIC_FRONTIER_BGR, "diamond"),
     ]
     if trajectory is not None:
         entries.append(
             ("HISTORY", HSGM_HISTORY_NEW_BGR, "line")
-        )
-    if include_semantics:
-        entries.append(
-            ("SEMANTIC", HSGM_SEMANTIC_COLORS_BGR[0], "box")
         )
     x = legend_x
     for title, color, style in entries:
@@ -1725,6 +1805,22 @@ def annotate_hsgm(
                 3,
                 cv2.LINE_AA,
             )
+        elif style == "diamond":
+            diamond = np.array(
+                [
+                    [x + 8, legend_y - 12],
+                    [x + 15, legend_y - 4],
+                    [x + 8, legend_y + 4],
+                    [x + 1, legend_y - 4],
+                ],
+                dtype=np.int32,
+            )
+            cv2.fillConvexPoly(
+                annotated,
+                diamond,
+                color,
+                cv2.LINE_AA,
+            )
         else:
             cv2.rectangle(
                 annotated,
@@ -1749,66 +1845,27 @@ def annotate_hsgm(
             0.32,
             1,
         )[0][0]
-    for index, row in enumerate(object_rows[:8]):
-        object_id, label, color, forward, left, distance = row
-        column = index % 2
-        line = index // 2
-        x = map_left + column * (map_size // 2)
-        y = legend_y + 22 + line * 18
-        text = "S%d %s  F%+.1fm L%+.1fm D%.1fm" % (
-            object_id,
-            label,
-            forward,
-            left,
-            distance,
-        )
-        cv2.rectangle(
-            annotated,
-            (x, y - 9),
-            (x + 10, y + 1),
-            color,
-            -1,
-        )
-        cv2.putText(
-            annotated,
-            text[:42],
-            (x + 15, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.31,
-            (40, 40, 44),
-            1,
-            cv2.LINE_AA,
-        )
     return annotated
 
 
 def render_hsgm_bev(
     global_image,
     global_meta,
-    semantic_objects,
-    output_size=768,
     candidates=None,
+    frontier_candidates=None,
+    output_size=768,
     target_world=None,
     build_candidates=True,
-    include_semantics=True,
     title_text=None,
     trajectory=None,
     detected_target=None,
     target_label="TARGET",
     panorama_road_mask=None,
     panorama_road_opacity=0.38,
+    safety_image=None,
 ):
-    semantic_objects = (
-        filter_hsgm_semantic_objects(semantic_objects)
-        if include_semantics
-        else []
-    )
     if title_text is None:
-        title_text = (
-        SEMANTIC_GEOMETRIC_BEV_TITLE
-            if include_semantics
-            else "GEOMETRIC GLOBAL BEV"
-        )
+        title_text = "GEOMETRIC GLOBAL BEV"
     base, layout, masks = render_hsgm_base(
         global_image,
         global_meta,
@@ -1817,15 +1874,80 @@ def render_hsgm_bev(
     )
     if base is None:
         return None, None, None
+    safety_mask_source = "display_image"
+    if safety_image is not None:
+        display_array = np.asarray(global_image)
+        safety_array = np.asarray(safety_image)
+        if (
+            display_array.ndim < 2
+            or safety_array.ndim < 2
+            or display_array.shape[:2] != safety_array.shape[:2]
+        ):
+            return None, None, None
+        (
+            safety_base,
+            safety_layout,
+            safety_masks,
+        ) = render_hsgm_base(
+            safety_image,
+            global_meta,
+            output_size=output_size,
+            title_text=title_text,
+        )
+        if (
+            safety_base is None
+            or not isinstance(safety_masks, dict)
+            or safety_layout.get("map_rect")
+            != layout.get("map_rect")
+        ):
+            return None, None, None
+        masks = safety_masks
+        safety_mask_source = "global_safety_image"
+
+    # A panorama road projection is only a visual hint.  Restrict it to
+    # cells already confirmed walkable in the safety mask so it can never
+    # invite the VLM to select a painted pixel over an unknown or obstacle
+    # cell.  The acceptance/planning checks below still use ``masks``.
+    displayed_panorama_road_mask = panorama_road_mask
+    if panorama_road_mask is not None:
+        road_array = np.asarray(panorama_road_mask)
+        walkable_mask = masks.get("walkable")
+        if (
+            road_array.ndim == 2
+            and isinstance(walkable_mask, np.ndarray)
+            and walkable_mask.ndim == 2
+            and road_array.size > 0
+            and walkable_mask.size > 0
+        ):
+            map_height, map_width = walkable_mask.shape[:2]
+            if road_array.shape[:2] != (map_height, map_width):
+                road_array = cv2.resize(
+                    road_array.astype(np.uint8),
+                    (map_width, map_height),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+            displayed_panorama_road_mask = (
+                road_array > 0
+            ) & (walkable_mask > 0)
     if candidates is None and build_candidates:
         candidates = build_hsgm_candidates(
             masks,
             layout,
-            semantic_objects,
+            [],
+        )
+    if frontier_candidates is None and build_candidates:
+        frontier_candidates = build_geometric_frontier_candidates(
+            masks,
+            layout,
         )
     candidates = [
         candidate
         for candidate in list(candidates or [])
+        if _candidate_canvas_center(candidate, layout) is not None
+    ]
+    frontier_candidates = [
+        candidate
+        for candidate in list(frontier_candidates or [])
         if _candidate_canvas_center(candidate, layout) is not None
     ]
     trajectory_points = (
@@ -1840,14 +1962,13 @@ def render_hsgm_bev(
     image = annotate_hsgm(
         base,
         layout,
-        semantic_objects,
         candidates,
+        frontier_candidates=frontier_candidates,
         target_world=target_world,
-        include_semantics=include_semantics,
         trajectory=trajectory_points,
         detected_target=detected_target,
         target_label=target_label,
-        panorama_road_mask=panorama_road_mask,
+        panorama_road_mask=displayed_panorama_road_mask,
         panorama_road_opacity=panorama_road_opacity,
     )
     meta = {
@@ -1860,29 +1981,9 @@ def render_hsgm_bev(
         "robot_y": float(layout["robot_y"]),
         "robot_z": float(layout.get("robot_z", 0.0)),
         "robot_yaw": float(layout["robot_yaw"]),
+        "safety_mask_source": safety_mask_source,
         "candidates": candidates,
-        "semantic_objects": [
-            {
-                "global_id": int(item.get("global_id", index)),
-                "label": str(item.get("label", "object")),
-                "confidence": float(item.get("confidence", 0.0)),
-                "world_xyz": list(_semantic_world_xyz(item) or ()),
-                "forward_m": round(
-                    _relative_position(_semantic_world_xyz(item), layout)[0],
-                    3,
-                )
-                if _semantic_world_xyz(item) is not None
-                else None,
-                "left_m": round(
-                    _relative_position(_semantic_world_xyz(item), layout)[1],
-                    3,
-                )
-                if _semantic_world_xyz(item) is not None
-                else None,
-            }
-            for index, item in enumerate(semantic_objects, start=1)
-            if _semantic_world_xyz(item) is not None
-        ],
+        "frontier_candidates": frontier_candidates,
     }
     if target_world is not None:
         meta["target_world_xyz"] = [
@@ -1890,11 +1991,11 @@ def render_hsgm_bev(
             for value in list(target_world)[:3]
         ]
         meta["target_label"] = str(target_label)
-    if panorama_road_mask is not None:
+    if displayed_panorama_road_mask is not None:
         selected = _panorama_road_overlay_pixels(
             base,
             layout,
-            panorama_road_mask,
+            displayed_panorama_road_mask,
         )
         overlay_pixels = (
             0

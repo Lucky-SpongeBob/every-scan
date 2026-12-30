@@ -20,6 +20,7 @@ def generate_launch_description():
         "output_health_topic": "/LIO/health",
         "output_pose_reset_topic": "/LIO/pose_reset_epoch",
         "drift_signal_topic": "/LIO/bridge/drift",
+        "drift_magnitude_topic": "/LIO/bridge/drift_disagreement_m",
         "chassis_speed_topic": "/LIO/bridge/chassis_speed",
         "health_timeout_sec": "0.6",
         "max_pose_magnitude_m": "1000.0",

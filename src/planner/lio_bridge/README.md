@@ -18,6 +18,7 @@ FAST-LIO2/SC-PGO 到 SCAN-Planner 的 C++ ROS 2 适配器。
 - `/LIO/health`
 - `/LIO/pose_reset_epoch`
 - `/LIO/bridge/drift`（锁存的漂移恢复请求）
+- `/LIO/bridge/drift_disagreement_m`（恢复期间持续发布的漂移不符量）
 - `/LIO/bridge/chassis_speed`（底盘水平速度参考）
 
 ```bash
@@ -52,6 +53,9 @@ bridge 在同一时间窗口内比较 SportModeState 底盘速度与 LIO 位姿�
 SC-PGO 确认停稳后执行全局重定位和 FAST-LIO 局部地图重建。收到新的
 reset epoch 时，bridge 清除漂移锁存。即使漂移值已是 `false`，仍会重置
 速度历史并递增下游纪元。普通输入超时恢复不会触发纪元变化。
+漂移锁存后 bridge 仍以约 10 Hz 发布
+`/LIO/bridge/drift_disagreement_m`，SC-PGO 用它拒绝与实测漂移量不一致的
+运行期重定位修正；收到 reset 后发布值归零。
 
 `/Odometry` 只订阅一次；bridge 从同一位姿生成传感器系的 `/LIO/odom_imu` 和底盘系的 `/LIO/odom_vehicle`，不再为已经废弃的 LIO-SAM 双话题路径保留重复订阅和估计器。
 

@@ -21,7 +21,7 @@ def _application():
     return QApplication.instance() or QApplication([])
 
 
-def test_m_toggles_between_fused_local_and_hsgm_global():
+def test_m_toggles_between_fused_local_and_geometric_global():
     app = _application()
     view = BevView()
     view.show()
@@ -30,7 +30,7 @@ def test_m_toggles_between_fused_local_and_hsgm_global():
     assert view.view_mode == "fused_local"
 
     QTest.keyClick(view, Qt.Key_M)
-    assert view.view_mode == "hsgm"
+    assert view.view_mode == "global_geometry"
 
     QTest.keyClick(view, Qt.Key_M)
     assert view.view_mode == "fused_local"
@@ -38,7 +38,7 @@ def test_m_toggles_between_fused_local_and_hsgm_global():
     view.close()
 
 
-def test_only_fused_hsgm_and_geometric_global_modes_remain():
+def test_only_fused_local_and_geometric_global_modes_remain():
     app = _application()
     view = BevView()
     view.show()
@@ -46,19 +46,18 @@ def test_only_fused_hsgm_and_geometric_global_modes_remain():
 
     assert view.modes == (
         "fused_local",
-        "hsgm",
         "global_geometry",
     )
     assert "global" not in view.modes
     assert "local" not in view.modes
 
+    QTest.keyClick(view, Qt.Key_2)
+    assert view.view_mode == "global_geometry"
+
     QTest.keyClick(view, Qt.Key_3)
     assert view.view_mode == "global_geometry"
 
     QTest.keyClick(view, Qt.Key_4)
-    assert view.view_mode == "global_geometry"
-
-    QTest.keyClick(view, Qt.Key_5)
     assert view.view_mode == "global_geometry"
 
     QTest.keyClick(view, Qt.Key_1)

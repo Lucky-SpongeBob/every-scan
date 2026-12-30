@@ -519,9 +519,14 @@ class BevMapNode(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.latest_cloud = None
         self.latest_odom = None
-        self.odom_history = deque(
-            maxlen=int(args.global_odom_history_size)
+        self.odom_history_limit = max(
+            2,
+            int(args.global_odom_history_size),
         )
+        # Keep the capacity explicit instead of using deque(maxlen=...):
+        # out-of-order odometry is inserted in the middle, and a bounded
+        # deque raises IndexError when that insertion would exceed maxlen.
+        self.odom_history = deque()
         self.range_m = args.range_m
         self.stable_image = None
         self.stable_image_bytes = None
@@ -710,31 +715,54 @@ class BevMapNode(Node):
                     sample[0] - margin_ns
                 )
             if sample is not None:
-                if (
-                    self.odom_history
-                    and sample[0] == self.odom_history[-1][0]
-                ):
-                    self.odom_history[-1] = sample
-                elif (
-                    not self.odom_history
-                    or sample[0] > self.odom_history[-1][0]
-                ):
-                    self.odom_history.append(sample)
-                elif sample[0] >= self.odom_history[0][0]:
-                    timestamps = [
-                        item[0] for item in self.odom_history
-                    ]
-                    index = bisect.bisect_left(
-                        timestamps,
-                        sample[0],
-                    )
-                    if (
-                        index < len(self.odom_history)
-                        and self.odom_history[index][0] == sample[0]
-                    ):
-                        self.odom_history[index] = sample
-                    else:
-                        self.odom_history.insert(index, sample)
+                self._record_odom_sample_locked(sample)
+
+    def _record_odom_sample_locked(self, sample):
+        """Keep a bounded, timestamp-sorted odometry history.
+
+        The realtime UDP odometry stream can occasionally deliver a sample
+        out of order.  MID insertions are valid and needed for LiDAR-cloud
+        interpolation, but ``deque(maxlen=N)`` forbids them once full.  Keep
+        an unbounded deque here and enforce the configured limit explicitly.
+        """
+        history = self.odom_history
+        limit = max(
+            2,
+            int(
+                getattr(
+                    self,
+                    "odom_history_limit",
+                    getattr(
+                        self.args,
+                        "global_odom_history_size",
+                        100,
+                    ),
+                )
+            ),
+        )
+        # Normalize callers that still construct a bounded deque, including
+        # older tests or replay helpers, before inserting into the middle.
+        if history.maxlen is not None:
+            history = deque(history)
+            self.odom_history = history
+
+        if history and sample[0] == history[-1][0]:
+            history[-1] = sample
+        elif not history or sample[0] > history[-1][0]:
+            history.append(sample)
+        elif sample[0] >= history[0][0]:
+            timestamps = [item[0] for item in history]
+            index = bisect.bisect_left(timestamps, sample[0])
+            if (
+                index < len(history)
+                and history[index][0] == sample[0]
+            ):
+                history[index] = sample
+            else:
+                history.insert(index, sample)
+
+        while len(history) > limit:
+            history.popleft()
 
     def _bind_initial_mapping_epoch_locked(self, epoch):
         layers = getattr(self, "mapping_layers", None)

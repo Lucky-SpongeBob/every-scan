@@ -27,6 +27,9 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-1}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
+DASHBOARD_ENABLE=${SCAN_DASHBOARD_ENABLE:-1}
+DASHBOARD_HOST=${SCAN_DASHBOARD_HOST:-127.0.0.1}
+DASHBOARD_PORT=${SCAN_DASHBOARD_PORT:-8080}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
@@ -90,6 +93,11 @@ case "$VLM_ENABLE" in
   1|true|on) VLM_ENABLED=1 ;;
   0|false|off) VLM_ENABLED=0 ;;
   *) die "SCAN_VLM_ENABLE 只能是 1/0: $VLM_ENABLE" ;;
+esac
+case "$DASHBOARD_ENABLE" in
+  1|true|on) DASHBOARD_ENABLED=1 ;;
+  0|false|off) DASHBOARD_ENABLED=0 ;;
+  *) die "SCAN_DASHBOARD_ENABLE 只能是 1/0: $DASHBOARD_ENABLE" ;;
 esac
 case "$CAMPUS_ENSURE" in
   1|true|on) CAMPUS_ENSURE_ENABLED=1 ;;
@@ -515,6 +523,9 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 候选点节点
+  SCAN_DASHBOARD_ENABLE=1              1/0，是否启动网页自主导航诊断台
+  SCAN_DASHBOARD_HOST=127.0.0.1        诊断页面监听地址；局域网访问设为 0.0.0.0
+  SCAN_DASHBOARD_PORT=8080             诊断页面端口
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的可靠状态 TCP 桥端口
@@ -777,6 +788,15 @@ if (( VLM_ENABLED == 1 )); then
   else
     printf '警告: SCAN_VLM_ENABLE=1 但 SCAN_CAMERA_ENABLE=0，跳过 VLM\n' >&2
   fi
+fi
+if (( DASHBOARD_ENABLED == 1 )); then
+  export SCAN_DASHBOARD_HOST="$DASHBOARD_HOST"
+  export SCAN_DASHBOARD_PORT="$DASHBOARD_PORT"
+  if ! "$SCRIPT_DIR/start_navigation_dashboard.sh"; then
+    printf '警告: 自主导航诊断页面未启动；不影响 RViz、VLM 和导航执行。\n' >&2
+  fi
+else
+  printf '已跳过自主导航诊断页面（SCAN_DASHBOARD_ENABLE=0）\n'
 fi
 printf '\n[7/8] 打开 Publish Point 路径点记录器终端\n'
 if clicked_waypoints_enabled; then

@@ -25,8 +25,6 @@ from std_msgs.msg import String
 
 class RosBridge(QObject):
     fused_image_ready = pyqtSignal(QImage)
-    hsgm_image_ready = pyqtSignal(QImage, float)
-    hsgm_meta_ready = pyqtSignal(object)
     geometry_image_ready = pyqtSignal(QImage, float)
     geometry_meta_ready = pyqtSignal(object)
 
@@ -40,18 +38,6 @@ class RosBridge(QObject):
             "/vlm_pixel_shadow/fused_local_bev",
             self.fused_image_callback,
             qos,
-        )
-        self.node.create_subscription(
-            Image,
-            "/bev_map/hsgm_image",
-            self.hsgm_image_callback,
-            qos,
-        )
-        self.node.create_subscription(
-            String,
-            "/bev_map/hsgm_meta",
-            self.hsgm_meta_callback,
-            10,
         )
         self.node.create_subscription(
             Image,
@@ -106,22 +92,6 @@ class RosBridge(QObject):
         if image is not None:
             self.fused_image_ready.emit(image)
 
-    def hsgm_image_callback(self, message):
-        image = self._to_qimage(message)
-        if image is not None:
-            stamp = (
-                float(message.header.stamp.sec)
-                + float(message.header.stamp.nanosec) * 1e-9
-            )
-            self.hsgm_image_ready.emit(image, stamp)
-
-    def hsgm_meta_callback(self, message):
-        try:
-            meta = json.loads(message.data)
-        except (TypeError, ValueError):
-            return
-        self.hsgm_meta_ready.emit(meta)
-
     def geometry_image_callback(self, message):
         image = self._to_qimage(message)
         if image is not None:
@@ -166,10 +136,6 @@ class BevView(QGraphicsView):
         self.pixmap_item = QGraphicsPixmapItem()
         self.scene.addItem(self.pixmap_item)
         self.fused_image = None
-        self.hsgm_image = None
-        self.hsgm_meta = None
-        self.hsgm_image_stamp = None
-        self.hsgm_meta_by_stamp = {}
         self.geometry_image = None
         self.geometry_meta = None
         self.geometry_image_stamp = None
@@ -179,7 +145,6 @@ class BevView(QGraphicsView):
         self.view_mode = "fused_local"
         self.modes = (
             "fused_local",
-            "hsgm",
             "global_geometry",
         )
         self.first_frame = True
@@ -189,38 +154,19 @@ class BevView(QGraphicsView):
         mode = {
             "fused_local": "Fused Local BEV",
             "global_geometry": "Geometric Global BEV",
-            "hsgm": "Semantic-Geometric Global BEV",
         }[self.view_mode]
         if self.view_mode == "fused_local":
-            shortcut = "M: Semantic-Geometric"
-        elif self.view_mode == "hsgm":
-            shortcut = "M: Fused Local"
+            shortcut = "M: Geometric Global"
         else:
-            shortcut = "M: Fused/Semantic-Geometric"
+            shortcut = "M: Fused Local"
         self.setWindowTitle(
-            "%s - %s / 1-3 modes / wheel zoom" % (mode, shortcut)
+            "%s - %s / 1-2 modes / wheel zoom" % (mode, shortcut)
         )
 
     def set_fused_image(self, qimage):
         self.fused_image = qimage
         if self.view_mode == "fused_local":
             self.display_current()
-
-    def set_hsgm_image(self, qimage, stamp):
-        self.hsgm_image = qimage
-        self.hsgm_image_stamp = stamp
-        self.hsgm_meta = self.hsgm_meta_by_stamp.get(stamp)
-        if self.view_mode == "hsgm":
-            self.display_current()
-
-    def set_hsgm_meta(self, meta):
-        stamp = float(meta.get("stamp", 0.0))
-        self.hsgm_meta_by_stamp[stamp] = meta
-        if self.hsgm_image_stamp == stamp:
-            self.hsgm_meta = meta
-        if len(self.hsgm_meta_by_stamp) > 30:
-            for key in sorted(self.hsgm_meta_by_stamp)[:-20]:
-                self.hsgm_meta_by_stamp.pop(key, None)
 
     def set_geometry_image(self, qimage, stamp):
         self.geometry_image = qimage
@@ -242,7 +188,6 @@ class BevView(QGraphicsView):
         images = {
             "fused_local": self.fused_image,
             "global_geometry": self.geometry_image,
-            "hsgm": self.hsgm_image,
         }
         image = images.get(self.view_mode)
         if image is None:
@@ -269,21 +214,17 @@ class BevView(QGraphicsView):
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
         if (
-            self.view_mode in ("global_geometry", "hsgm")
+            self.view_mode == "global_geometry"
             and self.press_position is not None
             and (event.pos() - self.press_position).manhattanLength() <= 4
         ):
             self.select_global_goal(event.pos())
 
     def select_global_goal(self, view_position):
-        if self.view_mode == "global_geometry":
-            meta = self.geometry_meta
-            image = self.geometry_image
-        elif self.view_mode == "hsgm":
-            meta = self.hsgm_meta
-            image = self.hsgm_image
-        else:
+        if self.view_mode != "global_geometry":
             return
+        meta = self.geometry_meta
+        image = self.geometry_image
         if meta is None or self.pixmap_item.pixmap().isNull():
             return
         scene_point = self.mapToScene(view_position)
@@ -333,7 +274,6 @@ class BevView(QGraphicsView):
         self.clicked_global_goal.emit(world_x, world_y)
         target_name = {
             "global_geometry": "Geometric Global BEV",
-            "hsgm": "Semantic-Geometric Global BEV",
         }.get(self.view_mode, "Global")
         self.setWindowTitle(
             "%s Target [%.2f, %.2f]  M toggle"
@@ -347,7 +287,7 @@ class BevView(QGraphicsView):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_M:
             if self.view_mode == "fused_local":
-                self.view_mode = "hsgm"
+                self.view_mode = "global_geometry"
             else:
                 self.view_mode = "fused_local"
             self.first_frame = True
@@ -383,8 +323,6 @@ def main():
     view = BevView()
     bridge = RosBridge()
     bridge.fused_image_ready.connect(view.set_fused_image)
-    bridge.hsgm_image_ready.connect(view.set_hsgm_image)
-    bridge.hsgm_meta_ready.connect(view.set_hsgm_meta)
     bridge.geometry_image_ready.connect(view.set_geometry_image)
     bridge.geometry_meta_ready.connect(view.set_geometry_meta)
     view.clicked_global_goal.connect(bridge.publish_global_goal)

@@ -75,6 +75,8 @@ AGENT_HISTORY_REPEAT_RADIUS=${SCAN_AGENT_HISTORY_REPEAT_RADIUS:-1.0}
 AGENT_GOAL_REACHED_RADIUS=${SCAN_AGENT_GOAL_REACHED_RADIUS:-0.75}
 AGENT_RETURN_START_ACCEPT_RADIUS=${SCAN_AGENT_RETURN_START_ACCEPT_RADIUS:-1.8}
 AGENT_STALL_REPLAN_SECONDS=${SCAN_AGENT_STALL_REPLAN_SECONDS:-12.0}
+AGENT_RECOVERY_GRACE_SECONDS=${SCAN_AGENT_RECOVERY_GRACE_SECONDS:-12.0}
+AGENT_ALLOW_GLOBAL_ROUTE_FALLBACK=${SCAN_AGENT_ALLOW_GLOBAL_ROUTE_FALLBACK:-0}
 AGENT_MAX_CONSECUTIVE_ROTATIONS=${SCAN_AGENT_MAX_CONSECUTIVE_ROTATIONS:-1}
 AGENT_MAX_CONSECUTIVE_ROTATION_DEG=${SCAN_AGENT_MAX_CONSECUTIVE_ROTATION_DEG:-120}
 GLOBAL_PLAN_ROBOT_RADIUS=${SCAN_GLOBAL_PLAN_ROBOT_RADIUS:-0.12}
@@ -254,6 +256,7 @@ launcher=(
   --agent-goal-reached-radius-m "$AGENT_GOAL_REACHED_RADIUS"
   --agent-return-start-accept-radius-m "$AGENT_RETURN_START_ACCEPT_RADIUS"
   --agent-stall-replan-seconds "$AGENT_STALL_REPLAN_SECONDS"
+  --agent-recovery-grace-seconds "$AGENT_RECOVERY_GRACE_SECONDS"
   --agent-max-consecutive-rotations "$AGENT_MAX_CONSECUTIVE_ROTATIONS"
   --agent-max-consecutive-rotation-deg "$AGENT_MAX_CONSECUTIVE_ROTATION_DEG"
   --global-plan-robot-radius-m "$GLOBAL_PLAN_ROBOT_RADIUS"
@@ -292,6 +295,9 @@ if [[ "$DRIVE" != "0" ]]; then
 fi
 if [[ "$AUTO_SELECT" == "1" ]]; then
   launcher+=(--auto-select)
+fi
+if [[ "$AGENT_ALLOW_GLOBAL_ROUTE_FALLBACK" == "1" ]]; then
+  launcher+=(--agent-allow-global-route-fallback)
 fi
 launcher_command=$(printf '%q ' "${launcher[@]}")
 setsid -f bash -c \
@@ -342,8 +348,10 @@ printf '候选稳定跟踪: 当前安全栅格确认时可保持 %s 秒；新候
 printf '自主探索旋转预算: 同位置最多连续旋转 %s 次、累计 %s 度；超限后强制选择安全探索路线\n' \
   "$AGENT_MAX_CONSECUTIVE_ROTATIONS" \
   "$AGENT_MAX_CONSECUTIVE_ROTATION_DEG"
-printf '全局 BEV A* 机器人半径: %s 米（路线优先建议；历史图缺路时交 SCAN 局部规划）\n' \
+printf '全局 BEV A* 机器人半径: %s 米（自主选点要求全局路线连通；默认禁止无路线回退）\n' \
   "$GLOBAL_PLAN_ROBOT_RADIUS"
+printf 'SCAN 恢复保护: 收到 recovery_backup 后暂缓停滞判定 %s 秒\n' \
+  "$AGENT_RECOVERY_GRACE_SECONDS"
 printf '物体检测数据: %s\n' "$DETECTION_URL"
 printf 'BEV 语义置信度阈值: %s\n' "$SEMANTIC_MIN_CONFIDENCE"
 printf '相机显示宽度: %s px\n' "$DISPLAY_IMAGE_WIDTH"
