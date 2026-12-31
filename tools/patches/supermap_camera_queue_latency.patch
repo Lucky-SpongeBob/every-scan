@@ -1,112 +1,119 @@
 diff --git a/camera_net/sender/camera_net_sender.cpp b/camera_net/sender/camera_net_sender.cpp
-index 3c92c0c..3672ef3 100644
+index aeeae0b..3123615 100644
 --- a/camera_net/sender/camera_net_sender.cpp
 +++ b/camera_net/sender/camera_net_sender.cpp
-@@ -202,27 +202,49 @@ public:
+@@ -313,7 +313,8 @@ public:
      }
  
  private:
--    static constexpr size_t kMaxQueuedBytes = 32 * 1024 * 1024;
-+    using QueueClock = std::chrono::steady_clock;
-+
-+    struct QueuedPacket {
-+        std::vector<uint8_t> bytes;
-+        QueueClock::time_point enqueued_at;
-+    };
-+
-+    static constexpr size_t kMaxQueuedBytes = 2 * 1024 * 1024;
-+    static constexpr auto kMaxQueueAge = std::chrono::milliseconds(500);
+-    static constexpr size_t kMaxQueuedBytes = 512 * 1024;
++    static constexpr size_t kDefaultMaxQueuedBytes = 512 * 1024;
++    static constexpr int64_t kDefaultTargetBitsPerSecond = 8'000'000;
+     static constexpr auto kHelloInterval = std::chrono::seconds(1);
  
-     uint64_t next_sequence() { return sequence_.fetch_add(1); }
- 
-+    void drop_packet_locked() {
-+        queued_bytes_ -= queue_.front().bytes.size();
-+        queue_.pop_front();
-+        ++queue_drops_;
-+        if (queue_drops_ == 1 || queue_drops_ % 30 == 0) {
-+            std::cerr << "Latency guard dropped stale camera backlog "
-+                      << queue_drops_ << " packet(s)" << std::endl;
-+        }
-+    }
-+
-+    void drop_expired_locked(QueueClock::time_point now) {
-+        while (!queue_.empty() &&
-+               now - queue_.front().enqueued_at > kMaxQueueAge) {
-+            drop_packet_locked();
-+        }
-+    }
-+
-     void enqueue(std::vector<uint8_t> packet) {
+     static std::vector<uint8_t> encode_hello_packet(
+@@ -335,10 +336,10 @@ private:
+     void enqueue(std::vector<uint8_t> packet, bool keyframe) {
          {
              std::lock_guard<std::mutex> lock(queue_mutex_);
-             if (!connected_) {
-                 return;
-             }
+-            if (packet.size() > kMaxQueuedBytes) return;
++            if (packet.size() > max_queued_bytes_) return;
+             if (queue_paused_ && !keyframe) return;
+             if (keyframe) queue_paused_ = false;
 -            if (queued_bytes_ + packet.size() > kMaxQueuedBytes) {
--                queue_.clear();
--                queued_bytes_ = 0;
--                ++queue_drops_;
--                if (queue_drops_ == 1 || queue_drops_ % 30 == 0) {
--                    std::cerr << "Network queue overflow; dropped "
--                              << queue_drops_ << " backlog(s)" << std::endl;
--                }
-+            const auto now = QueueClock::now();
-+            drop_expired_locked(now);
-+            while (!queue_.empty() &&
-+                   queued_bytes_ + packet.size() > kMaxQueuedBytes) {
-+                drop_packet_locked();
-             }
-             queued_bytes_ += packet.size();
--            queue_.push_back(std::move(packet));
-+            queue_.push_back({std::move(packet), now});
-         }
-         queue_cv_.notify_one();
++            if (queued_bytes_ + packet.size() > max_queued_bytes_) {
+                 queue_.clear();
+                 queued_bytes_ = 0;
+                 queue_paused_ = true;
+@@ -382,6 +383,19 @@ private:
+         return true;
      }
-@@ -261,6 +283,22 @@ private:
-         const int enabled = 1;
-         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
-         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
-+        const int send_buffer_bytes = 64 * 1024;
-+        setsockopt(
-+            fd,
-+            SOL_SOCKET,
-+            SO_SNDBUF,
-+            &send_buffer_bytes,
-+            sizeof(send_buffer_bytes));
-+#ifdef TCP_NOTSENT_LOWAT
-+        const uint32_t not_sent_lowat = 32 * 1024;
-+        setsockopt(
-+            fd,
-+            IPPROTO_TCP,
-+            TCP_NOTSENT_LOWAT,
-+            &not_sent_lowat,
-+            sizeof(not_sent_lowat));
-+#endif
- #ifdef TCP_KEEPIDLE
-         const int keep_idle = 3;
-         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
-@@ -331,11 +369,13 @@ private:
-                     if (!running || !connected_) {
-                         break;
-                     }
-+                    const auto now = QueueClock::now();
-+                    drop_expired_locked(now);
-                     if (queue_.empty()) {
-                         continue;
-                     }
--                    queued_bytes_ -= queue_.front().size();
--                    packet = std::move(queue_.front());
-+                    queued_bytes_ -= queue_.front().bytes.size();
-+                    packet = std::move(queue_.front().bytes);
-                     queue_.pop_front();
-                 }
-                 if (!send_all(fd, packet.data(), packet.size())) {
-@@ -361,7 +401,7 @@ private:
-     std::thread worker_;
-     std::mutex queue_mutex_;
+ 
++    void pace_datagram(size_t size) {
++        const int64_t bits = static_cast<int64_t>(size) * 8;
++        const int64_t delay_ns =
++            (bits * 1'000'000'000LL + target_bits_per_second_ - 1) /
++            target_bits_per_second_;
++        const auto now = std::chrono::steady_clock::now();
++        if (next_send_time_ < now) {
++            next_send_time_ = now;
++        }
++        std::this_thread::sleep_until(next_send_time_);
++        next_send_time_ += std::chrono::nanoseconds(delay_ns);
++    }
++
+     bool send_packet(
+         int fd,
+         const sockaddr_storage& peer,
+@@ -396,11 +410,6 @@ private:
+                        camera_net::udp::kChunkSize>
+             datagram{};
+         const uint64_t packet_id = next_packet_id();
+-        const auto started = std::chrono::steady_clock::now();
+-        constexpr int64_t kTargetBitsPerSecond = 30'000'000;
+-        const int64_t chunk_ns =
+-            (camera_net::udp::kHeaderSize + camera_net::udp::kChunkSize) *
+-            8'000'000'000LL / kTargetBitsPerSecond;
+         for (size_t index = 0; index < count; ++index) {
+             const size_t offset = index * camera_net::udp::kChunkSize;
+             const size_t chunk_size = std::min(
+@@ -415,6 +424,7 @@ private:
+                 packet.data() + offset,
+                 chunk_size,
+                 datagram.data() + camera_net::udp::kHeaderSize);
++            pace_datagram(camera_net::udp::kHeaderSize + chunk_size);
+             ssize_t sent = -1;
+             do {
+                 sent = sendto(
+@@ -428,10 +438,6 @@ private:
+             if (sent != static_cast<ssize_t>(
+                             camera_net::udp::kHeaderSize + chunk_size))
+                 return false;
+-            if ((index + 1) % 8 == 0 && index + 1 < count)
+-                std::this_thread::sleep_until(
+-                    started + std::chrono::nanoseconds(
+-                                  chunk_ns * (index + 1)));
+         }
+         return true;
+     }
+@@ -441,7 +447,9 @@ private:
+         sockaddr_storage peer{};
+         socklen_t peer_size = 0;
+         std::cerr << "Streaming to stitcher host " << host_ << ":"
+-                  << port_ << " over UDP" << std::endl;
++                  << port_ << " over UDP, paced at "
++                  << target_bits_per_second_ / 1000 << " kbit/s, queue limit "
++                  << max_queued_bytes_ / 1024 << " KiB" << std::endl;
+         while (running) {
+             if (fd < 0 && !open_socket(fd, peer, peer_size)) {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
+@@ -473,6 +481,7 @@ private:
+             }
+             if (fd >= 0) close(fd);
+             fd = -1;
++            next_send_time_ = std::chrono::steady_clock::now();
+             if (running)
+                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+         }
+@@ -486,6 +495,21 @@ private:
      std::condition_variable queue_cv_;
--    std::deque<std::vector<uint8_t>> queue_;
-+    std::deque<QueuedPacket> queue_;
+     std::deque<std::vector<uint8_t>> queue_;
      size_t queued_bytes_ = 0;
-     bool connected_ = false;
++    const size_t max_queued_bytes_ = [] {
++        const int value = env_int(
++            "CAMERA_NET_QUEUE_BYTES",
++            static_cast<int>(kDefaultMaxQueuedBytes));
++        return static_cast<size_t>(std::clamp(
++            value, 64 * 1024, 8 * 1024 * 1024));
++    }();
++    const int64_t target_bits_per_second_ = [] {
++        const int value = env_int(
++            "CAMERA_NET_UDP_BITRATE_BPS",
++            static_cast<int>(kDefaultTargetBitsPerSecond));
++        return static_cast<int64_t>(std::clamp(
++            value, 1'000'000, 30'000'000));
++    }();
++    std::chrono::steady_clock::time_point next_send_time_{};
+     bool queue_paused_ = false;
      uint64_t queue_drops_ = 0;
+     std::atomic<uint64_t> sequence_{1};

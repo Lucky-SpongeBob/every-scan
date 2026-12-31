@@ -357,6 +357,7 @@ class ImageEncoder(object):
             "front_overlay",
             "panorama_overlay",
             "geometric_map",
+            "topology_overlay",
             "front_overlay",
             "panorama_overlay",
         )
@@ -616,6 +617,17 @@ class NavigationDashboardNode(Node):
             "geometric_map",
             map_image_qos,
         )
+        self._subscribe_image(
+            args.topology_overlay_topic,
+            "topology_overlay",
+            image_qos,
+        )
+        self.create_subscription(
+            String,
+            args.topology_summary_topic,
+            self._topology_summary_callback,
+            10,
+        )
         self.create_subscription(
             String,
             args.decision_events_topic,
@@ -750,6 +762,10 @@ class NavigationDashboardNode(Node):
         payload = parse_json_object(message.data)
         self.state.ingest_map_meta("geometric", payload)
 
+    def _topology_summary_callback(self, message):
+        payload = parse_json_object(message.data)
+        self.state.ingest_topology_summary(payload)
+
     def _bev_plan_status_callback(self, message):
         payload = parse_json_object(message.data)
         self.state.ingest_bev_plan_status(payload)
@@ -825,6 +841,8 @@ class NavigationDashboardNode(Node):
         advance = self.state.advance_bev_navigation(
             float(pose.position.x),
             float(pose.position.y),
+            linear_speed=linear_speed,
+            yaw_rate=float(twist.angular.z),
         )
         next_xy = advance.get("next_xy")
         if next_xy:
@@ -1322,6 +1340,14 @@ def build_parser():
     parser.add_argument(
         "--geometric-map-topic",
         default="/bev_map/hsgm_geometry_image",
+    )
+    parser.add_argument(
+        "--topology-overlay-topic",
+        default="/semantic_topology/overlay",
+    )
+    parser.add_argument(
+        "--topology-summary-topic",
+        default="/semantic_topology/summary",
     )
     parser.add_argument(
         "--decision-events-topic",

@@ -167,6 +167,22 @@ A4000 全景流
   净空和间隔约束），并额外要求靠近未知边界；两组编号、来源和图形明确区分。
 - `bev_astar.py` 在全局 BEV 道路掩膜上搜索、拆解和校验全局路线；真正执行
   前仍由 SCAN 重新规划和碰撞检查。
+- `semantic_topology/` 是会话级只读语义拓扑记忆。纯 Python 包先把移动
+  几何安全视口累计成世界坐标对齐的 `SessionGlobalBEV`，再提取
+  room/corridor/portal/junction/object，维护跨 revision 稳定节点和软连通边，
+  并为已知目标与未知探索生成高层路线。离开当前视口不会擦除历史，单帧
+  `unknown` 也不能覆盖已确认区域；通行类型变化需要连续确认。符号边不拥有
+  通行权；每段路线必须由 `verify_topology_plan()` 用当前机器人连通 BEV
+  再次运行生产 BEV A*。主计划失效时，`fallback.py` 从当前几何 BEV 生成
+  `F#` 并逐点执行同一 BEV A*，输出只读保底计划。独立
+  `semantic_topology_observer.py` 已接入实时
+  `/bev_map/global_safety_image`、`/bev_map/global_meta` 和
+  `/vlm_pixel_shadow/semantic_objects`，默认每 3 秒把 256×256 视口合并到
+  最大 320×320、0.08 m/像素的会话画布后进行只读观察；只发布
+  `/semantic_topology/shadow_status`、`summary` 和 `overlay`，并写入有界
+  JSONL。记录包含 `fallback_plan`、节点的当前视口状态和运行时稳定性统计。
+  它不发布 `/cmd_vel` 或 SCAN 目标，不能改变运动控制。详细接口和安全边界见
+  [`SEMANTIC_TOPOLOGY.md`](SEMANTIC_TOPOLOGY.md)。
 - 全景绿色路面投影只叠加在几何图上，不修改占据、障碍、A* 连通性或 SCAN
   安全掩膜。
 
@@ -178,15 +194,20 @@ A4000 全景流
 状态机。
 
 自主导航任务舱是独立工作站节点 `tools/navigation_dashboard.py`。它订阅前置
-相机、全景、几何全局地图、VLM 状态/决策、电量、里程计、SCAN 状态和 BEV
+相机、全景、几何全局地图、只读语义拓扑、VLM 状态/决策、电量、里程计、SCAN 状态和 BEV
 规划话题，通过仅监听本机回环地址的标准库 HTTP 服务展示当前执行阶段、
-七步 Workflow、VLM 决策输入/输出以及三路只读观测。桌面端参考 Astra 组织为
-固定单屏双栏：左侧是放大的当前阶段、Workflow 和三路观测，右侧是 VLM
+七步 Workflow、VLM 决策输入/输出以及四路只读观测。桌面端参考 Astra 组织为
+固定单屏双栏：左侧是放大的当前阶段、Workflow 和四路观测，右侧是 VLM
 输入、输出和固定输入栏。页面不再显示几何-语义地图、电量、位姿、子任务
 列表或历史时间线；后端仍保留这些控制与诊断状态。页面只向 `/api/action` 发送
 `mission_start` 与 `task_cancel`；不会发布 `/cmd_vel`，也不替代 SCAN 的
 轨迹规划和最终碰撞检查。写接口要求 `application/json` 并拒绝跨站浏览器
 `Origin`。
+语义拓扑观察图来自 `/semantic_topology/overlay`，不放入 RViz；独立 BEV
+查看器用 `1/2/3` 在融合局部 BEV、几何全局 BEV和语义拓扑间切换。网页同时读取
+`/semantic_topology/summary`，只显示当前区域、节点数量、探索路线和当前
+BEV A* 验证结果；主拓扑不可用时显示已验证的安全前沿 `F#`。它明确标记为
+“并行观察”和只读，不提供选点或运动控制入口。
 VLM 节点把指令拆解、停稳门控通过、模型请求、程序校验拒绝、异常类型、
 BEV 路线航点、SCAN 目标发布、子任务验证、完成与取消写入结构化
 `/vlm_pixel_shadow/decision_events`；旧有的 `vlm_reasoning` 和状态协议继续

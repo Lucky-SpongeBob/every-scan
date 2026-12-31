@@ -3926,8 +3926,10 @@ def build_bev_global_route_queue(
     final_xy,
     *,
     minimum_spacing_m=0.25,
+    minimum_segment_m=0.8,
+    turn_angle_rad=math.radians(20.0),
 ):
-    """Build sequential SCAN goals from a Geometric Global BEV A* route."""
+    """Build sequential SCAN goals while merging dense straight sections."""
     try:
         current_x, current_y = (
             float(current_xy[0]),
@@ -3950,7 +3952,7 @@ def build_bev_global_route_queue(
     ):
         return []
     spacing = max(0.0, float(minimum_spacing_m))
-    result = []
+    candidates = []
     for raw in waypoints or []:
         try:
             point = (float(raw[0]), float(raw[1]))
@@ -3969,15 +3971,68 @@ def build_bev_global_route_queue(
             < spacing
         ):
             continue
-        if result and (
+        if candidates and (
             math.hypot(
-                point[0] - result[-1][0],
-                point[1] - result[-1][1],
+                point[0] - candidates[-1][0],
+                point[1] - candidates[-1][1],
             )
             < spacing
         ):
             continue
-        result.append(point)
+        candidates.append(point)
+
+    def turn_angle(previous, current, following):
+        incoming = (
+            current[0] - previous[0],
+            current[1] - previous[1],
+        )
+        outgoing = (
+            following[0] - current[0],
+            following[1] - current[1],
+        )
+        incoming_length = math.hypot(
+            incoming[0],
+            incoming[1],
+        )
+        outgoing_length = math.hypot(
+            outgoing[0],
+            outgoing[1],
+        )
+        if incoming_length <= 1e-9 or outgoing_length <= 1e-9:
+            return 0.0
+        cosine = (
+            incoming[0] * outgoing[0]
+            + incoming[1] * outgoing[1]
+        ) / (incoming_length * outgoing_length)
+        return math.acos(max(-1.0, min(1.0, cosine)))
+
+    segment_limit = max(0.0, float(minimum_segment_m))
+    turn_limit = max(0.0, float(turn_angle_rad))
+    result = []
+    for index, point in enumerate(candidates):
+        if not result:
+            result.append(point)
+            continue
+        segment = math.hypot(
+            point[0] - result[-1][0],
+            point[1] - result[-1][1],
+        )
+        if index + 1 < len(candidates):
+            following = candidates[index + 1]
+        elif math.hypot(
+            point[0] - final_x,
+            point[1] - final_y,
+        ) > 1e-9:
+            following = (final_x, final_y)
+        else:
+            following = point
+        turn = turn_angle(
+            result[-1],
+            point,
+            following,
+        )
+        if segment >= segment_limit or turn >= turn_limit:
+            result.append(point)
     if not result or (
         math.hypot(
             result[-1][0] - final_x,
@@ -4416,6 +4471,7 @@ class VlmPixelShadow(Node):
         self.bev_global_route_queue = deque()
         self.bev_global_route_total = 0
         self.bev_global_route_index = 0
+        self.bev_global_route_active_waypoint = None
         self.auto_active = False
         self.auto_phase = "idle"
         self.auto_action_started_at = 0.0
@@ -12541,6 +12597,7 @@ class VlmPixelShadow(Node):
             route.clear()
         self.bev_global_route_total = 0
         self.bev_global_route_index = 0
+        self.bev_global_route_active_waypoint = None
 
     def start_auto_mode(self, instruction, subtasks=None):
         if not self.args.drive:
@@ -13227,6 +13284,12 @@ class VlmPixelShadow(Node):
             started_at = self.auto_action_started_at
             rotation_active = self.rotation_active
             backup_active = self.backup_active
+            active_waypoint = getattr(
+                self,
+                "bev_global_route_active_waypoint",
+                None,
+            )
+            latest_odom = getattr(self, "latest_odom", None)
             recovery_guard_until = float(
                 getattr(
                     self,
@@ -13259,6 +13322,31 @@ class VlmPixelShadow(Node):
                     )
                 self.publish_auto_status(force=True)
             else:
+                route_waypoint_reached = False
+                if (
+                    action == "goal"
+                    and motion == "stationary"
+                    and stable_for >= 0.8
+                    and now - started_at >= 0.8
+                    and active_waypoint is not None
+                    and latest_odom is not None
+                ):
+                    position = latest_odom.pose.pose.position
+                    waypoint_distance = math.hypot(
+                        float(position.x) - float(active_waypoint[0]),
+                        float(position.y) - float(active_waypoint[1]),
+                    )
+                    route_waypoint_reached = waypoint_distance <= 0.45
+                if route_waypoint_reached:
+                    if self.continue_bev_global_route():
+                        return
+                    with self.lock:
+                        self.auto_phase = "waiting_stop"
+                        self.auto_message = (
+                            "自动执行：已到达当前航点，确认最终目标"
+                        )
+                    self.publish_auto_status(force=True)
+                    return
                 action_finished = (
                     now - started_at >= 0.5
                     and (
@@ -14891,6 +14979,10 @@ class VlmPixelShadow(Node):
             self.scan_recovery_guard_until = 0.0
             world_x, world_y = self.bev_global_route_queue.popleft()
             self.bev_global_route_index += 1
+            self.bev_global_route_active_waypoint = (
+                world_x,
+                world_y,
+            )
             index = self.bev_global_route_index
             total = self.bev_global_route_total
             self.auto_action = "goal"
@@ -14944,6 +15036,7 @@ class VlmPixelShadow(Node):
                 route_state.clear()
             self.bev_global_route_total = 0
             self.bev_global_route_index = 0
+            self.bev_global_route_active_waypoint = None
         global_plan = result.get("global_plan")
         route_queue = []
         if (
@@ -14966,6 +15059,11 @@ class VlmPixelShadow(Node):
                 self.bev_global_route_queue = deque(route_queue)
                 self.bev_global_route_total = route_total
                 self.bev_global_route_index = route_index
+        with self.lock:
+            self.bev_global_route_active_waypoint = (
+                publish_x,
+                publish_y,
+            )
         # A stalled-goal replan pauses the previous SCAN execution.  Release
         # that pause only when a fresh, validated goal is ready to publish.
         self.publish_execution_pause(False)

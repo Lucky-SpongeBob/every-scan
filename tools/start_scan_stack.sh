@@ -27,6 +27,7 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-1}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
+SEMANTIC_TOPOLOGY_ENABLE=${SCAN_SEMANTIC_TOPOLOGY_ENABLE:-1}
 DASHBOARD_ENABLE=${SCAN_DASHBOARD_ENABLE:-1}
 DASHBOARD_HOST=${SCAN_DASHBOARD_HOST:-127.0.0.1}
 DASHBOARD_PORT=${SCAN_DASHBOARD_PORT:-8080}
@@ -93,6 +94,13 @@ case "$VLM_ENABLE" in
   1|true|on) VLM_ENABLED=1 ;;
   0|false|off) VLM_ENABLED=0 ;;
   *) die "SCAN_VLM_ENABLE 只能是 1/0: $VLM_ENABLE" ;;
+esac
+case "$SEMANTIC_TOPOLOGY_ENABLE" in
+  1|true|on) SEMANTIC_TOPOLOGY_ENABLED=1 ;;
+  0|false|off) SEMANTIC_TOPOLOGY_ENABLED=0 ;;
+  *)
+    die "SCAN_SEMANTIC_TOPOLOGY_ENABLE 只能是 1/0: $SEMANTIC_TOPOLOGY_ENABLE"
+    ;;
 esac
 case "$DASHBOARD_ENABLE" in
   1|true|on) DASHBOARD_ENABLED=1 ;;
@@ -523,6 +531,10 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 候选点节点
+  SCAN_SEMANTIC_TOPOLOGY_ENABLE=1      1/0，默认启动只记录、不控车的语义拓扑观察
+  SCAN_SEMANTIC_TOPOLOGY_INTERVAL=3.0  并行观察重建间隔（秒）
+  SCAN_SEMANTIC_TOPOLOGY_SIZE=256      并行观察使用的方图边长
+  SCAN_SEMANTIC_TOPOLOGY_TARGET=       可选只读目标查询，仅用于诊断记录
   SCAN_DASHBOARD_ENABLE=1              1/0，是否启动网页自主导航诊断台
   SCAN_DASHBOARD_HOST=127.0.0.1        诊断页面监听地址；局域网访问设为 0.0.0.0
   SCAN_DASHBOARD_PORT=8080             诊断页面端口
@@ -788,6 +800,13 @@ if (( VLM_ENABLED == 1 )); then
   else
     printf '警告: SCAN_VLM_ENABLE=1 但 SCAN_CAMERA_ENABLE=0，跳过 VLM\n' >&2
   fi
+fi
+if (( SEMANTIC_TOPOLOGY_ENABLED == 1 )); then
+  if ! "$SCRIPT_DIR/start_semantic_topology_shadow.sh"; then
+    printf '警告: 语义拓扑并行观察未启动；不会影响现有 BEV、VLM 和导航控制。\n' >&2
+  fi
+else
+  printf '已跳过语义拓扑并行观察（SCAN_SEMANTIC_TOPOLOGY_ENABLE=0）\n'
 fi
 if (( DASHBOARD_ENABLED == 1 )); then
   export SCAN_DASHBOARD_HOST="$DASHBOARD_HOST"

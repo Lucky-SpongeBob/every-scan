@@ -1,11 +1,237 @@
 # SCAN-Planner 开发与施工记录
 
-更新日期：2026-12-30
+更新日期：2026-12-31
 
 当前有效架构和模块边界见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，
 日常构建、测试和排障入口见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)。
 本文按时间倒序保留现场改动与验证记录；旧日期条目用于追溯，不再代表当前
 接口或流程。
+
+## 2026-12-31 优化语义拓扑诊断图清晰度和标签避让
+
+- 重写 `semantic_topology/renderer.py` 的绘制顺序：先把三色几何栅格按最近
+  邻放大到目标宽度，再把走廊、边、节点、门、物体、`F#` 和文字直接绘制在
+  最终分辨率上。此前先在低分辨率图绘制再整图放大，会把文字和 3 px 线条
+  放大成模糊粗块。
+- 只给 active 节点显示标签；candidate/stale 节点降为小号空心轮廓。普通
+  走廊只给当前走廊和少量最长走廊标 `C#`，其余仍保留锚点，避免每个节点都
+  抢文字空间。房间使用 `R#`、门 `D#`、路口 `J#`、物体 `O#`。
+- 新增标签避让布局：按当前节点/房间/门/物体/`F#` 优先级依次尝试六个位置，
+  检测标签框相互重叠及遮挡其他节点；找不到安全位置时宁可不显示标签，
+  不再把文字堆在一起。当前节点额外绘制双层高亮环，候选先验边使用虚线，
+  直接连接使用深色描边加浅色实线。
+- 调整诊断色彩层级：走廊为高对比蓝色，房间为低饱和暖色填充，门为紫色、
+  路口为橙色、物体为绿色、`F#` 为橙蓝色；未知/可通行/障碍背景保持中性，
+  避免道路结构与语义节点混成同一颜色。
+- 新增同位置多标签的避让回归。分层语义拓扑专项 `42 passed`，加载
+  ROS Foxy 与工作区后 `plan_manage` 全量回归 `342 passed`；观察节点已重启，
+  浏览器当前预览为 `768×863`，标签无重叠、几何边界清晰，仍无运动发布接口。
+
+## 2026-12-31 完成分层语义拓扑第一轮可靠性加固
+
+- 观察节点新增 `/LIO/pgo/map_correction` 订阅。收到 SC-PGO 重定位修正后，
+  对同一个刚性变换执行按时间戳去重，并同时移动 `SessionGlobalBEV` 画布、
+  已确认计数、机器人位姿和语义拓扑节点；导航先验边全部退出查询等待当前
+  BEV 再确认。修正前缓存的 BEV 图像、元数据和语义物体立即清空，避免旧
+  坐标系数据再次合入新画布；观察器重启时忽略启动前的历史 retained 修正。
+- 路线验证拆为两层。`verify_topology_plan()` 只判断会话记忆中的高层路线；
+  新增 `verify_next_topology_leg()`，仅取当前实时视口内、距机器人不超过
+  `6 m` 的高层路线前缀交给生产 BEV A*。当前视口里未知、被障碍占据或超距
+  的第一个入口不会用历史自由空间放行；保底 `F#` 也改为从最新实时视口生成。
+- 拓扑提取增加图简化：短于 `0.8 m` 的走廊折叠为相邻关键节点之间的直接边，
+  度为 2 的路口按同样规则收缩；单侧门、度为 1 的路口在固定点循环中清理。
+  加固前的现场帧约含 24 个走廊、11 个路口；简化后当前帧通常输出约
+  10–12 个节点。当前会话记忆含 16 个节点、12 个 active，其中包含按
+  `12` 轮漏检迟滞保留的旧节点，避免单帧闪烁。
+- 未知目标规划不再因存在孤立房间而忽略所有可达走廊：优先使用可达房间，
+  房间候选全部不可达时继续评估走廊。会话 BEV 未知到已知仍为 2 次确认，
+  已确认通行类型反转提高为 3 次确认，减少静止场景的反复改写。
+- 新增真机地图回放夹具
+  `src/planner/plan_manage/test/fixtures/topology_live_map_20261231.npz`。回归
+  覆盖短走廊折叠、无效门/路口清理、地图修正同步移动画布与位姿、修正消息
+  四元数转换、只验证当前实时视口下一段、当前障碍否决历史路线、孤立房间
+  不遮住可达走廊，以及同一真机帧连续 30 轮静止和慢速移动回放的节点
+  ID/路线稳定。
+- 分层语义拓扑专项 `41 passed`；加载 ROS Foxy 与工作区后 `plan_manage`
+  全量回归 `341 passed`。只读观察节点已重启并核对订阅。
+  `ros2 node info` 确认它订阅 `/LIO/pgo/map_correction`，仍只发布 status、
+  summary 和 overlay，没有任何运动发布器。
+- 现场连续约 60 轮观测中，除启动首轮外拓扑路线和当前视口下一段均持续
+  验证成功，`F#` 保底只在启动首轮触发 1 次；节点 ID 保持率
+  均值约 `0.970`（包含启动确认窗口），处理耗时中位约 `0.10 s`、p95 约
+  `0.28 s`、启动首轮约 `0.55 s`。当前
+  物理环境和全局 BEV
+  仍在变化时，旧节点按漏检迟滞逐步退场，但高层路线和实际验证均使用当前帧。
+
+## 2026-12-31 修复全景 UDP 突发队列导致的高延迟
+
+- 现场复测确认 ROS 转发没有积压，瓶颈位于 Go2 到 A4000 的 Insta360 UDP
+  发送器。现网发送器虽然按协议包限制了 30 Mbit/s，但每个新包都会重新开始
+  一段限速窗口；实际全景平均发送约 4.4 Mbit/s，小视频包和陀螺/时钟包仍会
+  成簇发出。A4000 约 1 MB 接收队列偶发积压，修复前 16 秒观测中
+  `UdpRcvbufErrors` 增加约 4.7 万次，拼出的全景帧间隔最高接近 2 秒。
+- 将发送器改为所有 UDP 分片共享同一个发送时钟，默认平滑到 8 Mbit/s，
+  原有 512 KiB、溢出后等待关键帧恢复的有界队列保持不变。新增
+  `CAMERA_NET_UDP_BITRATE_BPS`（1–30 Mbit/s）和
+  `CAMERA_NET_QUEUE_BYTES`（64 KiB–8 MiB），
+  `configure_go2_panorama_sender.sh` 通过
+  `SCAN_PANORAMA_UDP_BITRATE_BPS`、`SCAN_PANORAMA_UDP_QUEUE_BYTES`
+  向前传递。
+- 源码补丁已更新为匹配现网 UDP 协议、基于 SuperMap `b820dac` 的
+  `tools/patches/supermap_camera_queue_latency.patch`；此前的 TCP 版本补丁
+  已替换，不能再用于当前镜像。修复后 ARM64 镜像已在 Go2 本机用现有
+  CameraSDK 编译并部署为 `insta360-camera-net:aarch64`，原发送端镜像保留为
+  `insta360-camera-net:aarch64-original-20261231`，旧容器也保留备份以便秒级
+  回滚。
+- 连续 31 秒实测：A4000 UDP 入包 15,546 个，`UdpRcvbufErrors` 和
+  `InErrors` 增量均为 0，9998 接收队列最大值为 0；拼接器保持
+  `status=ok/streaming=true/panorama_output_fps=7`。工作站 ROS 端采样
+  106 帧，全景源间隔离散指标从修复前的 p95 约 1.65 秒、最大约 2.02 秒
+  降到中位 `0.169 s`、p95 `0.323 s`、最大 `0.391 s`；画面年龄中位
+  `0.122 s`、p95 `0.201 s`、最大 `0.333 s`，有效约 5.9 Hz。
+- 未改动相机码率、拼接质量、分辨率或 ROS 全景发布逻辑；修复只消除发送端
+  突发脉冲，因此不牺牲接缝质量和导航带宽。当前项目、定位、里程计、双雷达、
+  SCAN、VLM 和浏览器诊断台均保持运行。
+
+## 2026-12-31 语义拓扑升级为会话级全局记忆并增加真实前沿保底
+
+- 新增 `semantic_topology/global_bev.py`。只读观察节点不再把机器人中心
+  15 米视口直接当成拓扑全集，而是把每帧 `walkable/blocked` 增量合并到
+  世界坐标对齐的 `SessionGlobalBEV`。默认 `0.08 m/像素`、最大 `320 px`；
+  画布随行驶范围扩展，超过上限时整体重采样并保持世界坐标。
+- 累计规则明确区分“当前没看到”和“确实变成障碍”：`unknown` 不擦除
+  历史，`walkable/blocked` 改变需要连续两次确认；地图 epoch 改变时清空
+  旧画布。拓扑提取改为遍历会话画布中的所有连通区域，不再只处理当前
+  机器人连通域；因此机械狗离开某区域后，历史房间、门、走廊和路线仍可
+  留在同一会话记忆中。
+- 每个拓扑节点增加 `evidence.viewport_observation`，区分
+  `in_view_walkable / in_view_unknown / in_view_blocked / out_of_view`。
+  离开当前视口只影响诊断标签，不增加漏检或删除倒计时。
+- 新增 `semantic_topology/fallback.py`。主拓扑计划无路线或未通过 BEV A*
+  时，从会话级全局 BEV 的机器人局部窗口生成几何 `F#`，逐个调用生产
+  BEV A*，并按净空、未知区接近程度、距离和实际路径长度选择保底点。
+  结果写入 `fallback_plan` 并在拓扑诊断图用橙色 `F#` 标记，仍不发布
+  运动目标。
+- 观察记录增加 `runtime_stability`，累计拓扑路线可用率、验证成功率、
+  保底成功率和相邻周期的节点 ID 保持率；`source.global_memory` 记录
+  画布尺寸、分辨率、扩展/重采样、确认和反转次数。
+- 语义拓扑仍通过 BEV 查看器 `3` 号视图查看，不在 RViz 中显示；RViz
+  只保留原有相机与地图显示。诊断网页增加已验证安全前沿 `F#` 的状态
+  展示，接口仍是只读。
+- 新增 `test_semantic_topology_global.py`，覆盖视口外历史保留、unknown
+  不擦历史、障碍变化迟滞、epoch 清理、当前视口分类、全局窗口采样、
+  跨多个移动视口累计后的“房间—门—走廊—门—房间”路线，以及 `F#`
+  经过生产 BEV A* 验证。语义拓扑、影子观察、诊断台和查看器专项
+  `60 passed`；加载 ROS Foxy 与工作区后，`plan_manage` 全量回归
+  `331 passed`。Python 编译、`pyflakes`、Node 语法、Shell 语法和
+  `git diff --check` 均通过。
+- 已重启只读观察节点和诊断台后端。现场记录保持
+  `mode=shadow_observation`、`control_impact=none`、
+  `motion_commands_published=false`；画布从零累计并成功输出已验证拓扑
+  路线，未增加任何 `/cmd_vel`、SCAN 或 BEV 目标发布接口。
+
+## 2026-12-31 将只读语义拓扑加入 RViz 和诊断网页
+
+- `default_real.rviz` 新增默认启用的 `Semantic Topology` Image 显示项，
+  订阅 `/semantic_topology/overlay`。重开 RViz 后已通过 `ros2 node info`
+  确认 `/rviz2` 同时订阅前置相机叠加、全景叠加和语义拓扑叠加三个图像话题。
+- 诊断台新增 `topology_overlay` 第四路只读图像，并订阅
+  `/semantic_topology/summary`。页面把四路观测固定为双行双列：全景和前置
+  位于左列，几何地图和语义拓扑分别位于右列上下两格；不增加任何点击或
+  运动控制入口。
+- 拓扑面板底部显示房间/走廊/门/物体数量、当前区域、探索路线节点顺序和
+  当前 BEV A* 验证状态。后端先将完整状态压缩为有界网页数据，明确保留
+  `mode=shadow_observation`、`control_impact=none` 和
+  `motion_commands_published=false`。
+- 网页后端图片轮询加入 `topology_overlay`，默认 8 秒新鲜度阈值；图像
+  编码公平队列加入一个拓扑槽位。`/api/image/topology_overlay` 已验证返回
+  JPEG，网页静态资源和 `/api/snapshot.topology` 均返回实时数据。
+- 重新安装 RViz 配置并只重启 RViz/BEV viewer 与诊断网页，没有重启定位、
+  SCAN、VLM、相机或运动桥。RViz 日志、网页日志、JavaScript 语法和页面
+  接口均无错误。
+- 语义拓扑专项增加到 `22 passed`；诊断网页、拓扑和影子观察相关回归
+  `48 passed`；加载 ROS Foxy 与工作区后，`plan_manage` 全量回归
+  `321 passed`。Python 编译、`pyflakes`、Node 语法、Shell 语法和
+  `git diff --check` 均通过。
+
+## 2026-12-31 接入实时几何 BEV 的只读拓扑并行观察
+
+- 新增纯函数 `semantic_topology/shadow.py` 和独立 ROS 节点
+  `scripts/semantic_topology_observer.py`。观察节点订阅无机器狗/路径叠加的
+  `/bev_map/global_safety_image`、`/bev_map/global_meta` 以及现有
+  `/vlm_pixel_shadow/semantic_objects`；根据全局元数据恢复 center、地图范围、
+  revision、位姿和重置 epoch，默认把 640 px 实时安全图按最近邻降到 256 px
+  后交给拓扑 MVP。
+- 并行观察默认每 `3.0 s` 更新一次，业务发布接口只有
+  `/semantic_topology/shadow_status`、`/semantic_topology/summary` 和
+  `/semantic_topology/overlay`。节点没有任何 `/cmd_vel`、SCAN 目标、BEV
+  plan request 或运动 Action 发布器；记录中固定写入
+  `mode=shadow_observation`、`control_impact=none` 和
+  `motion_commands_published=false`。
+- 新增只读诊断话题 `/semantic_topology/shadow_query`。输入自然语言目标只改变
+  影子记录中的目标查询和探索排序，不发送导航目标。记录包含完整拓扑、
+  紧凑摘要、未知探索候选、已知目标候选，以及二者分别经当前 BEV A*
+  重新验证的路径/结果。
+- 观察结果写入
+  `/tmp/scan_planner_local_logs/semantic_topology_shadow.jsonl`，单文件默认达到
+  `5 MB` 后轮换为 `.1`；最新记录原子更新到
+  `/tmp/scan_planner_local_logs/semantic_topology_shadow_latest.json`。
+- 新增 `tools/start_semantic_topology_shadow.sh`，并接入
+  `start_scan_stack.sh` 和 `stop_scan_stack.sh`。完整启动默认启用；
+  `SCAN_SEMANTIC_TOPOLOGY_ENABLE=0` 可关闭。周期和栅格尺寸可通过
+  `SCAN_SEMANTIC_TOPOLOGY_INTERVAL`、`SCAN_SEMANTIC_TOPOLOGY_SIZE` 调整。
+- 在不重启原有定位、SCAN、相机、BEV 或 VLM 的情况下完成现场只读接入。
+  实测输入安全图为 `640×640`，处理栅格 `256×256`、分辨率
+  `0.0586 m/格`；单轮拓扑、规划、当前 BEV A* 和叠层总耗时约
+  `164～235 ms`，3 秒周期下进程均值约 `7.6%` 单核。`ros2 node info` 确认
+  三个业务发布器均为拓扑状态/摘要/图像；观察运行期间没有运动目标发布。
+- 新增 `test_semantic_topology_shadow.py` 5 项回归，覆盖安全三色栅格解码、
+  中心/范围/revision/epoch 恢复、只读安全声明、JSONL 轮换与原子最新记录、
+  语义对象摘要；已有拓扑专项合计 `21 passed`。加载 ROS Foxy 和工作区后，
+  `plan_manage` 全量回归 `319 passed`。Python 编译、`pyflakes`、Shell
+  语法和 `git diff --check` 均通过。
+
+## 2026-12-31 完成第一轮离线语义拓扑记忆 MVP
+
+- 新增独立、无 ROS 依赖的 `scripts/semantic_topology/` 包，不向已经很大
+  的 `vlm_pixel_shadow.py` 增加图逻辑，也不订阅或发布任何运动控制话题。
+  模块拆分为 schema、extractor、memory、planner、verification、renderer
+  和现有 BEV 观察 adapter。
+- 从几何全局 BEV 清洗后的机器人可达自由空间提取稳定几何节点：
+  `room`、`corridor`、`junction` 和 `portal`。房间使用距离变换 clearance
+  basin、形态开运算、面积/纵横比/凸包实心率过滤，避免把 T 形或十字路口
+  误认成房间；走廊使用稀疏骨架分段，度为 2 的内部点不保留为节点；门在
+  房间边界和通行瓶颈附近提取，记录估计宽度、方向及访问状态。
+- 新几何节点先标为 `candidate`，跨地图 revision 连续确认后才进入
+  `active`。短时漏检累计到阈值后只标 `stale`；节点 ID 依据类型、中心、
+  房间包围盒或走廊端点跨 revision 继承。某条导航边在最新 revision 未
+  再次观察到时立即要求重新验证，不继续参与查询。
+- 物体沿用现有 `world_xyz/target_xyz/position` 和类别、置信度、来源字段。
+  同帧同类且空间接近的重复检测先合并；单个低置信度结果不建稳定节点，
+  VLM 确认或重复观测后才激活。物体经房间区域或小邻域吸附建立
+  `contains` 关系，保存安全观察点，不把物体实体中心当运动目标。
+- 已知目标查询沿目标物体所属房间生成
+  `room → portal → corridor → … → room` 高层路线；机器人已经在目标房间时
+  直接返回 `already_in_target_room`。未知目标查询综合未知空间邻接比例、
+  探索状态、访问次数、拓扑距离和可配置/累计的物体共现先验，最多返回
+  安全上限内的候选区域，并保留安全前沿作为后续接入兜底。
+- 新增 `verify_topology_plan()`：把机器人当前连通 BEV 转回生产
+  `bev_astar.plan_bev_path()` 的坐标约定，对高层路线中的每段锚点和目标
+  安全观察点重新运行 A*。符号图本身不授予可通行权；当前 BEV 改变后，旧
+  拓扑路线会被拒绝并返回具体失败节点。
+- 新增地图修正接口：刚性变换世界锚点、轮廓和物体观察点，保留稳定 ID，
+  同时撤销所有需要重新验证的导航边。门被外部标记为 `blocked` 时也会使
+  关联边退出查询。
+- 新增诊断叠层、紧凑 VLM 摘要、严格 JSON 序列化和
+  `geometric_masks/geometric_meta` adapter。第一轮只完成数据闭环、当前
+  BEV 复核和离线测试，尚未接入 VLM 提示词、网页、ROS 节点或 SCAN 控制。
+- 新增 `test_semantic_topology.py` 16 项回归，覆盖房间—门—走廊—门—房间、
+  T 形路口、长走廊、稳定 ID、物体合并、已知目标和未知探索、未知空间
+  信息增益、临时堵路后的立即撤销与恢复、门阻塞、地图修正、当前 BEV A*
+  拒绝过期路线、adapter、渲染和严格 JSON。专项 `16 passed`；加载 ROS
+  Foxy 与本项目 `install/setup.bash` 后，`plan_manage` 全量回归
+  `314 passed`。详细接口与使用方式见
+  [`docs/SEMANTIC_TOPOLOGY.md`](docs/SEMANTIC_TOPOLOGY.md)。
 
 ## 2026-12-30 修复 VLM 决策消失并精简网页决策面板
 

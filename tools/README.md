@@ -337,9 +337,20 @@ the shim and passes the bounded value by default. Override
 different `PANORAMA_UDP_RCVBUF_BYTES`, then recreate the container. Do not
 restore the old fixed 4 MB queue as a normal setting.
 
-The Go2 SuperMap sender source has the latency guard from
-`tools/patches/supermap_camera_queue_latency.patch`, bounding queued packets to
-500 ms or 2 MB so navigation traffic is not starved during congestion.
+The deployed Go2 sender is based on the UDP implementation in SuperMap commit
+`b820dac`. Its original per-packet limiter allowed every new packet to start a
+fresh 30 Mbit/s pacing window, so short video packets and control packets were
+still emitted in bursts even though the averaged panorama stream was only
+about 4.4 Mbit/s. A4000 dropped those bursts into its UDP receive buffer,
+sometimes leaving multi-second gaps between stitched frames.
+
+`tools/patches/supermap_camera_queue_latency.patch` replaces that behavior with
+one deadline shared by every UDP datagram. The default is 8 Mbit/s with the
+existing 512 KiB queue bound; both values can be changed with the Go2
+container variables `CAMERA_NET_UDP_BITRATE_BPS` (1–30 Mbit/s) and
+`CAMERA_NET_QUEUE_BYTES` (64 KiB–8 MiB). The workstation configuration script
+forwards its `SCAN_PANORAMA_UDP_BITRATE_BPS` and
+`SCAN_PANORAMA_UDP_QUEUE_BYTES` settings when it recreates the sender.
 
 The VLM control panel has one fixed navigation mode, `自主导航`; the former
 manual `前视相机`, `Geometric Global BEV`, `全景相机`, and

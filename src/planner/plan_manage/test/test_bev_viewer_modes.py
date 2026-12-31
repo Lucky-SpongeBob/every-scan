@@ -21,7 +21,7 @@ def _application():
     return QApplication.instance() or QApplication([])
 
 
-def test_m_toggles_between_fused_local_and_geometric_global():
+def test_number_keys_switch_fused_geometry_and_semantic_topology():
     app = _application()
     view = BevView()
     view.show()
@@ -29,16 +29,19 @@ def test_m_toggles_between_fused_local_and_geometric_global():
 
     assert view.view_mode == "fused_local"
 
-    QTest.keyClick(view, Qt.Key_M)
+    QTest.keyClick(view, Qt.Key_2)
     assert view.view_mode == "global_geometry"
 
-    QTest.keyClick(view, Qt.Key_M)
+    QTest.keyClick(view, Qt.Key_3)
+    assert view.view_mode == "semantic_topology"
+
+    QTest.keyClick(view, Qt.Key_1)
     assert view.view_mode == "fused_local"
 
     view.close()
 
 
-def test_only_fused_local_and_geometric_global_modes_remain():
+def test_only_fused_geometry_and_topology_modes_remain():
     app = _application()
     view = BevView()
     view.show()
@@ -47,6 +50,7 @@ def test_only_fused_local_and_geometric_global_modes_remain():
     assert view.modes == (
         "fused_local",
         "global_geometry",
+        "semantic_topology",
     )
     assert "global" not in view.modes
     assert "local" not in view.modes
@@ -55,12 +59,20 @@ def test_only_fused_local_and_geometric_global_modes_remain():
     assert view.view_mode == "global_geometry"
 
     QTest.keyClick(view, Qt.Key_3)
-    assert view.view_mode == "global_geometry"
+    assert view.view_mode == "semantic_topology"
 
     QTest.keyClick(view, Qt.Key_4)
-    assert view.view_mode == "global_geometry"
+    assert view.view_mode == "semantic_topology"
 
     QTest.keyClick(view, Qt.Key_1)
     assert view.view_mode == "fused_local"
 
     view.close()
+
+
+def test_bev_viewer_subscribes_to_semantic_topology_image():
+    source = (WORKSPACE / "tools" / "bev_viewer.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"/semantic_topology/overlay"' in source
+    assert "topology_image_ready" in source

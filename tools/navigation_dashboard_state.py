@@ -19,14 +19,20 @@ DEFAULT_EVENT_LIMIT = 1000
 DEFAULT_RESPONSE_LIMIT = 250
 DEFAULT_STALE_AFTER_S = 3.0
 DEFAULT_MAP_STALE_AFTER_S = 300.0
+TOPOLOGY_STALE_AFTER_S = 8.0
 ROBOT_STALE_AFTER_S = 2.0
 BATTERY_STALE_AFTER_S = 5.0
 BEV_EXECUTION_WAYPOINT_RADIUS_M = 0.35
-BEV_EXECUTION_WAYPOINT_HOLD_S = 0.5
+BEV_EXECUTION_WAYPOINT_HOLD_S = 0.75
 BEV_EXECUTION_MIN_SEND_INTERVAL_S = 0.7
 BEV_EXECUTION_GOAL_RADIUS_M = 0.45
 BEV_EXECUTION_GOAL_HOLD_S = 1.2
 BEV_EXECUTION_MIN_DURATION_S = 2.0
+BEV_EXECUTION_SETTLE_LINEAR_SPEED_MPS = 0.08
+BEV_EXECUTION_SETTLE_YAW_RATE_RADPS = 0.12
+
+BEV_ROUTE_MIN_SEGMENT_M = 0.8
+BEV_ROUTE_TURN_ANGLE_RAD = math.radians(20.0)
 
 IMAGE_KEYS = (
     "front_raw",
@@ -34,6 +40,7 @@ IMAGE_KEYS = (
     "panorama_raw",
     "panorama_overlay",
     "geometric_map",
+    "topology_overlay",
 )
 
 MAP_META_KEYS = ("geometric",)
@@ -168,6 +175,271 @@ def normalized_map_to_world(projection, norm_x, norm_y):
     }
 
 
+def normalize_topology_summary(payload, received_at=None):
+    """Compact the read-only shadow topology message for the dashboard."""
+    payload = payload if isinstance(payload, dict) else {}
+    source = payload.get("source")
+    source = source if isinstance(source, dict) else {}
+    summary = payload.get("summary")
+    summary = summary if isinstance(summary, dict) else {}
+    rooms = _compact_topology_regions(
+        summary.get("rooms"),
+        include_objects=True,
+    )
+    corridors = _compact_topology_regions(
+        summary.get("corridors"),
+    )
+    portals = _compact_topology_regions(
+        summary.get("portals"),
+    )
+    objects = []
+    for item in _bounded_items(summary.get("objects"), 32):
+        if not isinstance(item, dict):
+            continue
+        objects.append(
+            {
+                "id": str(item.get("id") or ""),
+                "label": str(item.get("label") or ""),
+                "confidence": _finite_number(item.get("confidence")),
+                "room_id": (
+                    str(item.get("room_id"))
+                    if item.get("room_id") is not None
+                    else None
+                ),
+            }
+        )
+    exploration_plan = _compact_topology_plan(
+        payload.get("exploration_plan")
+    )
+    exploration_verification = _compact_topology_verification(
+        payload.get("exploration_verification")
+    )
+    target_plan = _compact_topology_plan(payload.get("target_plan"))
+    target_verification = _compact_topology_verification(
+        payload.get("target_verification")
+    )
+    fallback_plan = _compact_topology_fallback(
+        payload.get("fallback_plan")
+    )
+    received = (
+        time.time()
+        if received_at is None
+        else float(received_at)
+    )
+    revision = _finite_number(source.get("revision"))
+    processing_size = _finite_number(source.get("processing_size"))
+    resolution = _finite_number(source.get("processing_resolution_m"))
+    epoch = _finite_number(source.get("map_epoch"))
+    return {
+        "available": bool(source or summary),
+        "mode": str(payload.get("mode") or "shadow_observation"),
+        "control_impact": str(
+            payload.get("control_impact") or "none"
+        ),
+        "motion_commands_published": bool(
+            payload.get("motion_commands_published", False)
+        ),
+        "received_at": received,
+        "stale_after_s": TOPOLOGY_STALE_AFTER_S,
+        "source": {
+            "revision": (
+                int(round(revision))
+                if revision is not None
+                else None
+            ),
+            "map_epoch": (
+                int(round(epoch)) if epoch is not None else None
+            ),
+            "processing_size": (
+                int(round(processing_size))
+                if processing_size is not None
+                else None
+            ),
+            "processing_resolution_m": resolution,
+        },
+        "summary": {
+            "current_region_id": (
+                str(summary.get("current_region_id"))
+                if summary.get("current_region_id") is not None
+                else None
+            ),
+            "counts": {
+                "rooms": len(rooms),
+                "corridors": len(corridors),
+                "portals": len(portals),
+                "objects": len(objects),
+            },
+            "rooms": rooms,
+            "corridors": corridors,
+            "portals": portals,
+            "objects": objects,
+        },
+        "exploration_plan": exploration_plan,
+        "exploration_verification": exploration_verification,
+        "target_label": str(payload.get("target_label") or ""),
+        "target_plan": target_plan,
+        "target_verification": target_verification,
+        "fallback_plan": fallback_plan,
+    }
+
+
+def _bounded_items(value, limit):
+    if not isinstance(value, (list, tuple)):
+        return []
+    return list(value[:max(0, int(limit))])
+
+
+def _compact_topology_regions(value, include_objects=False):
+    result = []
+    for item in _bounded_items(value, 24):
+        if not isinstance(item, dict):
+            continue
+        record = {
+            "id": str(item.get("id") or ""),
+            "label": str(item.get("label") or ""),
+            "state": (
+                str(item.get("state"))
+                if item.get("state") is not None
+                else None
+            ),
+        }
+        length = _finite_number(item.get("length_m"))
+        if length is not None:
+            record["length_m"] = length
+        width = _finite_number(item.get("width_m"))
+        if width is not None:
+            record["width_m"] = width
+        if include_objects:
+            record["objects"] = [
+                str(object_label)
+                for object_label in _bounded_items(
+                    item.get("objects"),
+                    16,
+                )
+            ]
+        result.append(record)
+    return result
+
+
+def _compact_topology_plan(value):
+    if not isinstance(value, dict) or not value:
+        return None
+    route = []
+    for item in _bounded_items(value.get("route"), 24):
+        if not isinstance(item, dict):
+            continue
+        route.append(
+            {
+                "node_id": str(item.get("node_id") or ""),
+                "kind": str(item.get("kind") or ""),
+                "label": str(item.get("label") or ""),
+            }
+        )
+    return {
+        "status": str(value.get("status") or ""),
+        "current_region_id": (
+            str(value.get("current_region_id"))
+            if value.get("current_region_id") is not None
+            else None
+        ),
+        "goal_region_id": (
+            str(value.get("goal_region_id"))
+            if value.get("goal_region_id") is not None
+            else None
+        ),
+        "route_node_ids": [
+            str(item)
+            for item in _bounded_items(value.get("route_node_ids"), 24)
+        ],
+        "route": route,
+        "cost": _finite_number(value.get("cost")),
+        "score": _finite_number(value.get("score")),
+        "reason": str(value.get("reason") or ""),
+        "fallback": str(value.get("fallback") or ""),
+    }
+
+
+def _compact_topology_verification(value):
+    if not isinstance(value, dict) or not value:
+        return None
+    return {
+        "valid": bool(value.get("valid")),
+        "reason": str(value.get("reason") or ""),
+        "rejected_node_id": (
+            str(value.get("rejected_node_id"))
+            if value.get("rejected_node_id") is not None
+            else None
+        ),
+        "total_length_m": _finite_number(
+            value.get("total_length_m")
+        ),
+        "segment_count": len(
+            _bounded_items(value.get("segments"), 32)
+        ),
+        "waypoint_count": len(
+            _bounded_items(value.get("waypoints_world_xy"), 128)
+        ),
+    }
+
+
+def _compact_topology_fallback(value):
+    if not isinstance(value, dict) or not value:
+        return None
+    candidates = []
+    for item in _bounded_items(value.get("candidates"), 12):
+        if not isinstance(item, dict):
+            continue
+        candidates.append(
+            {
+                "id": str(item.get("id") or ""),
+                "world_x": _finite_number(item.get("world_x")),
+                "world_y": _finite_number(item.get("world_y")),
+                "clearance_m": _finite_number(
+                    item.get("clearance_m")
+                ),
+                "path_length_m": _finite_number(
+                    item.get("path_length_m")
+                ),
+                "verified": bool(item.get("verified")),
+            }
+        )
+    selected = value.get("selected")
+    selected = selected if isinstance(selected, dict) else None
+    checked_count = _finite_number(value.get("checked_count"))
+    verified_count = _finite_number(value.get("verified_count"))
+    return {
+        "status": str(value.get("status") or ""),
+        "source": str(value.get("source") or ""),
+        "reason": str(value.get("reason") or ""),
+        "checked_count": (
+            int(checked_count)
+            if checked_count is not None
+            else len(candidates)
+        ),
+        "verified_count": (
+            int(verified_count)
+            if verified_count is not None
+            else sum(
+                1 for item in candidates if item["verified"]
+            )
+        ),
+        "selected": (
+            {
+                "id": str(selected.get("id") or ""),
+                "world_x": _finite_number(selected.get("world_x")),
+                "world_y": _finite_number(selected.get("world_y")),
+                "path_length_m": _finite_number(
+                    selected.get("path_length_m")
+                ),
+                "verified": bool(selected.get("verified")),
+            }
+            if selected is not None
+            else None
+        ),
+        "candidates": candidates,
+    }
+
+
 def world_to_normalized_map(projection, world_x, world_y):
     """Project world XY back into normalized map-rectangle coordinates."""
     if not isinstance(projection, dict):
@@ -199,8 +471,15 @@ def build_bev_waypoint_route(
     robot_xy,
     goal_xy,
     min_spacing_m=0.25,
+    min_segment_m=BEV_ROUTE_MIN_SEGMENT_M,
+    turn_angle_rad=BEV_ROUTE_TURN_ANGLE_RAD,
 ):
-    """Build the same split route style used by the RViz BEV panel."""
+    """Build a stable route with dense straight sections merged.
+
+    Sending every 0.5 m A* waypoint to SCAN makes each point a brand-new goal
+    and repeatedly resets the local trajectory and heading controller.  Keep
+    real corners, but merge points on nearly straight sections.
+    """
     goal = _xy_pair(goal_xy)
     if goal is None:
         return []
@@ -208,7 +487,7 @@ def build_bev_waypoint_route(
     source = list(waypoint_points or [])
     if not source:
         source = list(path_points or [])
-    route = []
+    candidates = []
     for item in source:
         point = _xy_pair(item)
         if point is None:
@@ -220,15 +499,59 @@ def build_bev_waypoint_route(
         ):
             continue
         if (
-            route
+            candidates
             and math.hypot(
-                point[0] - route[-1][0],
-                point[1] - route[-1][1],
-            )
-            < min_spacing_m
+                point[0] - candidates[-1][0],
+                point[1] - candidates[-1][1],
+            ) < min_spacing_m
         ):
             continue
-        route.append(point)
+        candidates.append(point)
+
+    def heading_change(previous, current, following):
+        incoming = (
+            current[0] - previous[0],
+            current[1] - previous[1],
+        )
+        outgoing = (
+            following[0] - current[0],
+            following[1] - current[1],
+        )
+        lengths = (
+            math.hypot(incoming[0], incoming[1]),
+            math.hypot(outgoing[0], outgoing[1]),
+        )
+        if lengths[0] <= 1e-9 or lengths[1] <= 1e-9:
+            return 0.0
+        cosine = (
+            incoming[0] * outgoing[0]
+            + incoming[1] * outgoing[1]
+        ) / (lengths[0] * lengths[1])
+        return math.acos(max(-1.0, min(1.0, cosine)))
+
+    minimum_segment = max(0.0, float(min_segment_m))
+    minimum_turn = max(0.0, float(turn_angle_rad))
+    route = []
+    for index, point in enumerate(candidates):
+        if not route:
+            route.append(point)
+            continue
+        segment = math.hypot(
+            point[0] - route[-1][0],
+            point[1] - route[-1][1],
+        )
+        if index + 1 < len(candidates):
+            following = candidates[index + 1]
+        elif math.hypot(
+            point[0] - goal[0],
+            point[1] - goal[1],
+        ) > 1e-9:
+            following = goal
+        else:
+            following = point
+        turn = heading_change(route[-1], point, following)
+        if segment >= minimum_segment or turn >= minimum_turn:
+            route.append(point)
     if (
         not route
         or math.hypot(
@@ -389,6 +712,7 @@ class DashboardState(object):
         self._battery = {}
         self._odometry = {}
         self._planning_status = {}
+        self._topology_summary = {}
         self._bev_pending = None
         self._bev_planning = False
         self._bev_plan_status = {}
@@ -480,11 +804,15 @@ class DashboardState(object):
                     }
                     continue
                 age = max(0.0, now - item["received_at"])
-                stale_after = (
-                    self.map_stale_after_s
-                    if key == "geometric_map"
-                    else self.stale_after_s
-                )
+                if key == "geometric_map":
+                    stale_after = self.map_stale_after_s
+                elif key == "topology_overlay":
+                    stale_after = max(
+                        self.stale_after_s,
+                        TOPOLOGY_STALE_AFTER_S,
+                    )
+                else:
+                    stale_after = self.stale_after_s
                 result[key] = {
                     "available": True,
                     "fresh": age <= stale_after,
@@ -1057,11 +1385,28 @@ class DashboardState(object):
                 "split_waypoints": bool(split_waypoints),
             }
 
-    def advance_bev_navigation(self, x, y, now=None):
+    def advance_bev_navigation(
+        self,
+        x,
+        y,
+        now=None,
+        *,
+        linear_speed=None,
+        yaw_rate=None,
+    ):
         now = time.monotonic() if now is None else float(now)
         position = _xy_pair((x, y))
         if position is None:
             return {}
+        linear_speed = _finite_number(linear_speed)
+        yaw_rate = _finite_number(yaw_rate)
+        motion_settled = (
+            linear_speed is None
+            or abs(linear_speed) <= BEV_EXECUTION_SETTLE_LINEAR_SPEED_MPS
+        ) and (
+            yaw_rate is None
+            or abs(yaw_rate) <= BEV_EXECUTION_SETTLE_YAW_RATE_RADPS
+        )
         with self._lock:
             navigation = self._bev_navigation
             if not navigation.get("active"):
@@ -1074,7 +1419,10 @@ class DashboardState(object):
                     position[0] - goal[0],
                     position[1] - goal[1],
                 )
-                if goal_distance <= BEV_EXECUTION_GOAL_RADIUS_M:
+                if (
+                    goal_distance <= BEV_EXECUTION_GOAL_RADIUS_M
+                    and motion_settled
+                ):
                     if navigation.get("goal_within_since") is None:
                         navigation["goal_within_since"] = now
                     elif (
@@ -1096,7 +1444,10 @@ class DashboardState(object):
                     position[0] - waypoint[0],
                     position[1] - waypoint[1],
                 )
-                if spacing <= BEV_EXECUTION_WAYPOINT_RADIUS_M:
+                if (
+                    spacing <= BEV_EXECUTION_WAYPOINT_RADIUS_M
+                    and motion_settled
+                ):
                     if navigation.get("within_since") is None:
                         navigation["within_since"] = now
                     elif (
@@ -1329,6 +1680,68 @@ class DashboardState(object):
         with self._lock:
             self._latest_status = json_safe(payload)
 
+    def ingest_topology_summary(self, payload, received_at=None):
+        """Store the latest read-only semantic topology summary."""
+        normalized = normalize_topology_summary(
+            payload,
+            received_at=received_at,
+        )
+        if not normalized.get("available"):
+            return None
+        with self._lock:
+            self._topology_summary = json_safe(normalized)
+            return deepcopy(self._topology_summary)
+
+    def topology_snapshot(self, now=None):
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            current = deepcopy(self._topology_summary)
+        if not current:
+            return {
+                "available": False,
+                "fresh": False,
+                "received_at": None,
+                "age_s": None,
+                "stale_after_s": TOPOLOGY_STALE_AFTER_S,
+                "mode": "shadow_observation",
+                "control_impact": "none",
+                "motion_commands_published": False,
+                "source": {},
+                "summary": {
+                    "current_region_id": None,
+                    "counts": {
+                        "rooms": 0,
+                        "corridors": 0,
+                        "portals": 0,
+                        "objects": 0,
+                    },
+                    "rooms": [],
+                    "corridors": [],
+                    "portals": [],
+                    "objects": [],
+                },
+                "exploration_plan": None,
+                "exploration_verification": None,
+                "target_label": "",
+                "target_plan": None,
+                "target_verification": None,
+            }
+        received_at = _finite_number(current.get("received_at"))
+        age = (
+            max(0.0, now - received_at)
+            if received_at is not None
+            else None
+        )
+        stale_after = _finite_number(current.get("stale_after_s"))
+        if stale_after is None:
+            stale_after = TOPOLOGY_STALE_AFTER_S
+        current["available"] = True
+        current["fresh"] = bool(
+            age is not None and age <= stale_after
+        )
+        current["age_s"] = round(age, 3) if age is not None else None
+        return current
+
     def snapshot(self, after_seq=0, limit=DEFAULT_RESPONSE_LIMIT):
         after_seq = max(0, int(after_seq or 0))
         limit = max(1, min(int(limit), self.event_limit))
@@ -1351,6 +1764,7 @@ class DashboardState(object):
             "images": self.image_metadata(),
             "navigation": self.navigation_snapshot(),
             "interaction": self.interaction_snapshot(),
+            "topology": self.topology_snapshot(),
             "events": events,
             "event_sequence": sequence,
             "next_seq": next_seq,

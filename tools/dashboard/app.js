@@ -44,6 +44,15 @@ const IMAGE_DEFS = {
     freshText: "已更新",
     staleText: "静止",
   },
+  topology: {
+    image: "topology-image",
+    status: "topology-status",
+    dot: "topology-dot",
+    placeholder: "topology-placeholder",
+    source: "topology_overlay",
+    freshText: "已更新",
+    staleText: "延迟",
+  },
 };
 
 const PHASE_STEPS = {
@@ -956,6 +965,62 @@ function renderImages(snapshot) {
   }
 }
 
+function renderTopologySummary(snapshot) {
+  const metrics = $("topology-metrics");
+  if (!metrics) return;
+  const topology = (snapshot && snapshot.topology) || {};
+  if (!topology.available) {
+    metrics.hidden = true;
+    metrics.className = "topology-metrics";
+    return;
+  }
+  const summary = topology.summary || {};
+  const counts = summary.counts || {};
+  const plan = topology.target_plan || topology.exploration_plan || {};
+  const verification = (
+    topology.target_plan
+      ? topology.target_verification
+      : topology.exploration_verification
+  ) || null;
+  const fallback = topology.fallback_plan || {};
+  const fallbackSelected = fallback.selected || null;
+  const route = Array.isArray(plan.route) ? plan.route : [];
+  let routeText = route.length
+    ? route.map(item => item.kind || item.node_id || "node").join(" → ")
+    : (plan.status || "等待可行区域");
+  if (!route.length && fallbackSelected) {
+    routeText = `安全前沿 ${fallbackSelected.id || "F#"} 可用`;
+  }
+  const current = summary.current_region_id
+    ? `当前位置 ${summary.current_region_id}`
+    : "当前位置未知";
+  const verificationText = fallbackSelected && fallbackSelected.verified
+    ? "安全前沿 A* 已验证"
+    : verification
+    ? (verification.valid ? "A* 已验证" : "A* 未通过")
+    : "尚未验证";
+
+  setText(
+    "topology-counts",
+    `房间 ${Number(counts.rooms || 0)} · 走廊 ${Number(counts.corridors || 0)}`
+      + ` · 门 ${Number(counts.portals || 0)} · 物体 ${Number(counts.objects || 0)}`,
+  );
+  setText(
+    "topology-route",
+    `${topology.fresh ? current : "拓扑延迟"} · ${routeText} · ${verificationText}`,
+  );
+  metrics.hidden = false;
+  metrics.className = "topology-metrics";
+  if (
+    (verification && verification.valid)
+    || (fallbackSelected && fallbackSelected.verified)
+  ) {
+    metrics.classList.add("verified");
+  } else if (verification && !verification.valid) {
+    metrics.classList.add("rejected");
+  }
+}
+
 function svgNode(tag, className, attributes) {
   const node = document.createElementNS(SVG_NS, tag);
   if (className) node.setAttribute("class", className);
@@ -1184,6 +1249,7 @@ function renderAll() {
   const taskEvents = eventsForTask(snapshot);
   renderTaskState(snapshot, taskEvents);
   renderImages(snapshot);
+  renderTopologySummary(snapshot);
   renderMapOverlay("geometric", taskEvents, snapshot);
 }
 

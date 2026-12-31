@@ -27,6 +27,7 @@ class RosBridge(QObject):
     fused_image_ready = pyqtSignal(QImage)
     geometry_image_ready = pyqtSignal(QImage, float)
     geometry_meta_ready = pyqtSignal(object)
+    topology_image_ready = pyqtSignal(QImage)
 
     def __init__(self):
         super().__init__()
@@ -50,6 +51,12 @@ class RosBridge(QObject):
             "/bev_map/hsgm_geometry_meta",
             self.geometry_meta_callback,
             10,
+        )
+        self.node.create_subscription(
+            Image,
+            "/semantic_topology/overlay",
+            self.topology_image_callback,
+            qos,
         )
         self.global_goal_pub = self.node.create_publisher(
             PoseStamped,
@@ -108,6 +115,11 @@ class RosBridge(QObject):
             return
         self.geometry_meta_ready.emit(meta)
 
+    def topology_image_callback(self, message):
+        image = self._to_qimage(message)
+        if image is not None:
+            self.topology_image_ready.emit(image)
+
     def publish_global_goal(self, world_x, world_y):
         message = PoseStamped()
         message.header.frame_id = "world"
@@ -137,6 +149,7 @@ class BevView(QGraphicsView):
         self.scene.addItem(self.pixmap_item)
         self.fused_image = None
         self.geometry_image = None
+        self.topology_image = None
         self.geometry_meta = None
         self.geometry_image_stamp = None
         self.geometry_meta_by_stamp = {}
@@ -146,6 +159,7 @@ class BevView(QGraphicsView):
         self.modes = (
             "fused_local",
             "global_geometry",
+            "semantic_topology",
         )
         self.first_frame = True
         self.update_title()
@@ -154,13 +168,11 @@ class BevView(QGraphicsView):
         mode = {
             "fused_local": "Fused Local BEV",
             "global_geometry": "Geometric Global BEV",
+            "semantic_topology": "Semantic Topology",
         }[self.view_mode]
-        if self.view_mode == "fused_local":
-            shortcut = "M: Geometric Global"
-        else:
-            shortcut = "M: Fused Local"
         self.setWindowTitle(
-            "%s - %s / 1-2 modes / wheel zoom" % (mode, shortcut)
+            "%s | 1 Fused / 2 Geometry / 3 Topology | wheel zoom"
+            % mode
         )
 
     def set_fused_image(self, qimage):
@@ -184,10 +196,16 @@ class BevView(QGraphicsView):
             for key in sorted(self.geometry_meta_by_stamp)[:-20]:
                 self.geometry_meta_by_stamp.pop(key, None)
 
+    def set_topology_image(self, qimage):
+        self.topology_image = qimage
+        if self.view_mode == "semantic_topology":
+            self.display_current()
+
     def display_current(self):
         images = {
             "fused_local": self.fused_image,
             "global_geometry": self.geometry_image,
+            "semantic_topology": self.topology_image,
         }
         image = images.get(self.view_mode)
         if image is None:
@@ -276,7 +294,7 @@ class BevView(QGraphicsView):
             "global_geometry": "Geometric Global BEV",
         }.get(self.view_mode, "Global")
         self.setWindowTitle(
-            "%s Target [%.2f, %.2f]  M toggle"
+            "%s Target [%.2f, %.2f] | 1/2/3 switch views"
             % (
                 target_name,
                 world_x,
@@ -285,19 +303,6 @@ class BevView(QGraphicsView):
         )
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_M:
-            if self.view_mode == "fused_local":
-                self.view_mode = "global_geometry"
-            else:
-                self.view_mode = "fused_local"
-            self.first_frame = True
-            self.update_title()
-            self.display_current()
-            if self.goal_marker is not None:
-                self.goal_marker.setVisible(
-                    self.view_mode != "fused_local"
-                )
-            return
         digit = event.key() - Qt.Key_1
         if 0 <= digit < len(self.modes):
             self.view_mode = self.modes[digit]
@@ -306,7 +311,7 @@ class BevView(QGraphicsView):
             self.display_current()
             if self.goal_marker is not None:
                 self.goal_marker.setVisible(
-                    self.view_mode != "fused_local"
+                    self.view_mode == "global_geometry"
                 )
             return
         if event.key() == Qt.Key_F:
@@ -325,6 +330,7 @@ def main():
     bridge.fused_image_ready.connect(view.set_fused_image)
     bridge.geometry_image_ready.connect(view.set_geometry_image)
     bridge.geometry_meta_ready.connect(view.set_geometry_meta)
+    bridge.topology_image_ready.connect(view.set_topology_image)
     view.clicked_global_goal.connect(bridge.publish_global_goal)
     view.setGeometry(1280, 0, 1280, 1400)
     view.show()

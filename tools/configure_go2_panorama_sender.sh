@@ -13,6 +13,8 @@ A4000_HOST=${SCAN_PANORAMA_DIRECT_HOST:-${SCAN_PANORAMA_HOST:-10.126.56.7}}
 A4000_PORT=${SCAN_PANORAMA_INGEST_TUNNEL_SERVER_PORT:-9998}
 A4000_SSH_TARGET=${SCAN_PANORAMA_A4000_SSH_TARGET:-AnyaCoder@10.126.56.7}
 REVERSE_PORT=${SCAN_PANORAMA_INGEST_TUNNEL_PORT:-19998}
+UDP_BITRATE_BPS=${SCAN_PANORAMA_UDP_BITRATE_BPS:-8000000}
+UDP_QUEUE_BYTES=${SCAN_PANORAMA_UDP_QUEUE_BYTES:-524288}
 GO2_REMOTE_ROOT=${SCAN_REMOTE_ROOT:-/home/unitree/SCAN-Planner}
 NTP_RESPONDER_SOURCE="$SCRIPT_DIR/panorama_ntp_responder.pl"
 REMOTE_NTP_RESPONDER="$GO2_REMOTE_ROOT/tools/panorama_ntp_responder.pl"
@@ -58,6 +60,12 @@ done
 [[ "$REVERSE_PORT" =~ ^[0-9]+$ ]] &&
   (( REVERSE_PORT >= 1 && REVERSE_PORT <= 65535 )) || \
   die "反向通道端口无效: $REVERSE_PORT"
+[[ "$UDP_BITRATE_BPS" =~ ^[0-9]+$ ]] &&
+  (( UDP_BITRATE_BPS >= 1000000 && UDP_BITRATE_BPS <= 30000000 )) || \
+  die "全景 UDP 限速无效: $UDP_BITRATE_BPS (允许 1000000..30000000 bit/s)"
+[[ "$UDP_QUEUE_BYTES" =~ ^[0-9]+$ ]] &&
+  (( UDP_QUEUE_BYTES >= 65536 && UDP_QUEUE_BYTES <= 8388608 )) || \
+  die "全景 UDP 队列上限无效: $UDP_QUEUE_BYTES"
 
 resolve_go2_target || exit 1
 
@@ -200,6 +208,8 @@ backup=$(printf '%q' "$backup_name")
 image=$(printf '%q' "$IMAGE")
 new_host=$(printf '%q' "$desired_host")
 new_port=$(printf '%q' "$desired_port")
+udp_bitrate_bps=$(printf '%q' "$UDP_BITRATE_BPS")
+udp_queue_bytes=$(printf '%q' "$UDP_QUEUE_BYTES")
 ntp_script=$(printf '%q' "$REMOTE_NTP_RESPONDER")
 
 had_old=0
@@ -210,7 +220,7 @@ if docker inspect "\$container" >/dev/null 2>&1; then
   docker rename "\$container" "\$backup"
 fi
 
-if ! docker run -d --name "\$container" --restart always --privileged --network host -e CAMERA_NET_DEBUG=1 -e STITCH_HOST="\$new_host" -e STITCH_PORT="\$new_port" -e CAMERA_IN_CAMERA_STITCH=0 -v /dev:/dev -v /dev/bus/usb:/dev/bus/usb -v "\$ntp_script:/tmp/scan_ntp_responder.pl:ro" "\$image" >/dev/null; then
+if ! docker run -d --name "\$container" --restart always --privileged --network host -e CAMERA_NET_DEBUG=1 -e STITCH_HOST="\$new_host" -e STITCH_PORT="\$new_port" -e CAMERA_IN_CAMERA_STITCH=0 -e CAMERA_NET_UDP_BITRATE_BPS="\$udp_bitrate_bps" -e CAMERA_NET_QUEUE_BYTES="\$udp_queue_bytes" -v /dev:/dev -v /dev/bus/usb:/dev/bus/usb -v "\$ntp_script:/tmp/scan_ntp_responder.pl:ro" "\$image" >/dev/null; then
   if (( had_old == 1 )); then
     docker rename "\$backup" "\$container" >/dev/null 2>&1 || true
     docker update --restart=always "\$container" >/dev/null 2>&1 || true

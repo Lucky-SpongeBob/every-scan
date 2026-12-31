@@ -174,6 +174,10 @@ printf '停止工作站语义分割...\n'
 printf '停止工作站 BEV 俯视投影...\n'
 stop_local_pgids "BEV map" 'bev_map_node\.py'
 
+printf '停止工作站语义拓扑并行观察...\n'
+stop_local_pgids "Semantic topology shadow observer" \
+  'semantic_topology_observer\.py'
+
 printf '停止工作站 VLM 节点...\n'
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
 stop_local_pgids "llama.cpp SSH tunnel" \

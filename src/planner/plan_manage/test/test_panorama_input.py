@@ -2752,6 +2752,21 @@ def test_bev_global_route_queue_keeps_turns_and_final_goal():
     assert queue == [(1.0, 0.0), (1.0, 1.0)]
 
 
+def test_bev_global_route_queue_merges_dense_straight_points():
+    queue = build_bev_global_route_queue(
+        [
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (1.5, 0.0),
+            (2.0, 0.0),
+        ],
+        current_xy=(0.0, 0.0),
+        final_xy=(2.0, 0.0),
+    )
+
+    assert queue == [(0.5, 0.0), (1.5, 0.0), (2.0, 0.0)]
+
+
 def test_agent_executes_bev_astar_route_waypoints_in_sequence():
     node = VlmPixelShadow.__new__(VlmPixelShadow)
     node.lock = threading.Lock()
@@ -5684,6 +5699,42 @@ def test_auto_tick_replans_when_stationary_goal_produces_no_motion():
     )
     assert node.auto_stall_replan_count == 1
     assert "VLM 正在重新选点" in node.auto_message
+
+
+def test_auto_tick_advances_route_when_waypoint_arrived_without_motion_edge():
+    node = VlmPixelShadow.__new__(VlmPixelShadow)
+    node.lock = threading.Lock()
+    node.auto_active = True
+    node.auto_phase = "waiting_motion"
+    node.busy = False
+    node.auto_action = "goal"
+    node.auto_action_started_at = 80.0
+    node.rotation_active = False
+    node.backup_active = False
+    node.scan_recovery_guard_until = 0.0
+    node.bev_global_route_active_waypoint = (2.0, 1.0)
+    node.latest_odom = SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(
+                    x=2.12,
+                    y=0.96,
+                )
+            )
+        )
+    )
+    node.motion_state = lambda: ("stationary", 2.0)
+    node.complete_return_origin_mission_if_ready = lambda *_: False
+    node.continue_bev_global_route = MagicMock(return_value=True)
+    node.publish_auto_status = lambda force=False: None
+
+    with patch(
+        "vlm_pixel_shadow.time.monotonic",
+        return_value=100.0,
+    ):
+        node.auto_tick()
+
+    node.continue_bev_global_route.assert_called_once_with()
 
 
 def test_auto_tick_waits_for_continuous_stationary_stall_time():

@@ -81,9 +81,13 @@ install(PROGRAMS
   scripts/local_bev_fusion.py
   scripts/panorama_candidates.py
   scripts/panorama_road_segmentation.py
+  scripts/semantic_topology_observer.py
   scripts/vlm_common.py
   scripts/vlm_pixel_shadow.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
+install(DIRECTORY scripts/semantic_topology
+  DESTINATION lib/${PROJECT_NAME}
+  FILES_MATCHING PATTERN "*.py")
 
 if(BUILD_TESTING)
   find_package(launch_testing_ament_cmake REQUIRED)

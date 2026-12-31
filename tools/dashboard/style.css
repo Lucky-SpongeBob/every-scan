@@ -585,7 +585,12 @@ time {
 
 .visual-grid [data-tile="geometric"] {
   grid-column: 2;
-  grid-row: 1 / span 2;
+  grid-row: 1;
+}
+
+.visual-grid [data-tile="topology"] {
+  grid-column: 2;
+  grid-row: 2;
 }
 
 .image-card {
@@ -627,6 +632,19 @@ time {
   line-height: 1.1;
   letter-spacing: .025em;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panel-badge {
+  padding: 3px 7px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(89, 178, 255, .34);
+  border-radius: 999px;
+  background: rgba(0, 91, 172, .24);
+  color: #a8d9ff;
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: .08em;
   white-space: nowrap;
 }
 
@@ -724,6 +742,64 @@ time {
 .viewport.has-image .placeholder {
   opacity: 0;
   pointer-events: none;
+}
+
+.topology-metrics {
+  position: absolute;
+  z-index: 4;
+  right: 10px;
+  bottom: 10px;
+  left: 10px;
+  min-width: 0;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid rgba(95, 173, 238, .34);
+  border-radius: 10px;
+  background: rgba(3, 19, 38, .86);
+  box-shadow: 0 8px 24px rgba(0, 8, 21, .32);
+  backdrop-filter: blur(10px);
+}
+
+.topology-metrics[hidden] {
+  display: none;
+}
+
+.topology-metrics strong,
+.topology-metrics span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topology-metrics strong {
+  color: #e8f5ff;
+  font-size: 11.5px;
+  font-weight: 720;
+}
+
+.topology-metrics span {
+  color: #91b5d7;
+  font-size: 10.5px;
+}
+
+.topology-metrics.verified {
+  border-color: rgba(93, 255, 128, .38);
+}
+
+.topology-metrics.verified span {
+  color: #9bf1b1;
+}
+
+.topology-metrics.rejected {
+  border-color: rgba(254, 86, 53, .46);
+}
+
+.topology-metrics.rejected span {
+  color: #ffad98;
 }
 
 .map-overlay {
@@ -1503,7 +1579,8 @@ time {
 
   .visual-grid [data-tile="panorama"],
   .visual-grid [data-tile="front"],
-  .visual-grid [data-tile="geometric"] {
+  .visual-grid [data-tile="geometric"],
+  .visual-grid [data-tile="topology"] {
     grid-column: 1;
     grid-row: auto;
   }

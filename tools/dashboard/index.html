@@ -113,6 +113,30 @@
           </div>
         </article>
 
+        <article class="panel image-card topology-card" data-tile="topology">
+          <header class="panel-head">
+            <div class="title-block">
+              <h2>语义拓扑</h2>
+              <span class="panel-badge">并行观察</span>
+            </div>
+            <div class="stream-meta">
+              <span class="live-dot" id="topology-dot"></span>
+              <span class="image-state" id="topology-status">等待</span>
+            </div>
+          </header>
+          <div class="viewport">
+            <img id="topology-image" alt="只读语义拓扑关系图">
+            <div class="placeholder" id="topology-placeholder">
+              <strong>等待语义拓扑</strong>
+              <span>并行观察结果到达后自动显示</span>
+            </div>
+            <div id="topology-metrics" class="topology-metrics" hidden>
+              <strong id="topology-counts">等待拓扑摘要</strong>
+              <span id="topology-route">只读观察，不发送运动目标</span>
+            </div>
+          </div>
+        </article>
+
       </section>
     </section>
 

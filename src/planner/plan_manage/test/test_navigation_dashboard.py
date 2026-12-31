@@ -24,6 +24,7 @@ from navigation_dashboard_state import (
     json_safe,
     normalized_map_to_world,
     normalize_severity,
+    normalize_topology_summary,
     parse_json_object,
     quaternion_to_yaw,
     world_to_normalized_map,
@@ -60,6 +61,7 @@ def test_json_helpers_reject_non_objects_and_bound_unsafe_values():
 
 def test_dashboard_exposes_only_the_geometric_global_map():
     assert "geometric_map" in IMAGE_KEYS
+    assert "topology_overlay" in IMAGE_KEYS
     assert "semantic_geometric_map" not in IMAGE_KEYS
     assert MAP_META_KEYS == ("geometric",)
 
@@ -117,6 +119,7 @@ def test_dashboard_image_encoder_round_robins_pending_topics():
         "front_overlay",
         "panorama_overlay",
         "geometric_map",
+        "topology_overlay",
         "front_overlay",
         "panorama_overlay",
     )
@@ -136,7 +139,127 @@ def test_dashboard_image_encoder_round_robins_pending_topics():
         encoder._frames[key]["version"] += 1
         selected.append(key)
 
-    assert selected == list(expected_order) * 2
+    assert selected == list(expected_order) + list(expected_order[:4])
+
+
+def test_dashboard_compacts_read_only_semantic_topology_summary():
+    payload = {
+        "mode": "shadow_observation",
+        "control_impact": "none",
+        "motion_commands_published": False,
+        "source": {
+            "revision": 814,
+            "map_epoch": 1,
+            "processing_size": 256,
+            "processing_resolution_m": 0.0586,
+        },
+        "summary": {
+            "current_region_id": "corridor-4",
+            "rooms": [
+                {
+                    "id": "room-1",
+                    "label": "office",
+                    "state": "partial",
+                    "objects": ["饮水机"],
+                }
+            ],
+            "corridors": [
+                {
+                    "id": "corridor-4",
+                    "label": "corridor",
+                    "state": "partial",
+                    "length_m": 3.1,
+                }
+            ],
+            "portals": [
+                {
+                    "id": "portal-1",
+                    "state": "open",
+                    "width_m": 0.9,
+                }
+            ],
+            "objects": [
+                {
+                    "id": "object-1",
+                    "label": "饮水机",
+                    "confidence": 0.92,
+                    "room_id": "room-1",
+                }
+            ],
+        },
+        "exploration_plan": {
+            "status": "exploration_proposal",
+            "current_region_id": "corridor-4",
+            "goal_region_id": "corridor-2",
+            "route_node_ids": ["corridor-4", "junction-1", "corridor-2"],
+            "route": [
+                {
+                    "node_id": "corridor-4",
+                    "kind": "corridor",
+                    "label": "corridor",
+                },
+                {
+                    "node_id": "junction-1",
+                    "kind": "junction",
+                    "label": "junction",
+                },
+            ],
+            "reason": "touches unknown space",
+            "fallback": "safe_frontier",
+        },
+        "exploration_verification": {
+            "valid": True,
+            "reason": "current_bev_astar_verified",
+            "total_length_m": 2.3,
+            "segments": [{"valid": True}],
+            "waypoints_world_xy": [[0.0, 0.0], [1.0, 0.0]],
+        },
+        "fallback_plan": {
+            "status": "verified_frontier_available",
+            "source": "geometric_global_bev_frontiers",
+            "reason": "current_bev_astar_verified_fallback",
+            "candidates": [
+                {
+                    "id": "F2",
+                    "world_x": 1.2,
+                    "world_y": 0.4,
+                    "clearance_m": 0.5,
+                    "path_length_m": 1.6,
+                    "verified": True,
+                }
+            ],
+            "selected": {
+                "id": "F2",
+                "world_x": 1.2,
+                "world_y": 0.4,
+                "path_length_m": 1.6,
+                "verified": True,
+            },
+        },
+    }
+    normalized = normalize_topology_summary(payload, received_at=100.0)
+    assert normalized["available"] is True
+    assert normalized["control_impact"] == "none"
+    assert normalized["motion_commands_published"] is False
+    assert normalized["summary"]["counts"] == {
+        "rooms": 1,
+        "corridors": 1,
+        "portals": 1,
+        "objects": 1,
+    }
+    assert normalized["exploration_plan"]["route"][1]["kind"] == "junction"
+    assert normalized["exploration_verification"]["valid"] is True
+    assert normalized["fallback_plan"]["selected"]["id"] == "F2"
+    assert normalized["fallback_plan"]["verified_count"] == 1
+
+    state = DashboardState()
+    state.ingest_topology_summary(payload, received_at=100.0)
+    topology = state.topology_snapshot(now=103.0)
+    assert topology["available"] is True
+    assert topology["fresh"] is True
+    assert topology["age_s"] == pytest.approx(3.0)
+    assert topology["summary"]["current_region_id"] == "corridor-4"
+    assert state.snapshot()["topology"]["available"] is True
 
 
 def test_reasoning_is_normalized_with_raw_decision_and_reasoning():
@@ -465,9 +588,31 @@ def test_bev_waypoint_route_uses_spacing_and_always_includes_goal():
         robot_xy=(0.0, 0.0),
         goal_xy=(1.2, 0.0),
     )
-    assert route == [(0.5, 0.0), (1.0, 0.0), (1.2, 0.0)]
+    assert route == [(0.5, 0.0), (1.2, 0.0)]
     assert build_bev_waypoint_route([], [], (0.0, 0.0), (1.0, 1.0)) == [
         (1.0, 1.0)
+    ]
+
+
+def test_bev_waypoint_route_preserves_corners_but_merges_straight_points():
+    route = build_bev_waypoint_route(
+        path_points=[],
+        waypoint_points=[
+            [0.5, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.5],
+            [1.0, 1.0],
+            [1.0, 1.5],
+            [1.0, 2.0],
+        ],
+        robot_xy=(0.0, 0.0),
+        goal_xy=(1.0, 2.0),
+    )
+    assert route == [
+        (0.5, 0.0),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (1.0, 2.0),
     ]
 
 
@@ -481,12 +626,12 @@ def test_bev_navigation_advances_waypoints_then_completes():
     )
     assert started["first_waypoint"] == [0.0, 0.0]
     assert state.advance_bev_navigation(0.0, 0.0, now=started_at + 0.2) == {}
-    advanced = state.advance_bev_navigation(0.0, 0.0, now=started_at + 0.8)
+    advanced = state.advance_bev_navigation(0.0, 0.0, now=started_at + 1.0)
     assert advanced["next_xy"] == [1.0, 0.0]
 
     state.advance_bev_navigation(1.0, 0.0, now=started_at + 1.0)
     assert state.advance_bev_navigation(
-        1.0, 0.0, now=started_at + 1.6
+        1.0, 0.0, now=started_at + 1.8
     ) == {
         "waypoints_completed": True
     }
@@ -495,6 +640,47 @@ def test_bev_navigation_advances_waypoints_then_completes():
     snapshot = state.interaction_snapshot()["bev"]
     assert snapshot["stage"] == "completed"
     assert snapshot["navigation"]["active"] is False
+
+
+def test_bev_navigation_waits_until_robot_is_settled_before_next_waypoint():
+    state = DashboardState()
+    started_at = time.monotonic()
+    state.start_bev_navigation(
+        [[0.0, 0.0], [1.0, 0.0]],
+        (1.0, 0.0),
+        now=started_at,
+    )
+
+    assert state.advance_bev_navigation(
+        0.0,
+        0.0,
+        now=started_at + 0.2,
+        linear_speed=0.25,
+        yaw_rate=0.0,
+    ) == {}
+    assert state.advance_bev_navigation(
+        0.0,
+        0.0,
+        now=started_at + 1.4,
+        linear_speed=0.0,
+        yaw_rate=0.30,
+    ) == {}
+    assert state.advance_bev_navigation(
+        0.0,
+        0.0,
+        now=started_at + 1.6,
+        linear_speed=0.02,
+        yaw_rate=0.01,
+    ) == {}
+
+    advanced = state.advance_bev_navigation(
+        0.0,
+        0.0,
+        now=started_at + 2.4,
+        linear_speed=0.02,
+        yaw_rate=0.01,
+    )
+    assert advanced["next_xy"] == [1.0, 0.0]
 
 
 def test_battery_odometry_and_approval_freshness_reach_interaction_snapshot():
@@ -556,6 +742,11 @@ def test_dashboard_page_focuses_on_autonomy_flow_and_observability():
         "panorama-image",
         "geometric-image",
         "geometric-overlay",
+        "topology-image",
+        "topology-placeholder",
+        "topology-metrics",
+        "topology-counts",
+        "topology-route",
         "battery-pill",
         "battery-fill",
         "battery-value",
@@ -585,6 +776,7 @@ def test_dashboard_page_focuses_on_autonomy_flow_and_observability():
     assert '.visual-grid [data-tile="panorama"]' in style
     assert '.visual-grid [data-tile="front"]' in style
     assert '.visual-grid [data-tile="geometric"]' in style
+    assert '.visual-grid [data-tile="topology"]' in style
     assert "--bjtu-blue: #005bac;" in style
     assert "--bjtu-gold: #eea200;" in style
     assert ".battery-pill" in style
